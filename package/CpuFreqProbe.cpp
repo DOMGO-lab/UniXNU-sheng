@@ -96,7 +96,6 @@ extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 extern volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
 extern volatile uint32_t sheng_gpu_work_mhz __attribute__((weak_import));
-void sheng_disp_dfps_desktop_changed(void) __attribute__((weak_import));
 extern void sheng_wifi_awdl_panel_power(int on) __attribute__((weak_import));
 extern int sheng_edge_prime_cpu __attribute__((weak_import));
 bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
@@ -1226,7 +1225,6 @@ void governorThread(void *, wait_result_t) {
         const uint32_t calm = (!boost && !effUiDeadlineBoost && !renderFraming && !panelOff) ? 1u : 0u;
         if (calm != __atomic_load_n(&sheng_desktop_calm, __ATOMIC_RELAXED)) {
             __atomic_store_n(&sheng_desktop_calm, calm, __ATOMIC_RELEASE);
-            if (!calm && &sheng_disp_dfps_desktop_changed) sheng_disp_dfps_desktop_changed();
         }
         const int desktopCompose = (brightSave >= 2u && desktopState && framing && !effUiDeadlineBoost) ? 1 : 0;
         if (desktopCompose) native_cpufreq_desktop_compose = native_cpufreq_desktop_compose + 1;
