@@ -634,6 +634,16 @@ int main(int argc, char **argv)
         CHECK( wn8030_rate_limit_elapsed(1000, 4000, WN8030_USER_ACTIVITY_MIN_MS));
         CHECK(!wn8030_rate_limit_elapsed(4000, 3500, WN8030_USER_ACTIVITY_MIN_MS));
 
+        CHECK( wn8030_allow_user_activity(0, 0, 0));
+        CHECK( wn8030_allow_user_activity(0, 0, 1));
+        CHECK(!wn8030_allow_user_activity(0, 0, 2));
+        CHECK(!wn8030_allow_user_activity(1, 0, 0));
+        CHECK(!wn8030_allow_user_activity(0, 1, 0));
+        CHECK(wn8030_user_activity_interval_ms(0, 0) == WN8030_USER_ACTIVITY_MIN_MS);
+        CHECK(wn8030_user_activity_interval_ms(1, 0) == WN8030_USER_ACTIVITY_DIM_MS);
+        CHECK(wn8030_user_activity_interval_ms(0, 1) == WN8030_USER_ACTIVITY_DIM_MS);
+        CHECK(wn8030_user_activity_interval_ms(0, 2) == WN8030_USER_ACTIVITY_MIN_MS);
+
         const uint8_t mod_only[WN8030_KEYBOARD_REPORT] = {WN8030_KEYBOARD_ID, 0x08, 0, 0, 0, 0, 0, 0, 0};
         const uint8_t key_a[WN8030_KEYBOARD_REPORT]    = {WN8030_KEYBOARD_ID, 0x00, 0, 0x04, 0, 0, 0, 0, 0};
         CHECK(!wn8030_is_typing_key(mod_only) && wn8030_is_typing_key(key_a));

@@ -214,6 +214,17 @@ unsigned wn8030_mt_report(struct wn8030_mt *state, const uint8_t touchpad[WN8030
 #define WN8030_BACKLIGHT_IDLE_MS 30000u
 #define WN8030_TYPING_PALM_MS 250u
 #define WN8030_USER_ACTIVITY_MIN_MS 3000u
+#define WN8030_USER_ACTIVITY_DIM_MS 250u
+
+static inline int wn8030_allow_user_activity(int lid_closed, int tablet_mode, int sleep_phase)
+{
+    return (!lid_closed && !tablet_mode && sleep_phase < 2) ? 1 : 0;
+}
+
+static inline uint32_t wn8030_user_activity_interval_ms(int display_dim_or_blank, int sleep_phase)
+{
+    return (display_dim_or_blank || sleep_phase == 1) ? WN8030_USER_ACTIVITY_DIM_MS : WN8030_USER_ACTIVITY_MIN_MS;
+}
 
 static inline uint8_t wn8030_effective_backlight(uint32_t level, int input_enabled, int display_off, int sleeping, int idle_off)
 {

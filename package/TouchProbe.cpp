@@ -39,6 +39,7 @@ extern volatile uint32_t native_keyboard_lid_closed __attribute__((weak_import))
 // GopFramebuffer (NativeLegacyDisplay.cpp): 1 while the display panel is powered off or blanked.
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern volatile uint32_t sheng_sleep_phase __attribute__((weak_import));
 }
 
 extern "C" {
@@ -884,11 +885,15 @@ static void touchThread(void *, wait_result_t) {
         const auto touchTickleUserActivity = [&] {
             static uint64_t lastActivityMs = 0;
             if (touchResting()) return;
-            if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) return;
+            const uint32_t sleepPhase = &sheng_sleep_phase ? __atomic_load_n(&sheng_sleep_phase, __ATOMIC_ACQUIRE) : 0u;
+            if (sleepPhase >= 2u) return;
+            const bool panelOff = &native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u;
+            const bool sleeping = &sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
+            const uint64_t minIntervalMs = (panelOff || sleeping || sleepPhase == 1u) ? 250ull : 3000ull;
             uint64_t ns = 0;
             absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
             const uint64_t nowMs = ns / 1000000ull;
-            if (lastActivityMs && nowMs >= lastActivityMs && nowMs - lastActivityMs < 3000ull) return;
+            if (lastActivityMs && nowMs >= lastActivityMs && nowMs - lastActivityMs < minIntervalMs) return;
             if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
                 lastActivityMs = nowMs ? nowMs : 1ull;
                 root->requestUserActive(root, "sheng touch");

@@ -94,6 +94,7 @@ extern "C" {
 extern volatile uint32_t sheng_audio_mic_active __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern volatile uint32_t sheng_sleep_phase __attribute__((weak_import));
 }
 
 namespace {
@@ -154,9 +155,9 @@ struct Keyboard {
     volatile uint32_t mcuIrqs, hallIrqs;
     volatile uint32_t capsWanted, capsRequests;
     volatile uint32_t backlightWanted, backlightRequests;
-    volatile uint32_t micLedRequests, blankRequests;
+    volatile uint32_t micLedRequests, blankRequests, releaseRequests;
     // Thread state.
-    uint32_t hallSeen, capsSeen, backlightSeen, micLedSeen, blankSeen;
+    uint32_t hallSeen, capsSeen, backlightSeen, micLedSeen, blankSeen, releaseSeen;
     kb_link link;                 // whether the cover is on and whether its link is up (KeyboardLink.h)
     bool inputEnabled, lid, tablet, caps, hallPending;
     bool backlightIdleOff, lastBlanked, detachPending;
@@ -529,9 +530,10 @@ bool displayBlanked() {
 void tickleUserActivity(uint64_t now) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     Keyboard *kb = gKb;
-    if (kb->lid || kb->tablet) return;
-    if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) return;
-    if (!wn8030_rate_limit_elapsed(kb->lastUserActivityMs, now, WN8030_USER_ACTIVITY_MIN_MS)) return;
+    const int sleepPhase = &sheng_sleep_phase ? (int)__atomic_load_n(&sheng_sleep_phase, __ATOMIC_ACQUIRE) : 0;
+    if (!wn8030_allow_user_activity(kb->lid ? 1 : 0, kb->tablet ? 1 : 0, sleepPhase)) return;
+    const uint32_t intervalMs = wn8030_user_activity_interval_ms(displayBlanked() ? 1 : 0, sleepPhase);
+    if (!wn8030_rate_limit_elapsed(kb->lastUserActivityMs, now, intervalMs)) return;
     if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
         kb->lastUserActivityMs = now ? now : 1;
         root->requestUserActive(kb->hid ? kb->hid : static_cast<IOService *>(root), "sheng keyboard");
@@ -1083,6 +1085,11 @@ void serve() {
             readHall();
             kb->service.statePending = kb->link.attached;
         }
+        const uint32_t relReq = __atomic_load_n(&kb->releaseRequests, __ATOMIC_ACQUIRE);
+        if (relReq != kb->releaseSeen) {
+            kb->releaseSeen = relReq;
+            releaseInputs();
+        }
         const bool blankNow = displayBlanked();
         if (blankNow != kb->lastBlanked) {
             kb->lastBlanked = blankNow;
@@ -1148,6 +1155,7 @@ void serve() {
             kb->backlightSeen != __atomic_load_n(&kb->backlightRequests, __ATOMIC_ACQUIRE) ||
             kb->micLedSeen != __atomic_load_n(&kb->micLedRequests, __ATOMIC_ACQUIRE) ||
             kb->blankSeen != __atomic_load_n(&kb->blankRequests, __ATOMIC_ACQUIRE) ||
+            kb->releaseSeen != __atomic_load_n(&kb->releaseRequests, __ATOMIC_ACQUIRE) ||
             kb->tokenSeen != __atomic_load_n(&kb->tokenSeq, __ATOMIC_ACQUIRE))
             clear_wait(current_thread(), THREAD_AWAKENED);
         else thread_block(THREAD_CONTINUE_NULL);
@@ -1218,6 +1226,12 @@ void keyboardThread(void *, wait_result_t) {
 extern "C" void sheng_keyboard_blank_changed(void) {
     if (!gKb) return;
     __atomic_fetch_add(&gKb->blankRequests, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gWake);
+}
+
+extern "C" void sheng_keyboard_sleep_quiesce(void) {
+    if (!gKb) return;
+    __atomic_fetch_add(&gKb->releaseRequests, 1u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gWake);
 }
 

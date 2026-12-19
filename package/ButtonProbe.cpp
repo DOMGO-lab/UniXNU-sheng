@@ -23,6 +23,7 @@ extern "C" {
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
@@ -211,7 +212,13 @@ void buttonsThread(void *, wait_result_t) {
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         const uint64_t nowAbs = mach_absolute_time();
-        if (!swallow) {
+        const bool sleepingNow = &sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
+        if (!swallow && sleepingNow && (mask & kReportPower)) {
+            if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
+            mask &= ~kReportPower;
+            powerHoldUntil = 0;
+        }
+        if (!swallow && !sleepingNow) {
             if ((mask & kReportPower) && !(last & kReportPower)) {
                 powerHoldUntil = nowAbs + powerHoldDelta;
             } else if (!(mask & kReportPower) && (last & kReportPower) && powerHoldUntil && nowAbs < powerHoldUntil) {
