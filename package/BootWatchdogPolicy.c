@@ -95,8 +95,14 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
 #endif
     ;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// macOS default disabled system LaunchDaemons, written to disabled.plist on every boot (labels verified in macOS 26C5035r).
+// Applied independently of disable-jobs (which is capped at 199 bytes); enable-jobs=<label> re-enables one entry.
 static const char macos_disabled_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
- "com.apple.ReportMemoryException";
+ "com.apple.ReportMemoryException,"
+ "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,"
+ "com.apple.tailspind,com.apple.spindump,"
+ "com.apple.analyticsd,com.apple.osanalytics.osanalyticshelper,"
+ "com.apple.modelcatalogd,com.apple.triald.system";
 #endif
 static char policy[6144],jobs[200],enable_jobs[200];
 volatile int sheng_watchdog_policy_status=-1;

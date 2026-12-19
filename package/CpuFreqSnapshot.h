@@ -177,6 +177,154 @@ static inline uint32_t sheng_mem_bcm_want_tier_ex(
     return mid ? 1u : 0u;
 }
 
+#define SHENG_CPUFREQ_BRIGHT_SAVE_MAX 3u
+static inline int sheng_cpufreq_desktop_compose(
+    uint32_t bright_save,
+    int framing,
+    int render_framing,
+    int boost,
+    uint32_t gpu_busy_pm,
+    uint32_t max_busy_pm)
+{
+    return (bright_save >= 2u && framing && !render_framing && !boost &&
+            gpu_busy_pm < 400u && max_busy_pm < 700u) ? 1 : 0;
+}
+
+#define SHENG_DESKTOP_EXIT_NONE   0u
+#define SHENG_DESKTOP_EXIT_CPU    1u
+#define SHENG_DESKTOP_EXIT_GPU    2u
+#define SHENG_DESKTOP_EXIT_BOOST  3u
+#define SHENG_DESKTOP_EXIT_RENDER 4u
+#define SHENG_DESKTOP_EXIT_PANEL  5u
+#define SHENG_DESKTOP_EXIT_COUNT  6u
+struct sheng_desktop_compose_state {
+    uint32_t cpu_x16;
+    uint32_t gpu_x16;
+    uint64_t enter_ns;
+    uint64_t dwell_ns;
+    uint8_t active;
+    uint8_t last_exit;
+};
+#define SHENG_DESKTOP_CPU_ENTER_PM 800u
+#define SHENG_DESKTOP_CPU_EXIT_PM 900u
+#define SHENG_DESKTOP_GPU_ENTER_MHZ 300u
+#define SHENG_DESKTOP_GPU_EXIT_MHZ 380u
+#define SHENG_DESKTOP_TAU_NS 400000000ull
+#define SHENG_DESKTOP_ENTER_NS 200000000ull
+#define SHENG_DESKTOP_DWELL_NS 1000000000ull
+static inline uint32_t sheng_desktop_ema_x16(uint32_t avg_x16, uint32_t sample, uint64_t dt_ns)
+{
+    if (dt_ns >= SHENG_DESKTOP_TAU_NS) return sample * 16u;
+    const int64_t target = (int64_t)sample * 16;
+    const int64_t next = (int64_t)avg_x16 + (target - (int64_t)avg_x16) * (int64_t)dt_ns / (int64_t)SHENG_DESKTOP_TAU_NS;
+    return next < 0 ? 0u : (uint32_t)next;
+}
+static inline int sheng_desktop_compose_step(
+    struct sheng_desktop_compose_state *st,
+    uint64_t dt_ns,
+    int render_framing,
+    int boost,
+    int panel_off,
+    uint32_t max_busy_pm,
+    uint32_t gpu_work_mhz)
+{
+    if (!st) return 0;
+    const uint32_t cpu = max_busy_pm > 1000u ? 1000u : max_busy_pm;
+    const uint32_t gpu = gpu_work_mhz > 4000u ? 4000u : gpu_work_mhz;
+    st->cpu_x16 = sheng_desktop_ema_x16(st->cpu_x16, cpu, dt_ns);
+    st->gpu_x16 = sheng_desktop_ema_x16(st->gpu_x16, gpu, dt_ns);
+    const uint32_t cpu_avg = st->cpu_x16 / 16u, gpu_avg = st->gpu_x16 / 16u;
+    if (boost || render_framing || panel_off) {
+        if (st->active) st->last_exit = boost ? SHENG_DESKTOP_EXIT_BOOST : render_framing ? SHENG_DESKTOP_EXIT_RENDER : SHENG_DESKTOP_EXIT_PANEL;
+        st->active = 0u;
+        st->enter_ns = 0u;
+        st->dwell_ns = 0u;
+        return 0;
+    }
+    if (st->active) {
+        st->dwell_ns += dt_ns;
+        if (st->dwell_ns >= SHENG_DESKTOP_DWELL_NS &&
+            (cpu_avg >= SHENG_DESKTOP_CPU_EXIT_PM || gpu_avg >= SHENG_DESKTOP_GPU_EXIT_MHZ)) {
+            st->last_exit = cpu_avg >= SHENG_DESKTOP_CPU_EXIT_PM ? SHENG_DESKTOP_EXIT_CPU : SHENG_DESKTOP_EXIT_GPU;
+            st->active = 0u;
+            st->enter_ns = 0u;
+            st->dwell_ns = 0u;
+        }
+        return st->active;
+    }
+    if (cpu_avg < SHENG_DESKTOP_CPU_ENTER_PM && gpu_avg < SHENG_DESKTOP_GPU_ENTER_MHZ) {
+        st->enter_ns += dt_ns;
+        if (st->enter_ns >= SHENG_DESKTOP_ENTER_NS) {
+            st->active = 1u;
+            st->dwell_ns = 0u;
+        }
+    } else {
+        st->enter_ns = 0u;
+    }
+    return st->active;
+}
+
+#define SHENG_BURST_TAU_NS 128000000ull
+#define SHENG_BURST_SUSTAIN_NS 64000000ull
+#define SHENG_BURST_HEAVY_PM 700u
+typedef struct {
+    uint32_t avg_x16;
+    uint32_t heavy_ns;
+} sheng_burst_filter_state;
+static inline int sheng_burst_filter_active(
+    uint32_t bright_save,
+    uint32_t panel_off,
+    uint32_t power_mode,
+    int boost,
+    int framing,
+    int has_gpu_render,
+    uint32_t gpu_busy_pm)
+{
+    return (bright_save >= 3u && !panel_off && power_mode == SHENG_CPUFREQ_PM_AUTO && !boost && !framing &&
+            !has_gpu_render && gpu_busy_pm < 50u) ? 1 : 0;
+}
+static inline uint32_t sheng_burst_filter_step(sheng_burst_filter_state *st, uint32_t busy_pm, uint64_t dt_ns, int on)
+{
+    if (!st) return busy_pm;
+    if (busy_pm < SHENG_BURST_HEAVY_PM) {
+        st->heavy_ns = 0u;
+    } else if (st->heavy_ns < SHENG_BURST_SUSTAIN_NS) {
+        st->heavy_ns = dt_ns >= SHENG_BURST_SUSTAIN_NS - st->heavy_ns ? (uint32_t)SHENG_BURST_SUSTAIN_NS : st->heavy_ns + (uint32_t)dt_ns;
+    }
+    if (!on || st->heavy_ns >= SHENG_BURST_SUSTAIN_NS) {
+        st->avg_x16 = busy_pm * 16u;
+        return busy_pm;
+    }
+    if (dt_ns >= SHENG_BURST_TAU_NS) {
+        st->avg_x16 = busy_pm * 16u;
+    } else {
+        const int64_t avg = (int64_t)st->avg_x16;
+        st->avg_x16 = (uint32_t)(avg + ((int64_t)busy_pm * 16 - avg) * (int64_t)dt_ns / (int64_t)SHENG_BURST_TAU_NS);
+    }
+    const uint32_t avg_pm = st->avg_x16 / 16u;
+    return avg_pm < busy_pm ? avg_pm : busy_pm;
+}
+
+static inline uint32_t sheng_mem_bcm_want_tier_b2(
+    uint8_t *hi_streak,
+    uint32_t bright_save,
+    int framing,
+    int render_framing,
+    int has_gpu_render,
+    int desktop_compose,
+    uint64_t busy1,
+    uint64_t busy2,
+    uint32_t sum_busy_pm,
+    uint64_t *down_hold_ns_out)
+{
+    if (desktop_compose) {
+        const uint32_t t = sheng_mem_bcm_want_tier_ex(hi_streak, 1u, 0, 0, busy1, busy2, sum_busy_pm, down_hold_ns_out);
+        return t < 1u ? 1u : t;
+    }
+    return sheng_mem_bcm_want_tier_ex(hi_streak, bright_save, framing, (has_gpu_render || render_framing) ? 1 : 0,
+                                      busy1, busy2, sum_busy_pm, down_hold_ns_out);
+}
+
 static inline sheng_cpufreq_policy sheng_cpufreq_compute_policy_ex(
     uint32_t power_mode,
     uint32_t panel_off,
@@ -362,6 +510,43 @@ static inline unsigned sheng_cpufreq_l3_target_index_ex(
     }
     if (max_busy_pm < 150u && gpu_busy_pm < 30u) return 0u;
     return top / 3u;
+}
+
+static inline unsigned sheng_cpufreq_l3_target_index_b2(
+    unsigned l3_count,
+    uint8_t l3_mode,
+    uint32_t max_busy_pm,
+    int framing,
+    int boost,
+    uint32_t gpu_busy_pm,
+    int idle_l3_save,
+    int idle_quiet,
+    int desktop_compose)
+{
+    if (!l3_count) return 0u;
+    if (desktop_compose && l3_mode >= SHENG_CPUFREQ_L3_MAX) {
+        const unsigned top = l3_count - 1u;
+        return max_busy_pm >= 350u ? (top * 2u) / 3u : top / 2u;
+    }
+    return sheng_cpufreq_l3_target_index_ex(l3_count, l3_mode, max_busy_pm, framing, boost,
+                                            gpu_busy_pm, idle_l3_save, idle_quiet);
+}
+
+static inline unsigned sheng_cpufreq_l3_target_index_b3(
+    unsigned l3_count,
+    uint8_t l3_mode,
+    uint32_t max_busy_pm,
+    int framing,
+    int boost,
+    uint32_t gpu_busy_pm,
+    int idle_l3_save,
+    int idle_quiet,
+    int desktop_compose,
+    int burst_filter)
+{
+    const int half = desktop_compose || (burst_filter && idle_l3_save && !idle_quiet && max_busy_pm < SHENG_BURST_HEAVY_PM);
+    return sheng_cpufreq_l3_target_index_b2(l3_count, l3_mode, max_busy_pm, framing, boost, gpu_busy_pm,
+                                            idle_l3_save, idle_quiet, half ? 1 : 0);
 }
 
 typedef struct {
