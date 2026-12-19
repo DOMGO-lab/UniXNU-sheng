@@ -24,12 +24,14 @@
 #include "WcnPower.h"
 #include "BluetoothFirmware.h"
 #include "BluetoothHciTrace.h"
+#include "BluetoothSleepPolicy.h"
 
 extern "C" int armcpu_spi_attach(uint32_t,bool,void(*)(void *),void *,uint32_t *,uint64_t *);
 extern "C" int armcpu_spi_share(uint32_t,void(*)(void *),void *);
 extern "C" int armcpu_spi_mask(uint32_t,bool);
 extern "C" volatile int native_gpu_addon_stage;
 extern "C" volatile uint32_t native_wifi_stats[29];
+extern "C" volatile uint32_t sheng_sleep_phase __attribute__((weak_import));
 extern "C" {
 volatile uint64_t native_bluetooth_stats[32];
 uint8_t native_bluetooth_boot_rx[512];
@@ -73,8 +75,18 @@ struct Bluetooth {
     uint8_t address[6];
     bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
     bool sleep_quiesced,sleep_gated_by_us;
+    uint64_t woke_grace_until;
+    uint32_t recovery_attempts;
     uint8_t loop_rx[16];unsigned loop_length;
 } bt;
+struct BtSleepDiag {
+    uint32_t stats[8]; // [0] quiesces, [1] resumes, [2] fallbacks, [3] darkwake_serviced, [4] close_deferred, [5] recoveries, [6] last_quiesce_ms, [7] state
+};
+BtSleepDiag *gBtSleepDiag;
+BtSleepDiag *btSleepDiag() {
+    if (!gBtSleepDiag) gBtSleepDiag = static_cast<BtSleepDiag *>(IOMallocZero(sizeof(BtSleepDiag)));
+    return gBtSleepDiag;
+}
 constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
 constexpr uint32_t kBtEnableCfg=(7u<<6)|(1u<<9); // bt-en-pins: 16 mA, no bias, output
 constexpr uint32_t kDmaBytes=32768;
@@ -444,16 +456,29 @@ void powerResult(bool enabled,int error) {
     if(error && bt.geni.error)printf("[bluetooth uart] error=%d irq=%x/%x/%x/%x\n",bt.geni.error,bt.geni.fault_irq[0],bt.geni.fault_irq[1],bt.geni.fault_irq[2],bt.geni.fault_irq[3]);
 }
 void sleepQuiesceOnWorker() {
+    const uint32_t seq = __atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE);
     if (!bt.sleep_quiesced) {
+        const uint64_t t0 = nowNs(nullptr);
+        BtSleepDiag *diag = btSleepDiag();
         if (bt.powered) {
             if (!bt.gated) {
-                int ce = clockVote(nullptr, false);
+                int ce = -EBUSY;
+                for (unsigned attempt = 0; attempt < BT_SLEEP_QUIESCE_RETRIES; ++attempt) {
+                    ce = clockVote(nullptr, false);
+                    if (ce == 0) break;
+                    if (attempt + 1u < BT_SLEEP_QUIESCE_RETRIES) {
+                        pump(nullptr);
+                        waitUntil(nullptr, nowNs(nullptr) + 10000000ULL);
+                    }
+                }
                 if (ce == 0) {
                     bt.sleep_gated_by_us = true;
                 } else {
+                    if (diag) diag->stats[2] = diag->stats[2] + 1;
                     // Fallback if IBS clockVote raced with active traffic: force UART14 DMA quiesce before platform sleep.
                     if (bt.geni.state == QBT_GENI_RUN) (void)quiesce();
                     irqMask(nullptr, true);
+                    disarmRxWake();
                     uwr(nullptr, 0x2ac, 0x80000001u);
                     if (bt.clocked && serialClock(false)) bt.gated = true;
                     bt.sleep_gated_by_us = true;
@@ -463,17 +488,35 @@ void sleepQuiesceOnWorker() {
             }
         }
         bt.sleep_quiesced = true;
+        if (diag) {
+            diag->stats[0] = diag->stats[0] + 1;
+            diag->stats[6] = static_cast<uint32_t>((nowNs(nullptr) - t0) / 1000000ULL);
+            diag->stats[7] = BtSleepQuiesced;
+        }
     }
-    __atomic_store_n(&bt.sleep_acked, __atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&bt.sleep_acked, seq, __ATOMIC_RELEASE);
 }
 void sleepResumeOnWorker() {
     if (!bt.sleep_quiesced) return;
     bt.sleep_quiesced = false;
+    __atomic_store_n(&bt.woke_grace_until, nowNs(nullptr) + BT_SLEEP_WAKE_GRACE_NS, __ATOMIC_RELEASE);
+    BtSleepDiag *diag = btSleepDiag();
+    if (diag) {
+        diag->stats[1] = diag->stats[1] + 1;
+        if (diag->stats[7] == BtSleepQuiesced) diag->stats[7] = BtSleepAwake;
+    }
     if (!bt.powered) {bt.sleep_gated_by_us = false; return;}
     if (bt.sleep_gated_by_us) {
         bt.sleep_gated_by_us = false;
-        if (bt.gated) (void)clockVote(nullptr, true);
-        else if (bt.geni.state == QBT_GENI_STOPPED) (void)qbt_geni_resume(&bt.geni);
+        int rc = 0;
+        if (bt.gated) rc = clockVote(nullptr, true);
+        else if (bt.geni.state == QBT_GENI_STOPPED) rc = qbt_geni_resume(&bt.geni);
+        if (rc != 0 || bt.geni.state == QBT_GENI_FAILED) {
+            if (diag) diag->stats[5] = diag->stats[5] + 1;
+            if (bt.clocked && stopEngine() == 0 && prepareEngine() == 0) {
+                (void)qbt_geni_start(&bt.geni);
+            }
+        }
         irqMask(nullptr, false);
     }
 }
@@ -514,15 +557,49 @@ void worker(void *,wait_result_t) {
 #endif
         if (__atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE)) {
             sleepQuiesceOnWorker();
-            waitUntil(nullptr, UINT64_MAX);
-            continue;
+            const int ackedMatches = sheng_bt_sleep_quiesce_seq_reached(
+                __atomic_load_n(&bt.sleep_acked, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE));
+            const int hwSleeping = (&sheng_sleep_phase &&
+                __atomic_load_n(&sheng_sleep_phase, __ATOMIC_ACQUIRE) >= 2u) ? 1 : 0;
+            const uint32_t pendingPower = __atomic_load_n(&bt.power_request, __ATOMIC_ACQUIRE);
+            const uint32_t pendingTx = qbt_transport_tx_pending();
+            if (sheng_bt_should_resume_for_work(1u, ackedMatches, hwSleeping, pendingPower, pendingTx)) {
+                __atomic_store_n(&bt.sleep_requested, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&bt.woke_grace_until, nowNs(nullptr) + BT_SLEEP_WAKE_GRACE_NS, __ATOMIC_RELEASE);
+                if (BtSleepDiag *diag = btSleepDiag()) {
+                    diag->stats[3] = diag->stats[3] + 1;
+                    diag->stats[7] = BtSleepDarkWakeResumed;
+                }
+            } else {
+                waitUntil(nullptr, UINT64_MAX);
+                continue;
+            }
         }
         if (bt.sleep_quiesced) sleepResumeOnWorker();
         uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
-        if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);}
+        if(command){
+            if(command==1)bt.recovery_attempts=0;
+            e=command==1?powerOn():powerOff();
+            if(e && command==1)(void)powerOff();
+            powerResult(command==1,e);
+            if(command==1 && !e)closeAt=0;
+        }
         if(bt.powered) {
             pump(nullptr);bool active=qbt_transport_active();
-            if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
+            if(sheng_bt_should_cancel_close(active?1:0,__atomic_load_n(&bt.power_request,__ATOMIC_ACQUIRE)))closeAt=0;
+            if(active!=bt.service){
+                qbt_set_service(bt.core,active);bt.service=active;
+                if(active){closeAt=0;bt.recovery_attempts=0;}
+                else {
+                    const uint64_t graceUntil=__atomic_load_n(&bt.woke_grace_until,__ATOMIC_ACQUIRE);
+                    const uint64_t now=nowNs(nullptr);
+                    const int recentlyWoke=now<graceUntil?1:0;
+                    const uint32_t graceMs=sheng_bt_close_grace_ms(recentlyWoke);
+                    if(recentlyWoke){if(BtSleepDiag *diag=btSleepDiag())diag->stats[4]=diag->stats[4]+1;}
+                    closeAt=now+(uint64_t)graceMs*1000000ULL;
+                }
+            }
             uint32_t wantCoex=__atomic_load_n(&bt.awdl_coex_want,__ATOMIC_ACQUIRE);
             if(wantCoex!=bt.awdl_coex_applied){bt.awdl_coex_applied=wantCoex;qbt_set_wifi_coex(bt.core,wantCoex!=0);}
             uint8_t tx[2048];size_t room=qbt_transmit_capacity(bt.core);
@@ -530,8 +607,18 @@ void worker(void *,wait_result_t) {
             if(room){uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);if(n && qbt_transmit(bt.core,tx,n))e=-EIO;}
             qbt_step(bt.core);
             struct qbt_info info;qbt_get_info(bt.core,&info);
-            if(info.state==3 || bt.geni.state==QBT_GENI_FAILED || (closeAt && nowNs(nullptr)>=closeAt)) {
-                int error=info.state==3?info.error:bt.geni.error;
+            const bool coreFailed=(info.state==3);
+            const bool geniFailed=(bt.geni.state==QBT_GENI_FAILED);
+            if(sheng_bt_should_recover_core(coreFailed?1:0,geniFailed?1:0,active?1:0,command,bt.recovery_attempts)) {
+                bt.recovery_attempts++;
+                if(BtSleepDiag *diag=btSleepDiag())diag->stats[5]=diag->stats[5]+1;
+                (void)powerOff();
+                e=powerOn();
+                if(e)(void)powerOff();
+                powerResult(true,e);
+                if(!e)closeAt=0;
+            } else if(coreFailed || geniFailed || (closeAt && nowNs(nullptr)>=closeAt)) {
+                int error=coreFailed?info.error:bt.geni.error;
                 (void)powerOff();powerResult(false,error);closeAt=0;
             }
         }
@@ -571,17 +658,28 @@ void worker(void *,wait_result_t) {
 extern "C" void sheng_bt_sleep_quiesce(void);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 IOReturn btSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
+    int pmEvent = BtSleepPmOther;
     switch (message) {
     case kIOMessageSystemWillSleep:
+        pmEvent = BtSleepPmWillSleep;
         sheng_bt_sleep_quiesce();
         break;
     case kIOMessageSystemWillNotSleep:
+        pmEvent = BtSleepPmWillNotSleep;
+        break;
+    case kIOMessageSystemWillPowerOn:
+        pmEvent = BtSleepPmWillPowerOn;
+        break;
     case kIOMessageSystemHasPoweredOn:
-        __atomic_store_n(&bt.sleep_requested, 0u, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) wake(nullptr);
+        pmEvent = BtSleepPmHasPoweredOn;
         break;
     default:
         break;
+    }
+    if (sheng_bt_should_clear_sleep_on_pm(pmEvent)) {
+        __atomic_store_n(&bt.sleep_requested, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&bt.woke_grace_until, nowNs(nullptr) + BT_SLEEP_WAKE_GRACE_NS, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) wake(nullptr);
     }
     return kIOReturnSuccess;
 }
@@ -594,9 +692,14 @@ extern "C" void sheng_bt_sleep_quiesce(void) {
                                  : __atomic_add_fetch(&bt.sleep_seq, 1u, __ATOMIC_ACQ_REL);
     wake(nullptr);
     for (unsigned i = 0; i < 60u; ++i) {
-        if ((int32_t)(__atomic_load_n(&bt.sleep_acked, __ATOMIC_ACQUIRE) - seq) >= 0) break;
+        if (sheng_bt_sleep_quiesce_seq_reached(__atomic_load_n(&bt.sleep_acked, __ATOMIC_ACQUIRE), seq)) break;
         IOSleep(5);
     }
+}
+extern "C" int sheng_bluetooth_sleep_stats(uint32_t out[8]) {
+    if (!gBtSleepDiag) return 0;
+    for (unsigned i = 0; i < 8; ++i) out[i] = gBtSleepDiag->stats[i];
+    return 1;
 }
 extern "C" size_t sheng_bluetooth_hci_dump(char *out, size_t capacity, uint64_t *cursor) {
     return bt_hci_dump(__atomic_load_n(&hci_trace, __ATOMIC_ACQUIRE), out, capacity, cursor);
