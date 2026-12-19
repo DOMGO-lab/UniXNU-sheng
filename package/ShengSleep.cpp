@@ -8,6 +8,8 @@
 // A system sleep/wake interest reads the lid as the sleep begins and, after a wake by the lid or the power key, claims the wake and asks
 // the power manager for user activity, so that the system wakes fully (display on) rather than dark; it logs the wake and ArmCpu's
 // counters ("sheng sleep:").
+// With kern.unixnu_sleep_system (ShengSleepSystem.cpp), prepare also writes the RSC sleep/wake sets and arms the lid's PDC pin (its
+// line, INTID SHENG_PDC_LID_INTID, is the third wake source: the lid as the always-on PDC sees it), and restore takes them back.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -21,6 +23,7 @@
 #endif
 extern "C" {
 #include "ShengSleep.h"
+#include "ShengSleepSystem.h"
 #include "TouchBoard.h"
 }
 #include "ShengPowerPolicy.h"
@@ -46,10 +49,12 @@ static_assert(sizeof(armcpu_sleep_stats) == 48, "armcpu_sleep_stats differs from
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *) __attribute__((weak_import));
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((weak_import));
 extern "C" int sheng_buttons_sleep_check(void) __attribute__((weak_import));   // ButtonProbe.cpp
+extern "C" void sheng_keyboard_sleep_quiesce(void) __attribute__((weak_import)); // KeyboardProbe.cpp
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import));   // WifiAwdl.cpp
 extern "C" void sheng_wifi_sleep_radio(int sleeping) __attribute__((weak_import));          // WifiNet.cpp
 extern "C" void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));   // ShengDisplayStandby.cpp
 extern "C" void sheng_display_standby_wake_async(void) __attribute__((weak_import));      // ShengDisplayStandby.cpp
+extern "C" void sheng_battery_sleep_quiesce(void) __attribute__((weak_import));             // ShengBattery.cpp
 extern "C" void sheng_dp_sleep_quiesce(void) __attribute__((weak_import));                // ShengDp.cpp
 extern "C" void sheng_dp_sleep_wake(void) __attribute__((weak_import));                   // ShengDp.cpp
 extern "C" void boot_reset_watchdog_ping(void) __attribute__((weak_import));   // BootReset.c
@@ -57,6 +62,14 @@ extern "C" int boot_reset_watchdog_sleep_suspend(void) __attribute__((weak_impor
 extern "C" void boot_reset_watchdog_sleep_resume(void) __attribute__((weak_import));   // BootReset.c
 extern "C" int armcpu_sleep_register_deep(int (*)(void), void (*)(void)) __attribute__((weak_import));   // ArmCpu
 extern "C" int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));          // ArmCpu
+extern "C" int sheng_panel_power_control(int set, int value);      // ShengPanelPower.cpp (same archive)
+extern "C" volatile uint32_t sheng_wifi_sleep_off_enabled;         // WifiNet.cpp (same archive)
+extern "C" void sheng_sleep_system_prepare(int lid_closed);      // ShengSleepSystem.cpp (same board archive)
+extern "C" void sheng_sleep_system_restore(void);                // ShengSleepSystem.cpp
+extern "C" void sheng_sleep_system_note_pdc_wake(void);          // ShengSleepSystem.cpp
+extern "C" uint32_t sheng_sleep_system_wake_spi(void);           // ShengSleepSystem.cpp
+extern "C" void sheng_sleep_system_will_sleep(void);             // ShengSleepSystem.cpp
+extern "C" void sheng_sleep_system_did_wake(void);               // ShengSleepSystem.cpp
 extern "C" {extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));}
 extern "C" {extern volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));}
 // [0] stage (1 probing, 2 registered, negatives: the step that failed), [1] sleeps, [2] lid wakes, [3] power wakes, [4] lid reads closed
@@ -65,6 +78,8 @@ extern "C" {
 volatile int32_t sheng_sleep_stats[8];
 // 1 between kIOMessageSystemWillSleep and kIOMessageSystemHasPoweredOn/WillNotSleep so board governor threads quiesce MMIO/RPMh/HFI.
 volatile uint32_t sheng_system_sleeping;
+// 0 = awake, 1 = WillSleep preparing (userspace/touchpad can still abort), 2 = inside ArmCpu prepare()/restore() pre-halt.
+volatile uint32_t sheng_sleep_phase;
 }
 
 namespace {
@@ -78,7 +93,8 @@ uintptr_t gTlmm;
 uint32_t gSaved[SHENG_SLEEP_GPIO_COUNT], gAsleep[SHENG_SLEEP_GPIO_COUNT];
 volatile int gLidClosedAtSleep;
 volatile int gSource;   // sheng_wake_source of the last wake
-const uint32_t kWakeSpis[] = {SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID};
+// The lid's PDC line only counts once ShengSleepSystem.cpp attached it: ArmCpu keeps a wake source only when it is enabled awake.
+const uint32_t kWakeSpis[] = {SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID, SHENG_PDC_LID_INTID};
 
 volatile uint32_t *reg(uint32_t gpio, uint32_t offset) {
     return reinterpret_cast<volatile uint32_t *>(gTlmm + static_cast<uintptr_t>(gpio) * TB_GPIO_STRIDE + offset);
@@ -92,9 +108,12 @@ void prepare() {
     sheng_sleep_tlmm_keep(gSaved, gAsleep);
     // Closed as the sleep began, or now: a sleep again from a dark wake gets no will-sleep notification.
     // Honor IOPMrootDomain WakeOnClamshell setting: when disabled, mask the lid pin interrupt while asleep.
-    const uint32_t lidArmedCfg = sheng_sleep_lid_cfg(gSaved[SHENG_SLEEP_LID_GPIO], gLidClosedAtSleep || lidClosed());
+    const int closedAtSleep = gLidClosedAtSleep || lidClosed();
+    const uint32_t lidArmedCfg = sheng_sleep_lid_cfg(gSaved[SHENG_SLEEP_LID_GPIO], closedAtSleep);
     gAsleep[SHENG_SLEEP_LID_GPIO] = sheng_power_lid_sleep_cfg(gSaved[SHENG_SLEEP_LID_GPIO], lidArmedCfg,
                                                               SHENG_SLEEP_INTR_ENABLE, sheng_power_read_settings());
+    // The lid's PDC pin as the TLMM pin: level high (open) when the lid was closed and the user lets it wake the system.
+    const bool lidPdc = closedAtSleep && sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
         if (sheng_sleep_pin_usable(i) && gAsleep[i] != gSaved[i]) *reg(i, kIntrCfg) = gAsleep[i];
     }
@@ -102,6 +121,8 @@ void prepare() {
     // moving while asleep raises the summary.
     if (sheng_sleep_clear_lid_status(lidClosed())) *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
     barrier();
+    sheng_sleep_system_prepare(lidPdc ? 1 : 0);
+    __atomic_store_n(&sheng_sleep_phase, 2u, __ATOMIC_RELEASE);
     sheng_sleep_stats[1] = sheng_sleep_stats[1] + 1;
 }
 
@@ -114,10 +135,21 @@ int shouldWake(uint32_t intid) {
         return 0;
     }
     if (intid == SHENG_SLEEP_POWER_INTID && sheng_buttons_sleep_check && sheng_buttons_sleep_check()) {gSource = ShengWakePower; return 1;}
+    // The lid through the PDC (level high = open): nothing latched to clear; a closed lid here is a glitch the wait rides out.
+    if (intid == SHENG_PDC_LID_INTID && sheng_sleep_system_wake_spi() == intid) {
+        if (sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL) && !lidClosed()) {
+            sheng_sleep_system_note_pdc_wake();
+            gSource = ShengWakeLid;
+            return 1;
+        }
+        sheng_sleep_stats[4] = sheng_sleep_stats[4] + 1;
+    }
     return 0;
 }
 
 void restore() {
+    __atomic_store_n(&sheng_sleep_phase, 1u, __ATOMIC_RELEASE);
+    sheng_sleep_system_restore();
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
         if (sheng_sleep_pin_usable(i) && gAsleep[i] != gSaved[i]) *reg(i, kIntrCfg) = gSaved[i];
     }
@@ -149,46 +181,86 @@ uint64_t counterMs(uint64_t ticks) {
     return hz ? ticks / (hz / 1000) : 0;
 }
 
+uint64_t nowMsAbs(uint64_t startAbs) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - startAbs, &ns);
+    return ns / 1000000ull;
+}
+
 IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
     IOPMrootDomain *root = IOService::getPMRootDomain();
     switch (message) {
     case kIOMessageSystemWillSleep: {
+        const uint64_t t0 = mach_absolute_time();
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sheng_sleep_phase, 1u, __ATOMIC_RELEASE);
+        if (sheng_keyboard_sleep_quiesce) sheng_keyboard_sleep_quiesce();
+        const uint64_t tKb = nowMsAbs(t0);
+        uint64_t tMark = mach_absolute_time();
         if (sheng_audio_sleep_quiesce) sheng_audio_sleep_quiesce();
+        const uint64_t tAud = nowMsAbs(tMark); tMark = mach_absolute_time();
         if (sheng_bt_sleep_quiesce) sheng_bt_sleep_quiesce();
+        const uint64_t tBt = nowMsAbs(tMark); tMark = mach_absolute_time();
         if (sheng_gpu_sleep_quiesce) sheng_gpu_sleep_quiesce();
+        const uint64_t tGpu = nowMsAbs(tMark); tMark = mach_absolute_time();
         if (sheng_cpufreq_sleep_quiesce) sheng_cpufreq_sleep_quiesce();
+        const uint64_t tCpu = nowMsAbs(tMark); tMark = mach_absolute_time();
         if (sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
+        const uint64_t tAwdl = nowMsAbs(tMark); tMark = mach_absolute_time();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
+        const uint64_t tWifi = nowMsAbs(tMark); tMark = mach_absolute_time();
         if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
+        const uint64_t tDp = nowMsAbs(tMark); tMark = mach_absolute_time();
         if (sheng_display_standby_sleep_quiesce) sheng_display_standby_sleep_quiesce();
+        const uint64_t tDisp = nowMsAbs(tMark); tMark = mach_absolute_time();
+        if (sheng_battery_sleep_quiesce) sheng_battery_sleep_quiesce();
+        const uint64_t tBat = nowMsAbs(tMark); tMark = mach_absolute_time();
+        sheng_sleep_system_will_sleep();
+        const uint64_t tSys = nowMsAbs(tMark);
         gLidClosedAtSleep = lidClosed();
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
-        IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s\n", gLidClosedAtSleep ? "closed" : "open",
-              (lidArmed() && wakeOnLid) ? "yes" : "NO", powerArmed() ? "yes" : "NO");
+        IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s (ms total=%llu kb=%llu aud=%llu bt=%llu gpu=%llu cpu=%llu awdl=%llu wifi=%llu dp=%llu disp=%llu bat=%llu sys=%llu)\n",
+              gLidClosedAtSleep ? "closed" : "open",
+              (lidArmed() && wakeOnLid) ? "yes" : "NO", powerArmed() ? "yes" : "NO",
+              nowMsAbs(t0), tKb, tAud, tBt, tGpu, tCpu, tAwdl, tWifi, tDp, tDisp, tBat, tSys);
         break;
     }
-    case kIOMessageSystemWillNotSleep:
+    case kIOMessageSystemWillNotSleep: {
+        const uint64_t t0 = mach_absolute_time();
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sheng_sleep_phase, 0u, __ATOMIC_RELEASE);
+        sheng_sleep_system_did_wake();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
+        IOLog("sheng sleep: will-not-sleep (%llu ms)\n", nowMsAbs(t0));
         break;
+    }
     case kIOMessageSystemWillPowerOn:
+        IOLog("sheng sleep: will-power-on src=%d\n", gSource);
         if (root && gSource != ShengWakeNone) root->claimSystemWakeEvent(root, kWakeEventSource, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
         break;
     case kIOMessageSystemHasPoweredOn: {
+        const uint64_t t0 = mach_absolute_time();
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sheng_sleep_phase, 0u, __ATOMIC_RELEASE);
+        sheng_sleep_system_did_wake();
+        uint64_t tMark = mach_absolute_time();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
+        const uint64_t tDisp = nowMsAbs(tMark); tMark = mach_absolute_time();
         if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
+        const uint64_t tDp = nowMsAbs(tMark); tMark = mach_absolute_time();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
+        const uint64_t tWifi = nowMsAbs(tMark);
         const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
         sheng_sleep_stats[7] = sheng_sleep_stats[7] + 1;
         // asleep_ticks are counter ticks (CNTFRQ), not the Mach timebase.
         IOLog("sheng sleep: woke by %s (intid %u) after %llu ms; sleeps %u, spurious %u, masked %u, ticks %u, unarmed %u, cpu_off failures "
-              "%u, phase %u\n", sheng_sleep_woke_by(st.last_reason, gSource), st.last_intid, counterMs(st.asleep_ticks), st.entries,
-              st.spurious, st.masked, st.ticks, st.unarmed, st.cpu_off_failures, st.phase);
+              "%u, phase %u (wake_ms total=%llu disp=%llu dp=%llu wifi=%llu)\n",
+              sheng_sleep_woke_by(st.last_reason, gSource), st.last_intid, counterMs(st.asleep_ticks), st.entries,
+              st.spurious, st.masked, st.ticks, st.unarmed, st.cpu_off_failures, st.phase,
+              nowMsAbs(t0), tDisp, tDp, tWifi);
         if (root && gSource != ShengWakeNone) root->requestUserActive(root, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
         break;
     }
@@ -211,10 +283,17 @@ void sleepThread(void *, wait_result_t) {
     sheng_sleep_stats[5] = rc;
     if (rc) {sheng_sleep_stats[0] = -3; IOLog("sheng sleep: ArmCpu refused the wake sources (%d)\n", rc); return;}
     if (armcpu_sleep_register_deep) (void)armcpu_sleep_register_deep(tickSuspend, tickResume);
-    // Default platform-sleep PSCI deep wait to core-level 0x40000004 (cluster collapse 0x41000044 resets to fastboot on lid wake).
+    // Apply hardware-verified sheng sleep defaults (each independently overridable via boot-arg or runtime sysctl).
+    // Default to core-level PSCI power-down 0x40000004 (cluster collapse 0x41000044 resets to fastboot on lid wake).
     uint32_t psciArg = 0;
     if (!PE_parse_boot_argn("platform-sleep-psci", &psciArg, sizeof psciArg) && armcpu_sleep_psci_control)
         (void)armcpu_sleep_psci_control(1, 0x40000004u);
+    uint32_t wifiSleep = 2u;
+    if (!PE_parse_boot_argn("wifi-sleep-off", &wifiSleep, sizeof wifiSleep)) wifiSleep = 2u;
+    if (wifiSleep <= 3u) __atomic_store_n(&sheng_wifi_sleep_off_enabled, wifiSleep, __ATOMIC_RELEASE);
+    uint32_t biasSleep = 1u;
+    if (!PE_parse_boot_argn("panel-bias-sleep", &biasSleep, sizeof biasSleep)) biasSleep = 1u;
+    if (biasSleep <= 2u) (void)sheng_panel_power_control(1, static_cast<int>(biasSleep));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     IONotifier *notifier = nullptr;
     for (unsigned tries = 0; tries <= 240 && !notifier; ++tries) {

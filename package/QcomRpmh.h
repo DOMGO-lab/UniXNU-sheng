@@ -43,6 +43,14 @@ unsigned qcom_rpmh_active_request(const QcomRscLayout *l, unsigned tcs, const ui
                                   QcomRpmhWrite *writes, unsigned capacity);
 /* The writes that return the TCS to idle after its done interrupt. */
 unsigned qcom_rpmh_finish(const QcomRscLayout *l, unsigned tcs, QcomRpmhWrite *writes, unsigned capacity);
+/* The writes of a sleep or wake set (rpmh-rsc.c __tcs_buffer_write): count (<= 4) data commands in TCS tcs, one of the RSC's sleep or
+ * wake TCSes, then their command enables. No control write and no trigger: the RSC sends the sleep set itself when the subsystem
+ * powers down and the wake set when it comes back. response: ask for completion (rpmh.c: wake sets are always complete, sleep sets
+ * are not). Returns the number of writes, 0 on bad arguments. */
+unsigned qcom_rpmh_set_request(const QcomRscLayout *l, unsigned tcs, const uint32_t *addresses, const uint32_t *values, unsigned count,
+                               int response, QcomRpmhWrite *writes, unsigned capacity);
+/* The write that empties a sleep or wake TCS (rpmh_rsc_invalidate): its command enables off. */
+unsigned qcom_rpmh_invalidate(const QcomRscLayout *l, unsigned tcs, QcomRpmhWrite *writes, unsigned capacity);
 
 #ifdef __cplusplus
 }

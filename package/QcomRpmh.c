@@ -57,6 +57,7 @@ QcomRscLayout qcom_rsc_layout(uint32_t drv_id)
 }
 
 #define MSGID_WRITE_RESPONSE (8u | 1u << 8 | 1u << 16)  /* 4-byte payload code, response requested, write */
+#define MSGID_WRITE (8u | 1u << 16)                     /* the same without the response */
 #define CONTROL_ACTIVE_MODE (1u << 16)
 #define CONTROL_TRIGGER (1u << 24)
 
@@ -91,4 +92,27 @@ unsigned qcom_rpmh_finish(const QcomRscLayout *l, unsigned tcs, QcomRpmhWrite *w
     w[1] = (QcomRpmhWrite){base + l->control, 0};
     w[2] = (QcomRpmhWrite){base + l->cmd_enable, 0};
     return 3;
+}
+
+unsigned qcom_rpmh_set_request(const QcomRscLayout *l, unsigned tcs, const uint32_t *addresses, const uint32_t *values, unsigned count,
+                               int response, QcomRpmhWrite *w, unsigned capacity)
+{
+    if (!count || count > 4 || capacity < 3 * count + 1) return 0;
+    const uint32_t base = l->tcs_stride * tcs;
+    unsigned n = 0;
+    for (unsigned c = 0; c < count; ++c) {
+        const uint32_t cmd = base + l->cmd_stride * c;
+        w[n++] = (QcomRpmhWrite){cmd + l->cmd_msgid, response ? MSGID_WRITE_RESPONSE : MSGID_WRITE};
+        w[n++] = (QcomRpmhWrite){cmd + l->cmd_addr, addresses[c]};
+        w[n++] = (QcomRpmhWrite){cmd + l->cmd_data, values[c]};
+    }
+    w[n++] = (QcomRpmhWrite){base + l->cmd_enable, (1u << count) - 1};
+    return n;
+}
+
+unsigned qcom_rpmh_invalidate(const QcomRscLayout *l, unsigned tcs, QcomRpmhWrite *w, unsigned capacity)
+{
+    if (capacity < 1) return 0;
+    w[0] = (QcomRpmhWrite){l->tcs_stride * tcs + l->cmd_enable, 0};
+    return 1;
 }

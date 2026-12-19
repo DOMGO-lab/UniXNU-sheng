@@ -674,6 +674,8 @@ bool start()
 }
 }  // namespace
 
+extern "C" int sheng_video_sleep_votes(void) {return v.voted ? 1 : 0;}
+
 extern "C" void qcom_iris_video_publish(void) __attribute__((weak_import));
 extern "C" void sheng_video_probe(void)
 {

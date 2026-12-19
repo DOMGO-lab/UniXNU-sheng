@@ -663,6 +663,7 @@ extern int sheng_wifi_aspm_control(int set, int value) __attribute__((weak_impor
 extern volatile uint32_t sheng_wifi_sleep_off_enabled __attribute__((weak_import));
 extern volatile uint32_t sheng_wifi_sleep_stats[6] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_ifpc[12] __attribute__((weak_import));
+extern volatile int32_t native_gpu_acd[4] __attribute__((weak_import));
 extern int armcpu_stats_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));
 extern volatile int32_t boot_reset_wdt_sleep[3] __attribute__((weak_import));
@@ -770,7 +771,7 @@ static int unixnu_bright_save SYSCTL_HANDLER_ARGS {
   if (error || !req->newptr) return error;
   return sheng_cpufreq_bright_save_control(1, value) < 0 ? EINVAL : 0;
 }
-static const char d_bright_save[] BDE_DC = "Bright-screen CPU/DDR/GPU idle saver (0=off, 1=Wave B1)";
+static const char d_bright_save[] BDE_DC = "Bright-screen CPU/DDR/GPU idle saver (0=off, 1=Wave B1, 2=desktop compose, 3=burst filter)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_bright_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_bright_save, "I", d_bright_save);
 
@@ -786,9 +787,29 @@ static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
   if (value < 0) return EINVAL;
   return armcpu_sleep_psci_control(1, (uint32_t)value) < 0 ? ENOMEM : 0;
 }
-static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x40000004=core power-down, 0x41000044=cluster)";
+static const char d_sleep_psci[] BDE_DC =
+    "Platform sleep deep wait PSCI power_state (0=WFI, 0x40000004=core power-down, 0x41000044=cluster power collapse)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_sleep_psci, "I", d_sleep_psci);
+
+extern int sheng_sleep_system_control(int set, int value) __attribute__((weak_import));
+extern int sheng_sleep_system_stats(uint32_t out[8]) __attribute__((weak_import));
+extern int sheng_sleep_system_pdc_diag(uint32_t out[6]) __attribute__((weak_import));
+static int unixnu_sleep_system SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_sleep_system_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_sleep_system_control(0, 0);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int rc = sheng_sleep_system_control(1, value);
+  return rc == -2 ? EINVAL : rc == -1 ? ENOMEM : rc ? ENODEV : 0;
+}
+static const char d_sleep_system[] BDE_DC =
+    "System-level sleep: 1=RPMh sets (+mxc), 2=lid PDC, 4=also drop xo.lvl, 8=also drop mmcx.lvl, 16=also drop MM1 (4/8/16 need 1); 0=off";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_system, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_sleep_system, "I", d_sleep_system);
 
 static int unixnu_ufs_ah8 SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -885,6 +906,8 @@ static const char d_wifi_aspm[] BDE_DC = "WCN7850 PCIe ASPM L1 post-load control
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_aspm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_wifi_aspm, "I", d_wifi_aspm);
 
+extern int sheng_wifi_link_stats(uint32_t out[8]) __attribute__((weak_import));
+extern int sheng_bluetooth_sleep_stats(uint32_t out[8]) __attribute__((weak_import));
 static int unixnu_wifi_sleep_off SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   if (!&sheng_wifi_sleep_off_enabled) return ENOTSUP;
@@ -893,11 +916,11 @@ static int unixnu_wifi_sleep_off SYSCTL_HANDLER_ARGS {
   int value = (int)__atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
   const int error = sysctl_handle_int(oidp, &value, 0, req);
   if (error || !req->newptr) return error;
-  if (value < 0 || value > 2) return EINVAL;
+  if (value < 0 || value > 3) return EINVAL;
   __atomic_store_n(&sheng_wifi_sleep_off_enabled, (uint32_t)value, __ATOMIC_RELEASE);
   return 0;
 }
-static const char d_wifi_sleep_off[] BDE_DC = "Wi-Fi across platform sleep (0=keep, 1=radio off, 2=also MHI M3)";
+static const char d_wifi_sleep_off[] BDE_DC = "Wi-Fi across platform sleep (0=keep, 1=radio off, 2=also MHI M3, 3=also PCIe L2)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_sleep_off, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_wifi_sleep_off, "I", d_wifi_sleep_off);
 
@@ -1534,6 +1557,10 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const volatile uint32_t *ip = native_gpu_ifpc;
     DD_PUT(f_ifpc, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7], ip[8], ip[9], ip[10], ip[11]);
   }
+  if (&native_gpu_acd && native_gpu_acd[0]) {
+    static const char f_acd[] BL_DC_STR = "[gpu acd] gmu=%d rc=%d tries=%d ok=%d\n";
+    DD_PUT(f_acd, native_gpu_acd[0], native_gpu_acd[1], native_gpu_acd[2], native_gpu_acd[3]);
+  }
   if (&sheng_edge_cross_type_steals && &sheng_edge_idle_beside_excess) {
     static const char f_edge[] BL_DC_STR = "[edge] steals E=%u P=%u idle_beside_excess E=%u P=%u\n";
     DD_PUT(f_edge, sheng_edge_cross_type_steals[0], sheng_edge_cross_type_steals[1],
@@ -1559,6 +1586,20 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const volatile int32_t *ws = &boot_reset_wdt_sleep ? boot_reset_wdt_sleep : NULL;
     DD_PUT(f_sdp, armcpu_sleep_deep[0], armcpu_sleep_deep[1], armcpu_sleep_deep[2], armcpu_sleep_deep[3], armcpu_sleep_deep[4],
            (int32_t)armcpu_sleep_deep[5], armcpu_sleep_deep[6], armcpu_sleep_deep[7], ws ? ws[0] : 0, ws ? ws[1] : 0, ws ? ws[2] : 0);
+  }
+  if (&sheng_sleep_system_stats && &sheng_sleep_system_control) {
+    uint32_t sy[8];
+    if (sheng_sleep_system_stats(sy)) {
+      static const char f_ssy[] BL_DC_STR =
+        "[sleep sys] en=%d sets=%u cleared=%u votes=%u pdc=0x%x lid_armed=%u lid_wakes=%u err=%d awake_irq=%u\n";
+      DD_PUT(f_ssy, sheng_sleep_system_control(0, 0), sy[0], sy[1], sy[2], sy[3], sy[4], sy[5], (int32_t)sy[6], sy[7]);
+    }
+    uint32_t pd[6];
+    if (&sheng_sleep_system_pdc_diag && sheng_sleep_system_pdc_diag(pd)) {
+      static const char f_spd[] BL_DC_STR =
+        "[sleep sys pdc] off_bank=0x%x off_cfg=0x%x irq_bank=0x%x irq_cfg=0x%x irq_lid_io=0x%x masked=%u\n";
+      DD_PUT(f_spd, pd[0], pd[1], pd[2], pd[3], pd[4], pd[5]);
+    }
   }
   if (&armcpu_stats_row) {
     char crow[256];
@@ -1603,6 +1644,22 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     DD_PUT(f_wsl, sheng_wifi_sleep_off_enabled, sheng_wifi_sleep_stats[0], sheng_wifi_sleep_stats[1],
            sheng_wifi_sleep_stats[2], sheng_wifi_sleep_stats[3], sheng_wifi_sleep_stats[4],
            (int32_t)sheng_wifi_sleep_stats[5]);
+  }
+  if (&sheng_wifi_link_stats) {
+    uint32_t wl[8];
+    if (sheng_wifi_link_stats(wl)) {
+      static const char f_wlk[] BL_DC_STR =
+        "[wifi sleep link] m3=%u m3_last=%d l2=%u no_l2=%u up=%u fail=%u park_to=%u ltssm=0x%x\n";
+      DD_PUT(f_wlk, wl[0], (int32_t)wl[1], wl[2], wl[3], wl[4], wl[5], wl[6], wl[7]);
+    }
+  }
+  if (&sheng_bluetooth_sleep_stats) {
+    uint32_t bs[8];
+    if (sheng_bluetooth_sleep_stats(bs)) {
+      static const char f_bts[] BL_DC_STR =
+        "[bluetooth sleep] q=%u r=%u fb=%u dw=%u cd=%u rec=%u ms=%u st=%u\n";
+      DD_PUT(f_bts, bs[0], bs[1], bs[2], bs[3], bs[4], bs[5], bs[6], bs[7]);
+    }
   }
   if (&native_ufs_stats_text) {
     char urow[384];

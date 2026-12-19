@@ -29,4 +29,9 @@ for marker in ('+\t\t\tsheng_clean_poc(cpu_data_ptr, sizeof(cpu_data_t));',
                '+\t\t\tsheng_clean_poc(&wake_abstime, sizeof(wake_abstime));'):
     if marker not in psci_patch:
         raise SystemExit(f'FAIL: sheng-psci-idle.patch missing sleep-hook PoC clean: {marker!r}')
+sleep_cpp = (PACKAGE / 'ShengSleep.cpp').read_text()
+if 'armcpu_sleep_psci_control(1, 0x40000004u)' not in sleep_cpp:
+    raise SystemExit('FAIL: ShengSleep.cpp missing default core-level PSCI deep wait 0x40000004u')
+if 'armcpu_sleep_psci_control(1, 0x41000044u)' in sleep_cpp:
+    raise SystemExit('FAIL: ShengSleep.cpp still defaults PSCI deep wait to cluster collapse 0x41000044u')
 print('PASS: sheng sleep host tests')
