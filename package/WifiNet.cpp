@@ -42,6 +42,7 @@ extern "C" {
 #include "WifiScanPolicy.h"
 #include "WifiLink.h"
 #include "ShengPowerPolicy.h"
+#include "ShengWifiSleepLink.h"
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -992,13 +993,17 @@ static inline bool wifiM3Available() { return &nw_wifi_m3_request != nullptr && 
 //      leaving gPower untouched so the wireless daemon rejoins automatically after wake.
 //   2: after radio teardown drains, queue MHI M3 (WMI WoW handshake + ath12k_hif_suspend, no firmware reload) and leave
 //      back to M0 before radio on at wake.
+//   3: after MHI M3, also take PCIe0 to D3hot / L2 / PERST# low with PHY/REFCLK teardown (WifiProbe.cpp sheng_wifi_link_l2),
+//      and undo L2 -> T_PVPERL -> M0 before radio on at wake.
 // sheng_wifi_sleep_stats: [0] off, [1] on, [2] already_off, [3] now_off, [4] m3_entered, [5] last_m3_state.
 extern "C" {
 volatile uint32_t sheng_wifi_sleep_off_enabled;
 volatile uint32_t sheng_wifi_sleep_stats[6];
 }
+extern "C" int sheng_wifi_link_l2(int enter) __attribute__((weak_import));
+extern "C" void sheng_wifi_link_note_m3(int state) __attribute__((weak_import));
 static bool gSleepRadioOff;
-static bool gSleepM3;
+static int gSleepLink;
 extern "C" void sheng_wifi_sleep_radio(int sleeping) {
   if (sleeping) {
     const uint32_t level = __atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
@@ -1010,24 +1015,37 @@ extern "C" void sheng_wifi_sleep_radio(int sleeping) {
     if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(0);
     sheng_wifi_wake();
     gSleepRadioOff = true;
-    gSleepM3 = false;
+    gSleepLink = ShengWifiLinkOn;
     sheng_wifi_sleep_stats[0] = sheng_wifi_sleep_stats[0] + 1;
     sheng_wifi_sleep_stats[3] = 1;
-    if (level < 2u || !wifiM3Available()) return;
+    if (level < SHENG_WIFI_SLEEP_M3 || !wifiM3Available()) return;
     for (unsigned ms = 0; ms < 2000 && nw_wifi_teardown_pending(); ms += 10) { sheng_wifi_wake(); IOSleep(10); }
     nw_wifi_m3_request(1);
     int state = NW_M3_BUSY;
     for (unsigned ms = 0; ms < 8000 && (state = nw_wifi_m3_state()) == NW_M3_BUSY; ms += 10) { sheng_wifi_wake(); IOSleep(10); }
     sheng_wifi_sleep_stats[5] = static_cast<uint32_t>(state);
     if (state == NW_M3_SUSPENDED) sheng_wifi_sleep_stats[4] = sheng_wifi_sleep_stats[4] + 1;
-    gSleepM3 = (state == NW_M3_SUSPENDED || state == NW_M3_BUSY);
-    log(6, "wifi-net: link for sleep: %s (m3 %d)", gSleepM3 ? "M3" : "on", state);
+    if (sheng_wifi_link_note_m3) sheng_wifi_link_note_m3(state);
+    const int m3 = (state == NW_M3_SUSPENDED || state == NW_M3_BUSY) ? 1 : 0;
+    const int l2 = (state == NW_M3_SUSPENDED && level >= SHENG_WIFI_SLEEP_L2 && sheng_wifi_link_l2 && sheng_wifi_link_l2(1) == 0) ? 1 : 0;
+    gSleepLink = sheng_wifi_sleep_reached(static_cast<int>(level), m3, l2);
+    log(6, "wifi-net: link for sleep: %s (m3 %d)",
+        gSleepLink == ShengWifiLinkL2 ? "L2" : gSleepLink == ShengWifiLinkM3 ? "M3" : "on", state);
     return;
   }
   if (!gSleepRadioOff) return;
   gSleepRadioOff = false;
   sheng_wifi_sleep_stats[3] = 0;
-  if (gSleepM3 && wifiM3Available()) {
+  const int link = gSleepLink;
+  gSleepLink = ShengWifiLinkOn;
+  if (link == ShengWifiLinkL2 && sheng_wifi_link_l2) {
+    const int l2Rc = sheng_wifi_link_l2(0);
+    if (l2Rc != 0) {
+      log(3, "wifi-net: PCIe L2 exit failed (%d); leaving radio off", l2Rc);
+      return;
+    }
+  }
+  if ((link == ShengWifiLinkM3 || link == ShengWifiLinkL2) && wifiM3Available()) {
     nw_wifi_m3_request(0);
     int state = NW_M3_BUSY;
     // Wait for M3 exit (m3_run(0) only returns AWAKE or < 0) before queueing power-on,
@@ -1037,9 +1055,9 @@ extern "C" void sheng_wifi_sleep_radio(int sleeping) {
       IOSleep(10);
     }
     sheng_wifi_sleep_stats[5] = static_cast<uint32_t>(state);
+    if (sheng_wifi_link_note_m3) sheng_wifi_link_note_m3(state);
     log(6, "wifi-net: woke from M3 (m3 %d)", state);
   }
-  gSleepM3 = false;
   if (!gPower) return;
   log(6, "wifi-net: radio on after sleep");
   nw_wifi_power(1);
