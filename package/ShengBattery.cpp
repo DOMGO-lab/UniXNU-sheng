@@ -44,6 +44,9 @@ extern "C" {
 extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
+extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern "C" bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
+extern "C" volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern "C" {volatile int32_t sheng_battery_ac_connected = -1;}
 
 extern "C" void sheng_touch_charger_changed(int) __attribute__((weak_import));
@@ -117,6 +120,8 @@ void chargeHmac(const uint8_t *key, uint32_t keyBytes, const uint8_t *message, u
 const ShengChargeCrypto kChargeCrypto = {chargeRandom, chargeHmac};
 }
 
+class ShengBattery;
+static ShengBattery *volatile gBatteryInstance;
 class ShengBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(ShengBattery)
     IOWorkLoop *loop = nullptr;
@@ -498,13 +503,22 @@ class ShengBattery : public IOPMPowerSource {
                 if (tsnap.gpu_mc != THERMAL_NONE && (maxSocMc == THERMAL_NONE || tsnap.gpu_mc > maxSocMc))
                     maxSocMc = tsnap.gpu_mc;
             }
-            const int32_t battTempMc = s.temperature_valid ? (int32_t)s.temperature * 10 : THERMAL_NONE;
-            const int32_t virtSkinMc = (chargeThermalEnabled && chargeThermal.has_virtual)
-                                       ? chargeThermal.virtual_mc : THERMAL_NONE;
-            limit = sheng_battery_thermal_bypass_step_v2(
-                &thermalBypassState, thermalBypassEnabled ? 1 : 0, userLimit,
-                (s.external_known && s.external) ? 1 : 0, s.present ? s.percent : -1,
-                maxSocMc, battTempMc, virtSkinMc, chargeNowMs());
+            const int panelOff = (&native_legacy_panel_off &&
+                                  __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
+            const int sleeping = (&sheng_system_sleeping &&
+                                  __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
+            if (panelOff || sleeping) {
+                thermalBypassState = {};
+                limit = userLimit;
+            } else {
+                const int32_t battTempMc = s.temperature_valid ? (int32_t)s.temperature * 10 : THERMAL_NONE;
+                const int32_t virtSkinMc = (chargeThermalEnabled && chargeThermal.has_virtual)
+                                           ? chargeThermal.virtual_mc : THERMAL_NONE;
+                limit = sheng_battery_thermal_bypass_step_v2(
+                    &thermalBypassState, thermalBypassEnabled ? 1 : 0, userLimit,
+                    (s.external_known && s.external) ? 1 : 0, s.present ? s.percent : -1,
+                    maxSocMc, battTempMc, virtSkinMc, chargeNowMs());
+            }
         } else {
             thermalBypassState = {};
         }
@@ -1042,15 +1056,23 @@ public:
             return false;
         native_battery_stats[0] = 1;
         const ShengAdspClient client = {&ShengBattery::dspState, &ShengBattery::dspReceive};
-        channel = sheng_adsp_channel ? sheng_adsp_channel("PMIC_RTR_ADSP_APPS", 1024, 4, 0, &client, this) : nullptr;
+        channel = sheng_adsp_channel ? sheng_adsp_channel("PMIC_RTR_ADSP_APPS", 1024, 16, 0, &client, this) : nullptr;
         if (!channel) return false;
         native_battery_stats[0] = 2;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         ensureSleepInterest();
 #endif
         __atomic_store_n(&gKeyboardInbox, inbox, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBatteryInstance, this, __ATOMIC_RELEASE);
         inbox->interruptOccurred(nullptr, nullptr, 0);  // replay a cover state received before this service started
         return true;
+    }
+    bool hasPendingThermalClear() const {
+        if (!__atomic_load_n(&wasUp, __ATOMIC_ACQUIRE) || sheng_power_read_charge_limit() != 0u) return false;
+        return __atomic_load_n(&thermalBypassState.active, __ATOMIC_ACQUIRE) != 0u ||
+               __atomic_load_n(&bm.charge_suspended_by_us, __ATOMIC_ACQUIRE) != 0u ||
+               __atomic_load_n(&bm.suspend_wanted, __ATOMIC_ACQUIRE) == 0 ||
+               __atomic_load_n(&bm.suspend_in_flight, __ATOMIC_ACQUIRE) == 0;
     }
 };
 OSDefineMetaClassAndStructors(ShengBattery, IOPMPowerSource)
@@ -1090,4 +1112,15 @@ extern "C" void sheng_battery_pan_reenable(void) {
     __atomic_store_n(&gPanReenablePending, 1u, __ATOMIC_RELEASE);
     IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
     if (event) event->interruptOccurred(nullptr, nullptr, 0);
+}
+
+// Called synchronously from ShengSleep on kIOMessageSystemWillSleep so automatic charge bypass clears before CPUs halt.
+extern "C" void sheng_battery_sleep_quiesce(void) {
+    IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
+    if (event) event->interruptOccurred(nullptr, nullptr, 0);
+    ShengBattery *bat = __atomic_load_n(&gBatteryInstance, __ATOMIC_ACQUIRE);
+    if (!bat) return;
+    for (unsigned ms = 0; ms < 350 && bat->hasPendingThermalClear(); ms += 10) {
+        IOSleep(10);
+    }
 }

@@ -390,6 +390,45 @@ static void test_glink(void)
 /* ---- AOSS QMP ---- */
 static unsigned qmp_kicks;
 static void qmp_kick(void *c) {(void)c; qmp_kicks++;}
+    /* Requests from other drivers (the GPU's ACD notice), stepped by the mailbox owner's thread. */
+static void test_qmp_request(void)
+{
+    static uint32_t ram[0x400 / 4];
+    QcomQmp q;
+    memset(ram, 0, sizeof ram);
+    ram[0] = 0x4d41494cu; ram[1] = 1; ram[3] = 0xffff; ram[13] = 0x100; ram[14] = 0x100;
+    ram[4] = 0xffff; ram[5] = 0xffff; ram[10] = 0xffff; ram[11] = 0xffff; ram[12] = 0xffff;   /* opened by an earlier stage */
+    qcom_qmp_init(&q, ram, sizeof ram, qmp_kick, 0);
+    QcomQmpRequest r = {"{class: gpu, res: acd, val: 1}", QCOM_QMP_REQ_PENDING, 0, 0};
+    /* Not open yet: waits. */
+    CHECK(qcom_qmp_request_step(&q, &r, 10, 100) == QCOM_QMP_REQ_PENDING && !r.sent);
+    CHECK(qcom_qmp_step(&q) == QcomQmpOpen);
+    CHECK(qcom_qmp_request_step(&q, &r, 10, 100) == QCOM_QMP_REQ_PENDING && r.sent && r.deadline == 110);
+    CHECK(!memcmp(&ram[0x104 / 4], "{class: gpu, res: acd, val: 1}", 30));
+    CHECK(qcom_qmp_request_step(&q, &r, 50, 100) == QCOM_QMP_REQ_PENDING);
+    ram[0x100 / 4] = 0;  /* taken */
+    CHECK(qcom_qmp_request_step(&q, &r, 60, 100) == 0 && q.state == QcomQmpOpen);
+    CHECK(qcom_qmp_request_step(&q, &r, 70, 100) == 0);   /* done stays done */
+    /* The AOP never takes it: abandoned at the deadline, the mailbox cleared. */
+    QcomQmpRequest t = {"{class: gpu, res: acd, val: 0}", QCOM_QMP_REQ_PENDING, 0, 0};
+    CHECK(qcom_qmp_request_step(&q, &t, 200, 100) == QCOM_QMP_REQ_PENDING && t.sent);
+    CHECK(qcom_qmp_request_step(&q, &t, 299, 100) == QCOM_QMP_REQ_PENDING);
+    CHECK(qcom_qmp_request_step(&q, &t, 300, 100) == QCOM_QMP_REQ_TIMEOUT && ram[0x100 / 4] == 0 && q.state == QcomQmpOpen);
+    /* Too long: refused at once. */
+    char longer[200];
+    memset(longer, 'a', sizeof longer - 1);
+    longer[sizeof longer - 1] = 0;
+    QcomQmpRequest l = {longer, QCOM_QMP_REQ_PENDING, 0, 0};
+    CHECK(qcom_qmp_request_step(&q, &l, 400, 100) == QcomQmpTooLong);
+    /* A broken descriptor fails the request. */
+    QcomQmpRequest b = {"x", QCOM_QMP_REQ_PENDING, 0, 0};
+    q.state = QcomQmpBadDescriptor;
+    CHECK(qcom_qmp_request_step(&q, &b, 500, 100) == QcomQmpBadDescriptor);
+    /* No request: nothing. */
+    QcomQmpRequest n = {0, 0, 0, 0};
+    CHECK(qcom_qmp_request_step(&q, &n, 600, 100) == 0);
+}
+
 static void test_qmp(void)
 {
     static uint32_t ram[0x400 / 4];
@@ -494,6 +533,7 @@ int main(void)
     test_smp2p();
     test_glink();
     test_qmp();
+    test_qmp_request();
     test_rpmh();
     test_scm();
     printf("PASS qcom adsp cores: %u checks\n", checks);

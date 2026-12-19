@@ -100,3 +100,26 @@ void qcom_qmp_abandon(QcomQmp *q)
     barrier();
     q->state = QcomQmpOpen;
 }
+
+int qcom_qmp_request_step(QcomQmp *q, QcomQmpRequest *req, uint64_t now, uint64_t timeout)
+{
+    if (!req->text || req->result != QCOM_QMP_REQ_PENDING) return req->result;
+    if (!req->sent) {
+        if (q->state < 0) return req->result = q->state;
+        if (q->state != QcomQmpOpen) return req->result;   /* not open yet, or another message in flight */
+        const int rc = qcom_qmp_send(q, req->text);
+        if (rc == QcomQmpSending) {
+            req->sent = 1;
+            req->deadline = now + timeout;
+        } else if (rc != QcomQmpBusy) {
+            req->result = rc;
+        }
+        return req->result;
+    }
+    if (qcom_qmp_step(q) == QcomQmpOpen) return req->result = 0;
+    if (now >= req->deadline) {
+        qcom_qmp_abandon(q);
+        req->result = QCOM_QMP_REQ_TIMEOUT;
+    }
+    return req->result;
+}

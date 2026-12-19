@@ -366,7 +366,10 @@ uint32_t native_gpu_gx[8];   // vote status, fw error, oob ack polls, gx before,
 // [6] fenced write retries, [7] fenced write failures, [8] IRQ fence timeouts, [9] IFPC pwrup reg count,
 // [10] load-pause transitions, [11] load-resume transitions.
 volatile uint32_t native_gpu_ifpc[12];
+// gpu-acd=1: [0] 1 once GMU started with ACD, [1] last AOSS QMP rc, [2] attempts, [3] 1 once AOP accepted.
+volatile int32_t native_gpu_acd[4];
 extern volatile uint32_t sheng_bright_save __attribute__((weak_import));
+extern int sheng_aoss_qmp_send(const char *text) __attribute__((weak_import));   // AdspProbe.cpp
 }
 enum : uint8_t {
     kIfpcFlagWanted = 1u << 0,
@@ -3080,6 +3083,29 @@ void gpuOn() {
     if (gHeartbeatThread) for (;;) IOSleep(60000);
     heartbeat();
 }
+void aossAcdThread(void *, wait_result_t) {
+    static const char kAcdOn[] GP_RO_CONST = "{class: gpu, res: acd, val: 1}";
+    thread_set_thread_name(current_thread(), "gpu acd aoss");
+    unsigned timeouts = 0;
+    for (unsigned i = 0; i < 240; ++i) {
+        native_gpu_acd[2] = native_gpu_acd[2] + 1;
+        const int rc = sheng_aoss_qmp_send(kAcdOn);
+        native_gpu_acd[1] = rc;
+        if (rc == 0) {native_gpu_acd[3] = 1; return;}
+        if (rc == -60) {
+            if (++timeouts >= 5u) return;
+        } else if (rc != -35 && rc != -16) {
+            return;
+        }
+        IOSleep(250);
+    }
+}
+void notifyAossAcd() {
+    native_gpu_acd[0] = 1;
+    if (!&sheng_aoss_qmp_send) {native_gpu_acd[1] = -78; return;}
+    thread_t thread;
+    if (kernel_thread_start(aossAcdThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
 void gmuColdStart(const gpb_result &r) {
     char row[64];
     native_gpu_power_stage = 0x71;
@@ -3155,6 +3181,7 @@ void gmuColdStart(const gpb_result &r) {
              l.firmware_init_result, l.hfi_status, l.firmware_ready_observed, l.hfi_ready_observed, l.ao_fault_status,
              l.cm3_fault_status, l.reset_verified);
     setRow(7, row);
+    if (status == ShengGmuSuccess && gVoteInputs.enable_acd) notifyAossAcd();
     if (mode() >= 8 && status == ShengGmuSuccess) gpuOn();
     (void)r;
 }

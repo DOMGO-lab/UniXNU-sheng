@@ -41,6 +41,19 @@ int qcom_qmp_send(QcomQmp *q, const char *text);
 /* Gives up a send the AOP did not take before the owner's deadline: the mailbox is cleared. */
 void qcom_qmp_abandon(QcomQmp *q);
 
+/* A message another driver hands the mailbox's owner (the GPU's "{class: gpu, res: acd, val: 1}"), sent and completed by the owner's
+ * thread with qcom_qmp_request_step: result stays QCOM_QMP_REQ_PENDING until the AOP took it (0), the send was refused (a negative
+ * QcomQmp state), or deadline (ticks after the send) passed (QCOM_QMP_REQ_TIMEOUT, the mailbox cleared). */
+#define QCOM_QMP_REQ_PENDING 1
+#define QCOM_QMP_REQ_TIMEOUT (-60)
+typedef struct {
+    const char *text;
+    int result;
+    int sent;
+    uint64_t deadline;
+} QcomQmpRequest;
+int qcom_qmp_request_step(QcomQmp *q, QcomQmpRequest *req, uint64_t now, uint64_t timeout);
+
 #ifdef __cplusplus
 }
 #endif
