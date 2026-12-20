@@ -26,7 +26,7 @@ args = parser.parse_args()
 out = args.output.resolve()
 out.mkdir(parents=True, exist_ok=True)
 (out / "report.json").unlink(missing_ok=True)
-component = root / "drivers/Ath12kWifi"
+component = Path(os.environ.get("ATH12K_WIFI_DIR") or root / "drivers/Ath12kWifi").resolve()
 firmware_prefix = re.search(r'^#define SHENG_WIFI_FIRMWARE_PREFIX "([^"]+)"$',
     (root / "package/WifiFirmware.h").read_text(), re.M).group(1)
 firmware_source = args.firmware
