@@ -92,6 +92,8 @@ extern volatile uint32_t native_thermal_lmh[3][8] __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active __attribute__((weak_import));
+extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 extern volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
@@ -948,6 +950,21 @@ void governorThread(void *, wait_result_t) {
         return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0];
     };
     uint32_t submits = gpuSubmitCount();
+    uint32_t prevUiSubmits = submits;
+    auto dispLatches = []() -> uint32_t {
+        return &native_legacy_direct ? native_legacy_direct[0] : 0u;
+    };
+    auto dispOver8 = []() -> uint32_t {
+        return &native_legacy_direct ? native_legacy_direct[13] + native_legacy_direct[12] : 0u;
+    };
+    auto dispFenceMiss = []() -> uint32_t {
+        return &native_legacy_swapstat ? native_legacy_swapstat[5] : 0u;
+    };
+    uint32_t prevDispLatches = dispLatches();
+    uint32_t prevDispOver8 = dispOver8();
+    uint32_t prevDispFenceMiss = dispFenceMiss();
+    uint64_t uiDeadlineAbs = 0, uiDeadlineEnd = 0;
+    nanoseconds_to_absolutetime(SHENG_UI_DEADLINE_HOLD_NS, &uiDeadlineAbs);
     uint64_t lastSubmitNs = 0;
     bool haveSubmit = false;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
@@ -1028,6 +1045,11 @@ void governorThread(void *, wait_result_t) {
             panelOffQuietNs = 0ull;
             haveSubmit = false;
             submits = gpuSubmitCount();
+            prevUiSubmits = submits;
+            prevDispLatches = dispLatches();
+            prevDispOver8 = dispOver8();
+            prevDispFenceMiss = dispFenceMiss();
+            uiDeadlineEnd = 0;
             lastT = mach_absolute_time();
             for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
         }
@@ -1067,6 +1089,18 @@ void governorThread(void *, wait_result_t) {
                 haveSubmit = true;
             }
         }
+        const uint32_t curUiSubmits = gpuSubmitCount();
+        const uint32_t submitDelta = curUiSubmits - prevUiSubmits;
+        prevUiSubmits = curUiSubmits;
+        const uint32_t curDispLatches = dispLatches();
+        const uint32_t latchDelta = curDispLatches - prevDispLatches;
+        prevDispLatches = curDispLatches;
+        const uint32_t curDispOver8 = dispOver8();
+        const uint32_t over8Delta = curDispOver8 - prevDispOver8;
+        prevDispOver8 = curDispOver8;
+        const uint32_t curDispFenceMiss = dispFenceMiss();
+        const uint32_t fenceMissDelta = curDispFenceMiss - prevDispFenceMiss;
+        prevDispFenceMiss = curDispFenceMiss;
         const bool framing = policy.allow_framing != 0 && t < frameEnd;
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         const bool boost = policy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && t < boostEnd;
@@ -1171,19 +1205,7 @@ void governorThread(void *, wait_result_t) {
         if (d2ClippedNow) d1ClipHoldNs = 200000000ull;
         else d1ClipHoldNs = d1ClipHoldNs > ns ? d1ClipHoldNs - ns : 0;
         const bool d2Clipped = d2ClippedNow || d1ClipHoldNs > 0;
-        const bool hasRenderTelemetry = (&sheng_sched_has_active_gpu_render != nullptr);
-        const bool hasGpuRender = hasRenderTelemetry && sheng_sched_has_active_gpu_render();
-        const uint32_t gpuBusyPm = (&sheng_gpu_busy_pm != nullptr)
-            ? __atomic_load_n(&sheng_gpu_busy_pm, __ATOMIC_RELAXED) : 0u;
-        bool renderFraming = framing;
-        if (hasRenderTelemetry) {
-            const int primeCpu = (&sheng_edge_prime_cpu != nullptr) ? sheng_edge_prime_cpu : 7;
-            const bool primeIsRender = (&sheng_sched_cpu_running_role != nullptr) &&
-                primeCpu >= 0 && sheng_sched_cpu_running_role(primeCpu) >= 3u;
-            renderFraming = sheng_render_workload_update(
-                &renderWorkloadSt, framing ? 1 : 0, hasGpuRender ? 1 : 0,
-                primeIsRender ? 1 : 0, gpuBusyPm) != 0;
-        }
+        const bool effUiDeadlineBoost = uiDeadlineBoost && effPressure < 3u;
         const int gameKneeAllow = (!gThermalLegacy && gGameKneeEnabled && !panelOff && powerMode != SHENG_PM_LOW_POWER) ? 1 : 0;
         const bool gameKneeActive = sheng_game_knee_update(
             &gameKneeSt, gameKneeAllow, (hasRenderTelemetry && renderFraming) ? 1 : 0,
