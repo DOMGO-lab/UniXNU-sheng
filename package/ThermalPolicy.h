@@ -390,7 +390,6 @@ static inline uint32_t sheng_battery_thermal_bypass_step(
     int external_connected,
     int soc_pct,
     int32_t max_soc_mc,
-<<<<<<< HEAD
     int32_t batt_temp_mc,
     uint64_t now_ms)
 {
@@ -430,30 +429,6 @@ static inline uint32_t sheng_battery_thermal_bypass_step(
         }
     }
     return st->active ? 60u : 0u;
-=======
-    int panel_off,
-    int sleeping,
-    int active_gpu_render)
-{
-    if (!active) return user_limit_pct;
-    if (user_limit_pct != 0u) {
-        *active = 0u;
-        return user_limit_pct;
-    }
-    if (!enabled || !external_connected || soc_pct < 0 || max_soc_mc == THERMAL_NONE ||
-        panel_off != 0 || sleeping != 0) {
-        *active = 0u;
-        return 0u;
-    }
-    const int32_t enter_mc = active_gpu_render ? 85000 : 95000;
-    const int32_t exit_mc  = active_gpu_render ? 75000 : 80000;
-    if (!*active) {
-        if (soc_pct >= 60 && max_soc_mc >= enter_mc) *active = 1u;
-    } else {
-        if (soc_pct < 58 || max_soc_mc < exit_mc) *active = 0u;
-    }
-    return *active ? 60u : 0u;
->>>>>>> 20df1f0 (feat(power): port AOSS QMP GPU ACD notice with retry and battery sleep bypass clear)
 }
 
 /* Extended automatic PMIC thermal charging-bypass policy (via XM_PROP_SMART_CHG 0x70).
