@@ -7,9 +7,9 @@ import struct
 import tempfile
 import unittest
 from sheng_stock_audio import (
-    Acdb, DAP_STABLE_VOLUME_OVERRIDES, DAX_SPEAKER_TUNING_PIDS, Invalid, Reader,
-    apm, apply_dap_override, apply_dax_tuning_override, backend, make_plan,
-    parse_dax_speaker_tuning, route_boundaries, tdm_config,
+    Acdb, DAP_STABLE_VOLUME_OVERRIDES, DAX_SPEAKER_PROFILE_PIDS, DAX_SPEAKER_TUNING_PIDS,
+    Invalid, Reader, apm, apply_dap_override, apply_dax_tuning_override, backend, make_plan,
+    parse_dax_speaker_profile, parse_dax_speaker_tuning, route_boundaries, tdm_config,
 )
 from sheng_cs35_firmware import coefficients, controls, firmware, register
 
@@ -295,6 +295,45 @@ class ImportTests(unittest.TestCase):
             parse_dax_speaker_tuning(xml.replace(b'output_channels="4"', b'output_channels="2"'), 'speaker_landscape')
         with self.assertRaises(Invalid):
             parse_dax_speaker_tuning(b'<!DOCTYPE x><device_data/>', 'speaker_landscape')
+
+    def test_dax_speaker_profile_overrides(self):
+        freqs = [50 * (i + 1) for i in range(20)]
+        ieq = ''.join(f'<band_ieq frequency="{f}" target="{100 + i}"/>' for i, f in enumerate(freqs))
+        xml = f'''<device_data>
+            <preset id="2" name="balanced" type="ieq"><data><ieq-bands>{ieq}</ieq-bands></data></preset>
+            <profile id="2" name="Music"><data><endpoint_type id="speaker">
+                <include ieq_preset="2"/>
+                <ieq-enable value="true"/>
+                <ieq-amount value="9"/>
+                <dialog-enhancer-amount value="6"/>
+                <peak-value value="240"/>
+                <volmax-boost value="16"/>
+                <virtualizer-start-band value="0"/>
+            </endpoint_type></data></profile>
+        </device_data>'''.encode()
+        parsed = parse_dax_speaker_profile(xml, 'Music')
+        self.assertEqual(parsed['name'], 'Music')
+        self.assertEqual(parsed['ieq_preset'], '2')
+        self.assertEqual(set(parsed['overrides']), set(DAX_SPEAKER_PROFILE_PIDS))
+        self.assertFalse(set(DAX_SPEAKER_PROFILE_PIDS) & set(DAX_SPEAKER_TUNING_PIDS))
+        self.assertFalse(set(DAX_SPEAKER_PROFILE_PIDS) & set(DAP_STABLE_VOLUME_OVERRIDES))
+        self.assertEqual(struct.unpack('<i', parsed['overrides'][0x10743]), (1,))
+        self.assertEqual(struct.unpack('<i', parsed['overrides'][0x1076a]), (9,))
+        self.assertEqual(struct.unpack('<i', parsed['overrides'][0x10757]), (16,))
+        self.assertEqual(struct.unpack('<i', parsed['overrides'][0x10750]), (240,))
+        self.assertEqual(struct.unpack('<i', parsed['overrides'][0x1075c]), (0,))
+        self.assertEqual(struct.unpack('<i', parsed['overrides'][0x10739]), (6,))
+        applied = {}
+        old_ieq = struct.pack('<41i', 20, *freqs, *([0] * 20))
+        self.assertEqual(apply_dax_tuning_override(0x108ea, old_ieq, parsed['overrides'], applied),
+                         parsed['overrides'][0x108ea])
+        self.assertTrue(applied['0x108ea']['changed'])
+        bad_freqs = freqs[:]
+        bad_freqs[0] = 47
+        with self.assertRaises(Invalid):
+            apply_dax_tuning_override(0x108ea, struct.pack('<41i', 20, *bad_freqs, *([0] * 20)), parsed['overrides'], {})
+        with self.assertRaises(Invalid):
+            parse_dax_speaker_profile(b'<!DOCTYPE x><device_data/>', 'Music')
 
 
 if __name__ == '__main__':

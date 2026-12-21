@@ -421,6 +421,9 @@ def apply_dap_override(pid, data, applied):
 
 
 DAX_SPEAKER_TUNING_PIDS = (0x10732, 0x1074f, 0x1075b, 0x108ec, 0x108ef, 0x108f5, 0x108f6)
+# Verified against stock libhwdap.so 4CC table (dea, ieon, dplp, vmb, svsb, iea, iebs);
+# disjoint from DAP_STABLE_VOLUME_OVERRIDES so dvle/dvla/deon/miee/mdle/mdee/msce stay 0.
+DAX_SPEAKER_PROFILE_PIDS = (0x10739, 0x10743, 0x10750, 0x10757, 0x1075c, 0x1076a, 0x108ea)
 
 
 def _xml_ints(text, count, label):
@@ -496,6 +499,52 @@ def parse_dax_speaker_tuning(xml_bytes, tuning_name='speaker_landscape'):
     return dict(name=tuning_name, overrides=overrides)
 
 
+def parse_dax_speaker_profile(xml_bytes, profile_name='Music'):
+    require(0 < len(xml_bytes) <= 2 * 1024 * 1024, 'unexpected DAX XML size')
+    require(b'<!DOCTYPE' not in xml_bytes and b'<!ENTITY' not in xml_bytes, 'DAX XML DTD forbidden')
+    root = ET.fromstring(xml_bytes)
+    matches = [p for p in root.findall('profile') if p.attrib.get('name') == profile_name]
+    require(len(matches) == 1, 'DAX profile must match exactly once: ' + profile_name)
+    prof = matches[0]
+    endpoints = [ep for ep in prof.findall('.//endpoint_type') if ep.attrib.get('id') == 'speaker']
+    require(len(endpoints) == 1, 'DAX profile must have unique speaker endpoint: ' + profile_name)
+    ep = endpoints[0]
+
+    def value_bool(tag):
+        el = ep.find(tag)
+        require(el is not None and el.attrib.get('value') in ('true', 'false'), 'DAX profile missing bool: ' + tag)
+        return 1 if el.attrib['value'] == 'true' else 0
+
+    def value_int(tag):
+        el = ep.find(tag)
+        require(el is not None and 'value' in el.attrib, 'DAX profile missing int: ' + tag)
+        return _xml_ints(el.attrib['value'], 1, tag)[0]
+
+    inc = ep.find('include')
+    require(inc is not None and 'ieq_preset' in inc.attrib, 'DAX profile missing ieq_preset include')
+    preset_id = inc.attrib['ieq_preset']
+    presets = [pr for pr in root.findall('preset')
+               if pr.attrib.get('type') == 'ieq' and pr.attrib.get('id') == preset_id]
+    require(len(presets) == 1, 'DAX ieq preset must match exactly once: ' + preset_id)
+    ieq_el = presets[0].find('data/ieq-bands')
+    require(ieq_el is not None, 'DAX ieq preset missing ieq-bands')
+    ieq_bands = ieq_el.findall('band_ieq')
+    require(len(ieq_bands) == 20, 'unexpected ieq band count')
+    ieq_freqs = [int(b.attrib['frequency']) for b in ieq_bands]
+    ieq_targets = [int(b.attrib['target']) for b in ieq_bands]
+
+    overrides = {
+        0x10739: struct.pack('<i', value_int('dialog-enhancer-amount')),
+        0x10743: struct.pack('<i', value_bool('ieq-enable')),
+        0x10750: struct.pack('<i', value_int('peak-value')),
+        0x10757: struct.pack('<i', value_int('volmax-boost')),
+        0x1075c: struct.pack('<i', value_int('virtualizer-start-band')),
+        0x1076a: struct.pack('<i', value_int('ieq-amount')),
+        0x108ea: struct.pack('<41i', 20, *ieq_freqs, *ieq_targets),
+    }
+    return dict(name=profile_name, ieq_preset=preset_id, overrides=overrides)
+
+
 def apply_dax_tuning_override(pid, data, dax_overrides, applied):
     if pid not in dax_overrides:
         return data
@@ -507,6 +556,8 @@ def apply_dax_tuning_override(pid, data, dax_overrides, applied):
         require(old_words[:22] == new_words[:22], 'audio-optimizer header/frequency mismatch')
     elif pid == 0x108f5:
         require(old_words[:21] == new_words[:21], 'regulator-tuning header/frequency mismatch')
+    elif pid == 0x108ea:
+        require(old_words[:21] == new_words[:21], 'ieq-bands header/frequency mismatch')
     elif pid == 0x1074f:
         require(old_words[:2] == new_words[:2], 'regulator-sibilance header mismatch')
     elif pid == 0x108f6:
@@ -516,7 +567,7 @@ def apply_dax_tuning_override(pid, data, dax_overrides, applied):
     return new_data
 
 
-def make_plan(acdb, keys, dax_tuning=None):
+def make_plan(acdb, keys, dax_tuning=None, dax_profile=None):
     db = Acdb(acdb)
     matches = [(d, p) for k, d, p in db.graphs() if k == keys]
     require(len(matches) == 1, 'graph selection must match exactly one full GKV')
@@ -553,7 +604,13 @@ def make_plan(acdb, keys, dax_tuning=None):
         return apm(iid, pid, body)
     open_data = b''.join(active_parameter(p) for sg in order for p in props[sg]['params']) + b''.join(active_parameter(p) for p in cross)
     params, enable, dap_overrides, dax_applied = [], None, {}, {}
-    dax_overrides = dax_tuning['overrides'] if dax_tuning is not None else {}
+    dax_overrides = {}
+    if dax_tuning is not None:
+        dax_overrides.update(dax_tuning['overrides'])
+    if dax_profile is not None:
+        require(not (set(dax_overrides) & set(dax_profile['overrides'])), 'overlapping DAX tuning/profile PIDs')
+        dax_overrides.update(dax_profile['overrides'])
+    require(not (set(dax_overrides) & set(DAP_STABLE_VOLUME_OVERRIDES)), 'DAX override conflicts with stable-volume policy')
     for sg in order:
         seen = set()
         for iid, pid, data in calibration[sg]:
@@ -572,8 +629,10 @@ def make_plan(acdb, keys, dax_tuning=None):
                 params.append(block)
     require(enable is not None, 'missing default DAP policy')
     require(len(dap_overrides) == len(DAP_STABLE_VOLUME_OVERRIDES), 'missing expected DAP override PID')
-    if dax_tuning is not None:
-        require(len(dax_applied) == len(DAX_SPEAKER_TUNING_PIDS), 'missing expected DAX tuning PID')
+    expected_dax = (len(DAX_SPEAKER_TUNING_PIDS) if dax_tuning is not None else 0) + (
+        len(DAX_SPEAKER_PROFILE_PIDS) if dax_profile is not None else 0)
+    if expected_dax:
+        require(len(dax_applied) == expected_dax, 'missing expected DAX override PID')
     tdm = db.tagged(0xb0000002, 0xc0000004, {0xa9000000: 4})
     require(len(tdm) == 1 and tdm[0][:2] == (0x4433, 0x0800101b), 'TDM endpoint identity')
     transport = tdm_config(tdm[0][2])
@@ -582,6 +641,7 @@ def make_plan(acdb, keys, dax_tuning=None):
                 owners=owners, links=links, deferred_connections=deferred, dap_iid=dap[0],
                 dap_overrides=dap_overrides,
                 dax_tuning=(dax_tuning['name'] if dax_tuning is not None else None),
+                dax_profile=(dax_profile['name'] if dax_profile is not None else None),
                 dax_overrides=dax_applied,
                 open=open_data, calibration=params, enable=enable,
                 tdm=transport, boundaries=boundaries)
