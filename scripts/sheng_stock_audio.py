@@ -420,7 +420,103 @@ def apply_dap_override(pid, data, applied):
     return struct.pack('<i', target)
 
 
-def make_plan(acdb, keys):
+DAX_SPEAKER_TUNING_PIDS = (0x10732, 0x1074f, 0x1075b, 0x108ec, 0x108ef, 0x108f5, 0x108f6)
+
+
+def _xml_ints(text, count, label):
+    require(text is not None, 'missing DAX int list: ' + label)
+    parts = [p.strip() for p in text.split(',')]
+    require(len(parts) == count, 'unexpected DAX int count: ' + label)
+    vals = []
+    for part in parts:
+        require(part != '' and (part.isdigit() or (part.startswith('-') and part[1:].isdigit())),
+                'invalid DAX int: ' + label)
+        vals.append(int(part))
+    return vals
+
+
+def parse_dax_speaker_tuning(xml_bytes, tuning_name='speaker_landscape'):
+    require(0 < len(xml_bytes) <= 2 * 1024 * 1024, 'unexpected DAX XML size')
+    require(b'<!DOCTYPE' not in xml_bytes and b'<!ENTITY' not in xml_bytes, 'DAX XML DTD forbidden')
+    root = ET.fromstring(xml_bytes)
+    matches = [t for t in root.findall('tuning') if t.attrib.get('name') == tuning_name]
+    require(len(matches) == 1, 'DAX tuning must match exactly once: ' + tuning_name)
+    tun = matches[0]
+    require(tun.attrib.get('endpoint_type') == 'speaker' and tun.attrib.get('output_channels') == '4',
+            'DAX tuning must be 4-channel speaker: ' + tuning_name)
+    data = tun.find('data')
+    require(data is not None, 'DAX tuning missing data element')
+
+    def value_ints(tag, count):
+        el = data.find(tag)
+        require(el is not None and 'value' in el.attrib, 'DAX tuning missing tag: ' + tag)
+        return _xml_ints(el.attrib['value'], count, tag)
+
+    vb_blend = value_ints('virtual-bass-blend-linear-gain', 1)[0]
+    be_boost = value_ints('bass-enhancer-boost', 1)[0]
+    stress = value_ints('regulator-stress-amount', 4)
+    sib_l = value_ints('regulator-sibilance-suppress-amounts-left', 6)
+    sib_r = value_ints('regulator-sibilance-suppress-amounts-right', 6)
+    sib_ls = value_ints('regulator-sibilance-suppress-amounts-left-surround', 6)
+    sib_rs = value_ints('regulator-sibilance-suppress-amounts-right-surround', 6)
+    mbdrc = value_ints('bass-mbdrc-tuning', 80)
+
+    aob_el = data.find('audio-optimizer-bands')
+    require(aob_el is not None, 'DAX tuning missing audio-optimizer-bands')
+    aob_bands = aob_el.findall('band_optimizer')
+    require(len(aob_bands) == 20, 'unexpected audio-optimizer band count')
+    aob_freqs = [int(b.attrib['frequency']) for b in aob_bands]
+    aob_l = [int(b.attrib['gain_left']) for b in aob_bands]
+    aob_r = [int(b.attrib['gain_right']) for b in aob_bands]
+    aob_ls = [int(b.attrib['gain_left_surround']) for b in aob_bands]
+    aob_rs = [int(b.attrib['gain_right_surround']) for b in aob_bands]
+
+    reg_el = data.find('regulator-tuning')
+    require(reg_el is not None, 'DAX tuning missing regulator-tuning')
+    reg_bands = reg_el.findall('band_regulator')
+    require(len(reg_bands) == 20, 'unexpected regulator band count')
+    reg_freqs = [int(b.attrib['frequency']) for b in reg_bands]
+    reg_low = [int(b.attrib['threshold_low']) for b in reg_bands]
+    reg_high = [int(b.attrib['threshold_high']) for b in reg_bands]
+    reg_iso = []
+    for b in reg_bands:
+        flag = b.attrib.get('isolated_band')
+        require(flag in ('true', 'false'), 'invalid regulator isolated_band')
+        reg_iso.append(1 if flag == 'true' else 0)
+
+    overrides = {
+        0x10732: struct.pack('<i', vb_blend),
+        0x108ef: struct.pack('<i', be_boost),
+        0x108f6: struct.pack('<5i', 4, *stress),
+        0x1074f: struct.pack('<26i', 4, 6, *sib_l, *sib_r, *sib_ls, *sib_rs),
+        0x108f5: struct.pack('<81i', 20, *reg_freqs, *reg_low, *reg_high, *reg_iso),
+        0x108ec: struct.pack('<102i', 20, 4, *aob_freqs, *aob_l, *aob_r, *aob_ls, *aob_rs),
+        0x1075b: struct.pack('<80i', *mbdrc),
+    }
+    return dict(name=tuning_name, overrides=overrides)
+
+
+def apply_dax_tuning_override(pid, data, dax_overrides, applied):
+    if pid not in dax_overrides:
+        return data
+    new_data = dax_overrides[pid]
+    require(len(data) == len(new_data), 'DAX override size mismatch for ' + hex(pid))
+    old_words = struct.unpack(f'<{len(data) // 4}i', data)
+    new_words = struct.unpack(f'<{len(new_data) // 4}i', new_data)
+    if pid == 0x108ec:
+        require(old_words[:22] == new_words[:22], 'audio-optimizer header/frequency mismatch')
+    elif pid == 0x108f5:
+        require(old_words[:21] == new_words[:21], 'regulator-tuning header/frequency mismatch')
+    elif pid == 0x1074f:
+        require(old_words[:2] == new_words[:2], 'regulator-sibilance header mismatch')
+    elif pid == 0x108f6:
+        require(old_words[:1] == new_words[:1], 'regulator-stress header mismatch')
+    applied[hex(pid)] = dict(bytes=len(data), stock_sha256=sha(data),
+                             applied_sha256=sha(new_data), changed=(data != new_data))
+    return new_data
+
+
+def make_plan(acdb, keys, dax_tuning=None):
     db = Acdb(acdb)
     matches = [(d, p) for k, d, p in db.graphs() if k == keys]
     require(len(matches) == 1, 'graph selection must match exactly one full GKV')
@@ -443,7 +539,7 @@ def make_plan(acdb, keys):
     boundaries = route_boundaries(modules, links, deferred, calibration, dap[0])
     # Preserve the stock identities as one isolated complete graph. These IDs may
     # not coexist with another stock graph; only explicitly audited dynamic-gain
-    # DAP switches are overridden above, never opaque tuning tables.
+    # DAP switches and optional local DAX speaker tuning sets are overridden.
     def active_parameter(p):
         iid, pid, body = p
         if pid == 0x08001004:
@@ -456,7 +552,8 @@ def make_plan(acdb, keys):
             body = struct.pack('<I', len(connections)) + b''.join(struct.pack('<4I', *x) for x in connections)
         return apm(iid, pid, body)
     open_data = b''.join(active_parameter(p) for sg in order for p in props[sg]['params']) + b''.join(active_parameter(p) for p in cross)
-    params, enable, dap_overrides = [], None, {}
+    params, enable, dap_overrides, dax_applied = [], None, {}, {}
+    dax_overrides = dax_tuning['overrides'] if dax_tuning is not None else {}
     for sg in order:
         seen = set()
         for iid, pid, data in calibration[sg]:
@@ -465,6 +562,8 @@ def make_plan(acdb, keys):
             seen.add((iid, pid))
             if iid == dap[0]:
                 data = apply_dap_override(pid, data, dap_overrides)
+                if dax_overrides:
+                    data = apply_dax_tuning_override(pid, data, dax_overrides, dax_applied)
             block = apm(iid, pid, data)
             if iid == dap[0] and pid == 0x10904:
                 require(data == struct.pack('<I', 1), 'unexpected default DAP enable')
@@ -473,11 +572,16 @@ def make_plan(acdb, keys):
                 params.append(block)
     require(enable is not None, 'missing default DAP policy')
     require(len(dap_overrides) == len(DAP_STABLE_VOLUME_OVERRIDES), 'missing expected DAP override PID')
+    if dax_tuning is not None:
+        require(len(dax_applied) == len(DAX_SPEAKER_TUNING_PIDS), 'missing expected DAX tuning PID')
     tdm = db.tagged(0xb0000002, 0xc0000004, {0xa9000000: 4})
     require(len(tdm) == 1 and tdm[0][:2] == (0x4433, 0x0800101b), 'TDM endpoint identity')
     transport = tdm_config(tdm[0][2])
     params.append(apm(*tdm[0]))
     return dict(keys=keys, dependencies=deps, order=order, properties=props, modules=modules,
                 owners=owners, links=links, deferred_connections=deferred, dap_iid=dap[0],
-                dap_overrides=dap_overrides, open=open_data, calibration=params, enable=enable,
+                dap_overrides=dap_overrides,
+                dax_tuning=(dax_tuning['name'] if dax_tuning is not None else None),
+                dax_overrides=dax_applied,
+                open=open_data, calibration=params, enable=enable,
                 tdm=transport, boundaries=boundaries)

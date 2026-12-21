@@ -6,7 +6,11 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
-from sheng_stock_audio import Acdb, DAP_STABLE_VOLUME_OVERRIDES, Invalid, Reader, apm, apply_dap_override, backend, make_plan, tdm_config, route_boundaries
+from sheng_stock_audio import (
+    Acdb, DAP_STABLE_VOLUME_OVERRIDES, DAX_SPEAKER_TUNING_PIDS, Invalid, Reader,
+    apm, apply_dap_override, apply_dax_tuning_override, backend, make_plan,
+    parse_dax_speaker_tuning, route_boundaries, tdm_config,
+)
 from sheng_cs35_firmware import coefficients, controls, firmware, register
 
 
@@ -250,6 +254,47 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(apply_dap_override(0x10904, struct.pack('<i', 1), applied), struct.pack('<i', 1))
         with self.assertRaises(Invalid):
             apply_dap_override(0x1073c, b'\x01\x00', {})
+
+
+    def test_dax_speaker_tuning_overrides(self):
+        freqs = [50 * (i + 1) for i in range(20)]
+        aob = ''.join(f'<band_optimizer frequency="{f}" gain_left="{i}" gain_right="{i+1}" gain_left_surround="{i+2}" gain_right_surround="{i+3}"/>' for i, f in enumerate(freqs))
+        reg = ''.join(f'<band_regulator frequency="{f}" threshold_low="-200" threshold_high="0" isolated_band="{"true" if i % 2 == 0 else "false"}"/>' for i, f in enumerate(freqs))
+        mbdrc = ','.join(str(i) for i in range(80))
+        xml = f'''<device_data><tuning name="speaker_landscape" endpoint_type="speaker" output_channels="4"><data>
+            <audio-optimizer-bands>{aob}</audio-optimizer-bands>
+            <regulator-tuning>{reg}</regulator-tuning>
+            <regulator-sibilance-suppress-amounts-left value="-1,-2,-3,-4,-5,-6"/>
+            <regulator-sibilance-suppress-amounts-right value="-7,-8,-9,-10,-11,-12"/>
+            <regulator-sibilance-suppress-amounts-left-surround value="-13,-14,-15,-16,-17,-18"/>
+            <regulator-sibilance-suppress-amounts-right-surround value="-19,-20,-21,-22,-23,-24"/>
+            <regulator-stress-amount value="10,20,30,40"/>
+            <bass-enhancer-boost value="31"/>
+            <virtual-bass-blend-linear-gain value="9"/>
+            <bass-mbdrc-tuning value="{mbdrc}"/>
+        </data></tuning></device_data>'''.encode()
+        parsed = parse_dax_speaker_tuning(xml, 'speaker_landscape')
+        self.assertEqual(parsed['name'], 'speaker_landscape')
+        self.assertEqual(set(parsed['overrides']), set(DAX_SPEAKER_TUNING_PIDS))
+        self.assertEqual(struct.unpack('<i', parsed['overrides'][0x10732]), (9,))
+        self.assertEqual(struct.unpack('<i', parsed['overrides'][0x108ef]), (31,))
+        self.assertEqual(struct.unpack('<5i', parsed['overrides'][0x108f6]), (4, 10, 20, 30, 40))
+        self.assertEqual(struct.unpack('<26i', parsed['overrides'][0x1074f])[:4], (4, 6, -1, -2))
+        applied = {}
+        old_aob = struct.pack('<102i', 20, 4, *freqs, *([0] * 80))
+        self.assertEqual(apply_dax_tuning_override(0x108ec, old_aob, parsed['overrides'], applied),
+                         parsed['overrides'][0x108ec])
+        self.assertTrue(applied['0x108ec']['changed'])
+        bad_freqs = freqs[:]
+        bad_freqs[0] = 47
+        with self.assertRaises(Invalid):
+            apply_dax_tuning_override(0x108ec, struct.pack('<102i', 20, 4, *bad_freqs, *([0] * 80)), parsed['overrides'], {})
+        with self.assertRaises(Invalid):
+            apply_dax_tuning_override(0x10732, b'\x00\x00', parsed['overrides'], {})
+        with self.assertRaises(Invalid):
+            parse_dax_speaker_tuning(xml.replace(b'output_channels="4"', b'output_channels="2"'), 'speaker_landscape')
+        with self.assertRaises(Invalid):
+            parse_dax_speaker_tuning(b'<!DOCTYPE x><device_data/>', 'speaker_landscape')
 
 
 if __name__ == '__main__':

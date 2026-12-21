@@ -8,7 +8,7 @@ import argparse
 import json
 from pathlib import Path
 import re
-from sheng_stock_audio import backend, make_plan, require, sha
+from sheng_stock_audio import backend, make_plan, parse_dax_speaker_tuning, require, sha
 from sheng_cs35_firmware import firmware, coefficients
 
 KEYS = {0xa1000000: 0xa1000001, 0xa2000000: 0xa2000001, 0xab000000: 1, 0xac000000: 0xac000002}
@@ -44,9 +44,10 @@ def generate(manifest, output):
     doc = json.loads(raw)
     require(doc.get('schema') == 1 and doc.get('device') == 'sheng', 'stock manifest schema/device')
     required = {'acdb', 'resource', 'mixer', 'firmware'} | set(AMPS)
-    require(set(doc.get('inputs', {})) == required, 'exact stock input set required')
+    input_keys = set(doc.get('inputs', {}))
+    require(required <= input_keys and input_keys <= (required | {'dax'}), 'exact stock input set required')
     inputs, evidence = {}, []
-    for name in sorted(required):
+    for name in sorted(input_keys):
         item = doc['inputs'][name]
         require(set(item) == {'path', 'sha256'}, 'manifest input fields')
         require(isinstance(item['sha256'], str) and re.fullmatch('[0-9a-f]{64}', item['sha256']), 'SHA256 required')
@@ -57,7 +58,13 @@ def generate(manifest, output):
         require(sha(data) == item['sha256'], 'input SHA256 mismatch: ' + name)
         inputs[name] = data
         evidence.append(dict(name=name, path=str(path), bytes=len(data), sha256=sha(data)))
-    plan = make_plan(inputs['acdb'], KEYS)
+    dax_tuning = None
+    if 'dax' in inputs:
+        tuning_name = doc.get('dax_tuning', 'speaker_landscape')
+        require(isinstance(tuning_name, str) and re.fullmatch('[A-Za-z0-9_]{1,64}', tuning_name),
+                'invalid dax_tuning name')
+        dax_tuning = parse_dax_speaker_tuning(inputs['dax'], tuning_name)
+    plan = make_plan(inputs['acdb'], KEYS, dax_tuning=dax_tuning)
     for iid, mid in ((0x4001, 0x07001000), (0x4003, 0x07001005), (0x4004, 0x07001003)):
         require(plan['modules'].get(iid, {}).get('mid') == mid, 'unsupported stock PCM boundary')
     transport = backend(inputs['resource'], inputs['mixer'])
@@ -111,6 +118,7 @@ def generate(manifest, output):
     result = dict(available=True, activation='selected at boot; output requires DAP readback, graph negotiation, owned PCM progress and six healthy amps',
                   manifest_sha256=sha(raw), inputs=evidence, subgraphs=plan['order'],
                   modules=len(plan['modules']), dap_iid=plan['dap_iid'], dap_overrides=plan['dap_overrides'],
+                  dax_tuning=plan['dax_tuning'], dax_overrides=plan['dax_overrides'],
                   graph_bytes=len(plan['open']),
                   calibration_blocks=len(plan['calibration']), calibration_bytes=sum(map(len, plan['calibration'])),
                   deferred_connections=[dict(connection=list(link), external_owner=plan['owners'][link[2] if link[0] in plan['modules'] else link[0]])
