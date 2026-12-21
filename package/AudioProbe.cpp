@@ -978,6 +978,7 @@ void syncPlayback() {
         gAudio.next = (uint64_t)((int64_t)now + gBaseLead + pFrames / 2) / pFrames;
         native_audio_sync[0] = native_audio_sync[0] + 1;
         gAudio.ctl->play_resyncs = gAudio.ctl->play_resyncs + 1;
+        __atomic_fetch_add(&gAudio.ctl->out_epoch, 1u, __ATOMIC_ACQ_REL);
     }
 }
 // The same for capture: the distance between the capture position and the play position settles once per run; capPos follows when it
@@ -1145,6 +1146,7 @@ void startOutput() {
         c->out_frames = 0;
         gAudio.priming = false;
     }
+    __atomic_fetch_add(&c->out_epoch, 1u, __ATOMIC_ACQ_REL);
     __atomic_or_fetch(&c->state, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
     native_audio_stats[14] = native_audio_stats[14] + 1;
 }

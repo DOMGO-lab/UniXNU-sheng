@@ -38,6 +38,7 @@ static UInt32 gZeroPeriod = SHENG_AUDIO_RING_FRAMES;
 // -9700 with 65536, i540 to i542). Sample times stay those of the shared timeline. Playback is smooth this way (i544); i545 went back to
 // the grid with a 32768 period and SimpleIIR, and both directions stuttered.
 static uint64_t gZeroOrigin, gZeroSeed;
+static uint32_t gOutEpoch;
 
 static AudioServerPlugInHostRef gHost;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
@@ -717,8 +718,10 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
             else {
                 call(ShengAudioStartInput);
                 const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
-                gZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
-                gZeroSeed++;
+                const uint64_t origin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
+                __atomic_store_n(&gOutEpoch, __atomic_load_n(&gControl->out_epoch, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+                __atomic_store_n(&gZeroOrigin, origin, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&gZeroSeed, 1ull, __ATOMIC_ACQ_REL);
             }
         }
     }
@@ -741,12 +744,21 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, 
     uint64_t anchor;
     do {seq = gControl->out_seq; anchor = gControl->out_anchor_host;} while ((seq & 1) || seq != gControl->out_seq);
     const uint64_t now = mach_absolute_time();
+    const uint32_t epoch = __atomic_load_n(&gControl->out_epoch, __ATOMIC_ACQUIRE);
+    if (epoch != __atomic_load_n(&gOutEpoch, __ATOMIC_ACQUIRE)) {
+        const uint64_t newOrigin = now > anchor ? (uint64_t)((Float64)(now - anchor) / gHostTicksPerFrame) : 0;
+        __atomic_store_n(&gOutEpoch, epoch, __ATOMIC_RELEASE);
+        __atomic_store_n(&gZeroOrigin, newOrigin, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gZeroSeed, 1ull, __ATOMIC_ACQ_REL);
+    }
+    const uint64_t zeroOrigin = __atomic_load_n(&gZeroOrigin, __ATOMIC_ACQUIRE);
+    const uint64_t zeroSeed = __atomic_load_n(&gZeroSeed, __ATOMIC_ACQUIRE);
     const Float64 period = gHostTicksPerFrame * gZeroPeriod;
-    const uint64_t origin = anchor + (uint64_t)((Float64)gZeroOrigin * gHostTicksPerFrame);
+    const uint64_t origin = anchor + (uint64_t)((Float64)zeroOrigin * gHostTicksPerFrame);
     const uint64_t wraps = now > origin ? (uint64_t)((Float64)(now - origin) / period) : 0;
-    *sampleTime = (Float64)(gZeroOrigin + wraps * gZeroPeriod);
+    *sampleTime = (Float64)(zeroOrigin + wraps * gZeroPeriod);
     *hostTime = origin + (uint64_t)((Float64)wraps * period);
-    *seed = 1 + seq / 2 + gZeroSeed;
+    *seed = 1 + seq / 2 + zeroSeed;
     return 0;
 }
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, UInt32 op, Boolean *will, Boolean *inPlace) {
@@ -841,7 +853,14 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             dst[0]=sheng_audio_quantize(dst[0]/32767.0f+src[2*i]*g,seed,src[2*i]!=0 && g>0);
             dst[1]=sheng_audio_quantize(dst[1]/32767.0f+src[2*i+1]*g,seed^0x9e3779b9u,src[2*i+1]!=0 && g>0);
         }
-        if (dropped) gControl->late_drops = gControl->late_drops + dropped;
+        if (dropped) {
+            gControl->late_drops = gControl->late_drops + dropped;
+            if (dropped == frames && frames > 0) {
+                const uint64_t newOrigin = nowFrames > 0 ? (uint64_t)nowFrames : 0;
+                __atomic_store_n(&gZeroOrigin, newOrigin, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&gZeroSeed, 1ull, __ATOMIC_ACQ_REL);
+            }
+        }
         if (t > gControl->out_written) gControl->out_written = t;
         gControl->out_written_host = host;
     } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream) {

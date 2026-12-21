@@ -22,6 +22,49 @@ static OSStatus copyStored(AudioServerPlugInHostRef h, CFStringRef key, CFProper
 static OSStatus writeStored(AudioServerPlugInHostRef h, CFStringRef key, CFPropertyListRef value) {
     (void)h; (void)key; (void)value;
     storageWrites++;
+    
+    // Kernel output epoch bump forces GetZeroTimeStamp to re-latch gZeroOrigin and advance seed.
+    {
+        static int16_t outRing[SHENG_AUDIO_RING_FRAMES * 2];
+        memset(outRing, 0, sizeof outRing);
+        gOut = outRing;
+        gHostTicksPerFrame = 400.0;
+        gZeroPeriod = 8192;
+        gControl->out_seq = 0;
+        gControl->out_anchor_host = 0;
+        gControl->out_epoch = 1;
+        __atomic_store_n(&gOutEpoch, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gZeroOrigin, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&gZeroSeed, 0ull, __ATOMIC_RELEASE);
+        Float64 st1 = 0, st2 = 0, st3 = 0;
+        UInt64 ht1 = 0, ht2 = 0, ht3 = 0, sd1 = 0, sd2 = 0, sd3 = 0;
+        assert(!GetZeroTimeStamp(NULL, kDevice, 0, &st1, &ht1, &sd1));
+        assert(!GetZeroTimeStamp(NULL, kDevice, 0, &st2, &ht2, &sd2));
+        assert(sd2 == sd1);
+        __atomic_store_n(&gControl->out_epoch, 2u, __ATOMIC_RELEASE);
+        assert(!GetZeroTimeStamp(NULL, kDevice, 0, &st3, &ht3, &sd3));
+        assert(sd3 == sd1 + 1);
+
+        // Permanently behind DoIOOperation block drops late frames cleanly without ghost writes and bumps seed.
+        gControl->out_consumed = 10000;
+        gControl->late_drops = 0;
+        gControl->out_written = 0;
+        Float32 pcm[128];
+        for (unsigned i = 0; i < 128; ++i) pcm[i] = 0.5f;
+        AudioServerPlugInIOCycleInfo info = {0};
+        info.mOutputTime.mSampleTime = 5000.0;
+        info.mCurrentTime.mSampleTime = 4500.0;
+        assert(!DoIOOperation(NULL, kDevice, kOutStream, 1, kAudioServerPlugInIOOperationWriteMix, 64, &info, pcm, NULL));
+        assert(gControl->late_drops == 64);
+        for (unsigned i = 5000; i < 5064; ++i) {
+            assert(outRing[2 * (i % SHENG_AUDIO_RING_FRAMES)] == 0);
+            assert(outRing[2 * (i % SHENG_AUDIO_RING_FRAMES) + 1] == 0);
+        }
+        Float64 st4 = 0; UInt64 ht4 = 0, sd4 = 0;
+        assert(!GetZeroTimeStamp(NULL, kDevice, 0, &st4, &ht4, &sd4));
+        assert(sd4 == sd3 + 1);
+        gOut = NULL;
+    }
     return 0;
 }
 static void assertBypassed(const AudioObjectPropertyAddress *a) {

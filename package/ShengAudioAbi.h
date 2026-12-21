@@ -50,6 +50,7 @@ typedef struct {
     volatile int32_t base_lead, drift_min, drift_max, play_resyncs;
     volatile int32_t base_capture, cap_resyncs, dsp_status;
     volatile uint32_t periods_sent, periods_done, late_drops;
+    volatile uint32_t out_epoch;             /* incremented by the service whenever output restarts or resyncs */
 } ShengAudioControl;
 
 /* Second half of the control page: the plug-in records what the audio server asked for and it does not answer (selector, object id
