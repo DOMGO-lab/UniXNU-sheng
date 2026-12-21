@@ -425,6 +425,43 @@ DAX_SPEAKER_TUNING_PIDS = (0x10732, 0x1074f, 0x1075b, 0x108ec, 0x108ef, 0x108f5,
 # disjoint from DAP_STABLE_VOLUME_OVERRIDES so dvle/dvla/deon/miee/mdle/mdee/msce stay 0.
 DAX_SPEAKER_PROFILE_PIDS = (0x10739, 0x10743, 0x10750, 0x10757, 0x1075c, 0x1076a, 0x108ea)
 
+# Optional macOS pre-DAP clarity adjustment (opt-in via manifest dax_clarity).
+# Compensates for pre-DAP HAL volume attenuation (preg=0) where Music IEQ
+# (balanced) + speaker_landscape's -7.3..-11.5 dB treble cut and -61 dB MBDRC
+# tail thresholds sound muffled compared to HyperOS dynamic pregain steering.
+DAX_CLARITY_PRESETS = {
+    'balanced-clear': dict(
+        ieon=0,
+        vbbg=-6,
+        mbdrc_tail_threshold=-368,
+        aob_band0_gain=-128,
+        # 20-band GEQ (0x108eb, Q4 dB, 16 = +1.0 dB): smooth 3..19.7 kHz presence/air lift.
+        gebs_gains=(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 16, 32, 32, 48, 64, 48, 48, 24),
+    ),
+}
+
+
+def apply_dax_clarity_preset(overrides, preset_name):
+    require(preset_name in DAX_CLARITY_PRESETS, 'unsupported dax_clarity preset: ' + str(preset_name))
+    require(0x108ec in overrides and 0x1075b in overrides, 'dax_clarity requires dax_tuning overrides')
+    preset = DAX_CLARITY_PRESETS[preset_name]
+    adjusted = dict(overrides)
+    adjusted[0x10743] = struct.pack('<i', preset['ieon'])
+    adjusted[0x10732] = struct.pack('<i', preset['vbbg'])
+    mbdrc = list(struct.unpack('<80i', adjusted[0x1075b]))
+    for idx in (53, 63, 73):
+        mbdrc[idx] = preset['mbdrc_tail_threshold']
+    adjusted[0x1075b] = struct.pack('<80i', *mbdrc)
+    aob = list(struct.unpack('<102i', adjusted[0x108ec]))
+    freqs = tuple(aob[2:22])
+    for ch in range(4):
+        aob[22 + ch * 20] = preset['aob_band0_gain']
+    adjusted[0x108ec] = struct.pack('<102i', *aob)
+    gebs_gains = preset['gebs_gains']
+    require(len(gebs_gains) == 20, 'unexpected GEQ band count')
+    adjusted[0x108eb] = struct.pack('<41i', 20, *freqs, *gebs_gains)
+    return adjusted
+
 
 def _xml_ints(text, count, label):
     require(text is not None, 'missing DAX int list: ' + label)
@@ -556,8 +593,8 @@ def apply_dax_tuning_override(pid, data, dax_overrides, applied):
         require(old_words[:22] == new_words[:22], 'audio-optimizer header/frequency mismatch')
     elif pid == 0x108f5:
         require(old_words[:21] == new_words[:21], 'regulator-tuning header/frequency mismatch')
-    elif pid == 0x108ea:
-        require(old_words[:21] == new_words[:21], 'ieq-bands header/frequency mismatch')
+    elif pid in (0x108ea, 0x108eb):
+        require(old_words[:21] == new_words[:21], 'ieq/geq-bands header/frequency mismatch')
     elif pid == 0x1074f:
         require(old_words[:2] == new_words[:2], 'regulator-sibilance header mismatch')
     elif pid == 0x108f6:
@@ -567,7 +604,7 @@ def apply_dax_tuning_override(pid, data, dax_overrides, applied):
     return new_data
 
 
-def make_plan(acdb, keys, dax_tuning=None, dax_profile=None):
+def make_plan(acdb, keys, dax_tuning=None, dax_profile=None, dax_clarity=None):
     db = Acdb(acdb)
     matches = [(d, p) for k, d, p in db.graphs() if k == keys]
     require(len(matches) == 1, 'graph selection must match exactly one full GKV')
@@ -610,6 +647,8 @@ def make_plan(acdb, keys, dax_tuning=None, dax_profile=None):
     if dax_profile is not None:
         require(not (set(dax_overrides) & set(dax_profile['overrides'])), 'overlapping DAX tuning/profile PIDs')
         dax_overrides.update(dax_profile['overrides'])
+    if dax_clarity is not None:
+        dax_overrides = apply_dax_clarity_preset(dax_overrides, dax_clarity)
     require(not (set(dax_overrides) & set(DAP_STABLE_VOLUME_OVERRIDES)), 'DAX override conflicts with stable-volume policy')
     for sg in order:
         seen = set()
@@ -629,10 +668,8 @@ def make_plan(acdb, keys, dax_tuning=None, dax_profile=None):
                 params.append(block)
     require(enable is not None, 'missing default DAP policy')
     require(len(dap_overrides) == len(DAP_STABLE_VOLUME_OVERRIDES), 'missing expected DAP override PID')
-    expected_dax = (len(DAX_SPEAKER_TUNING_PIDS) if dax_tuning is not None else 0) + (
-        len(DAX_SPEAKER_PROFILE_PIDS) if dax_profile is not None else 0)
-    if expected_dax:
-        require(len(dax_applied) == expected_dax, 'missing expected DAX override PID')
+    if dax_overrides:
+        require(len(dax_applied) == len(dax_overrides), 'missing expected DAX override PID')
     tdm = db.tagged(0xb0000002, 0xc0000004, {0xa9000000: 4})
     require(len(tdm) == 1 and tdm[0][:2] == (0x4433, 0x0800101b), 'TDM endpoint identity')
     transport = tdm_config(tdm[0][2])
@@ -642,6 +679,7 @@ def make_plan(acdb, keys, dax_tuning=None, dax_profile=None):
                 dap_overrides=dap_overrides,
                 dax_tuning=(dax_tuning['name'] if dax_tuning is not None else None),
                 dax_profile=(dax_profile['name'] if dax_profile is not None else None),
+                dax_clarity=dax_clarity,
                 dax_overrides=dax_applied,
                 open=open_data, calibration=params, enable=enable,
                 tdm=transport, boundaries=boundaries)

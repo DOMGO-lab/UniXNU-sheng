@@ -7,8 +7,8 @@ import struct
 import tempfile
 import unittest
 from sheng_stock_audio import (
-    Acdb, DAP_STABLE_VOLUME_OVERRIDES, DAX_SPEAKER_PROFILE_PIDS, DAX_SPEAKER_TUNING_PIDS,
-    Invalid, Reader, apm, apply_dap_override, apply_dax_tuning_override, backend, make_plan,
+    Acdb, DAP_STABLE_VOLUME_OVERRIDES, DAX_CLARITY_PRESETS, DAX_SPEAKER_PROFILE_PIDS, DAX_SPEAKER_TUNING_PIDS,
+    Invalid, Reader, apm, apply_dap_override, apply_dax_clarity_preset, apply_dax_tuning_override, backend, make_plan,
     parse_dax_speaker_profile, parse_dax_speaker_tuning, route_boundaries, tdm_config,
 )
 from sheng_cs35_firmware import coefficients, controls, firmware, register
@@ -334,6 +334,36 @@ class ImportTests(unittest.TestCase):
             apply_dax_tuning_override(0x108ea, struct.pack('<41i', 20, *bad_freqs, *([0] * 20)), parsed['overrides'], {})
         with self.assertRaises(Invalid):
             parse_dax_speaker_profile(b'<!DOCTYPE x><device_data/>', 'Music')
+
+    def test_dax_clarity_preset(self):
+        freqs = [50 * (i + 1) for i in range(20)]
+        aob = struct.pack('<102i', 20, 4, *freqs, *([-24] * 80))
+        mbdrc = struct.pack('<80i', *([-976] * 80))
+        base = {
+            0x10732: struct.pack('<i', 9),
+            0x10743: struct.pack('<i', 1),
+            0x1075b: mbdrc,
+            0x108ec: aob,
+        }
+        adj = apply_dax_clarity_preset(base, 'balanced-clear')
+        self.assertEqual(struct.unpack('<i', adj[0x10743]), (0,))
+        self.assertEqual(struct.unpack('<i', adj[0x10732]), (-6,))
+        adj_mbdrc = struct.unpack('<80i', adj[0x1075b])
+        for idx in (53, 63, 73):
+            self.assertEqual(adj_mbdrc[idx], -368)
+        adj_aob = struct.unpack('<102i', adj[0x108ec])
+        for ch in range(4):
+            self.assertEqual(adj_aob[22 + ch * 20], -128)
+        adj_gebs = struct.unpack('<41i', adj[0x108eb])
+        self.assertEqual(adj_gebs[0], 20)
+        self.assertEqual(list(adj_gebs[1:21]), freqs)
+        self.assertEqual(adj_gebs[21:], DAX_CLARITY_PRESETS['balanced-clear']['gebs_gains'])
+        applied = {}
+        old_gebs = struct.pack('<41i', 20, *freqs, *([0] * 20))
+        self.assertEqual(apply_dax_tuning_override(0x108eb, old_gebs, adj, applied), adj[0x108eb])
+        self.assertTrue(applied['0x108eb']['changed'])
+        with self.assertRaises(Invalid):
+            apply_dax_clarity_preset(base, 'nonexistent')
 
 
 if __name__ == '__main__':

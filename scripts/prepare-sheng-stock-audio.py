@@ -60,6 +60,7 @@ def generate(manifest, output):
         evidence.append(dict(name=name, path=str(path), bytes=len(data), sha256=sha(data)))
     dax_tuning = None
     dax_profile = None
+    dax_clarity = None
     if 'dax' in inputs:
         tuning_name = doc.get('dax_tuning', 'speaker_landscape')
         require(isinstance(tuning_name, str) and re.fullmatch('[A-Za-z0-9_]{1,64}', tuning_name),
@@ -70,7 +71,12 @@ def generate(manifest, output):
             require(isinstance(profile_name, str) and re.fullmatch('[A-Za-z0-9_]{1,64}', profile_name),
                     'invalid dax_profile name')
             dax_profile = parse_dax_speaker_profile(inputs['dax'], profile_name)
-    plan = make_plan(inputs['acdb'], KEYS, dax_tuning=dax_tuning, dax_profile=dax_profile)
+        if 'dax_clarity' in doc and doc['dax_clarity'] is not None:
+            clarity_name = doc['dax_clarity']
+            require(isinstance(clarity_name, str) and re.fullmatch('[A-Za-z0-9_-]{1,64}', clarity_name),
+                    'invalid dax_clarity name')
+            dax_clarity = clarity_name
+    plan = make_plan(inputs['acdb'], KEYS, dax_tuning=dax_tuning, dax_profile=dax_profile, dax_clarity=dax_clarity)
     for iid, mid in ((0x4001, 0x07001000), (0x4003, 0x07001005), (0x4004, 0x07001003)):
         require(plan['modules'].get(iid, {}).get('mid') == mid, 'unsupported stock PCM boundary')
     transport = backend(inputs['resource'], inputs['mixer'])
@@ -124,7 +130,8 @@ def generate(manifest, output):
     result = dict(available=True, activation='selected at boot; output requires DAP readback, graph negotiation, owned PCM progress and six healthy amps',
                   manifest_sha256=sha(raw), inputs=evidence, subgraphs=plan['order'],
                   modules=len(plan['modules']), dap_iid=plan['dap_iid'], dap_overrides=plan['dap_overrides'],
-                  dax_tuning=plan['dax_tuning'], dax_profile=plan['dax_profile'], dax_overrides=plan['dax_overrides'],
+                  dax_tuning=plan['dax_tuning'], dax_profile=plan['dax_profile'],
+                  dax_clarity=plan['dax_clarity'], dax_overrides=plan['dax_overrides'],
                   graph_bytes=len(plan['open']),
                   calibration_blocks=len(plan['calibration']), calibration_bytes=sum(map(len, plan['calibration'])),
                   deferred_connections=[dict(connection=list(link), external_owner=plan['owners'][link[2] if link[0] in plan['modules'] else link[0]])
