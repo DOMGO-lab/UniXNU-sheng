@@ -42,6 +42,31 @@ with tempfile.TemporaryDirectory() as tmp:
                     *objects, '-o', str(exe)], check=True)
     result = subprocess.run([str(exe)], capture_output=True, text=True,
                             env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0', 'UBSAN_OPTIONS': 'halt_on_error=1'})
+    if result.returncode == 0 and result.stdout.startswith('PASS'):
+        assert 'defaultAudioTiming(native_stock_audio.available != 0)' in source, 'sheng_audio_probe must use defaultAudioTiming'
+        timing_src = out / 'audio_timing_host.cpp'
+        timing_src.write_text(
+            '#include <cstdint>\n'
+            + function('struct AudioTimingDefaults') + ';\n'
+            + function('constexpr AudioTimingDefaults defaultAudioTiming(') + '\n'
+            '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
+            'static_assert(defaultAudioTiming(false).periodMs == 1 && defaultAudioTiming(false).inFlight == 2 &&\n'
+            '              defaultAudioTiming(false).leadMs == 6 && defaultAudioTiming(false).inLeadMs == 5 &&\n'
+            '              defaultAudioTiming(false).micPeriodMs == 2);\n'
+            '#else\n'
+            'static_assert(defaultAudioTiming(false).periodMs == 10 && defaultAudioTiming(false).inFlight == 4 &&\n'
+            '              defaultAudioTiming(false).leadMs == 300 && defaultAudioTiming(false).inLeadMs == 20);\n'
+            '#endif\n'
+            'static_assert(defaultAudioTiming(true).periodMs == 10 && defaultAudioTiming(true).inFlight == 4 &&\n'
+            '              defaultAudioTiming(true).leadMs == 300 && defaultAudioTiming(true).inLeadMs == 20 &&\n'
+            '              defaultAudioTiming(true).micPeriodMs == 10);\n'
+            'int main() { return 0; }\n'
+        )
+        for osx in ('0', '1'):
+            timing_exe = out / f'audio-timing-osx-{osx}'
+            subprocess.run(['c++', '-std=c++17', *common, f'-DXNU_TARGET_OS_OSX={osx}', str(timing_src), '-o', str(timing_exe)], check=True)
+            subprocess.run([str(timing_exe)], check=True,
+                           env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0', 'UBSAN_OPTIONS': 'halt_on_error=1'})
 print(result.stdout.strip())
 if result.stderr:
     print(result.stderr, end='')
