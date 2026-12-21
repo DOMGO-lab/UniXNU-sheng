@@ -769,7 +769,7 @@ usb_abi = json.loads(Path(__file__).resolve().with_name(f'usb-xdci-{BUILD}.json'
 usb_slots = [(int(t, 16), int(d, 16)) for t, d in usb_abi['slots']]
 usb_methods = {int(k): v for k, v in usb_abi['methods'].items()}
 usb_pure = {i for i, (t, _) in enumerate(usb_slots) if t == PURE_TARGET}
-USB = DEVICE / 'drivers/QcomDwc3'
+USB = Path(os.environ.get('QCOM_DWC3_DIR') or (DEVICE / 'drivers/QcomDwc3'))
 require((USB / 'QcomDwc3.cpp').exists(), 'QcomDwc3 module directory')
 USB_OUT = board_dir / 'qcom-dwc3'
 USB_OUT.mkdir(parents=True, exist_ok=True)
