@@ -2050,7 +2050,8 @@ void sheng_dp_sleep_quiesce(void) {
         // gates shared DISP_CC clocks into deep sleep.
         notifyHotplugUnlocked(st, false);
         IOLockLock(st->lock);
-        teardownDpLocked(st, false, reverse, sendSinkD3);
+        // The retimer's safe mode would cut the USB 3 lanes too, and every USB 3 disk on the dock with them.
+        teardownDpLocked(st, st->alt.mux_ctrl == SHENG_DP_MUX_USB3_DP || st->alt.mux_ctrl == SHENG_DP_MUX_USB3_ONLY, reverse, sendSinkD3);
         IOLockUnlock(st->lock);
         IOLog("sheng dp: sleep quiesced\n");
     }

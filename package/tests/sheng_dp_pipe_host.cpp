@@ -104,5 +104,15 @@ int main() {
         // The same without a stop in between, as with a resolution change or merged plug events.
         start(dual); start(single); start(dual); start(dual); start(single);
     }
+
+    // Sleep must not take the USB 3 lanes away from a dock that uses them; with all four lanes on DisplayPort there are none to keep.
+    for (const uint8_t mux : {SHENG_DP_MUX_USB3_DP, SHENG_DP_MUX_DP4LN}) {
+        ShengDpState st = {};
+        st.lock = &lock; st.mdss.va = kMdss; st.dpMmio.va = kDp; st.phyAuxReady = true; st.alt.mux_ctrl = mux;
+        gDp = &st; retimer.clear();
+        sheng_dp_sleep_quiesce();
+        CHECK(st.systemSleeping && retimer.size() == 1);
+        CHECK(retimer[0] == (mux == SHENG_DP_MUX_USB3_DP ? SHENG_PS5169_USB : SHENG_PS5169_SAFE));
+    }
     std::printf("PASS sheng dp pipe: %u checks\n", checks);
 }
