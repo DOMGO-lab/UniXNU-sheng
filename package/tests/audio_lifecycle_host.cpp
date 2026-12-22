@@ -20,7 +20,8 @@ constexpr uint32_t kPort=0x2001,kRate=48000,kChannels=2,kPeriodFrames=480,kPerio
 constexpr uint32_t kSlots=8,kInFlight=4,kRingFrames=SHENG_AUDIO_RING_FRAMES,kBufferBytes=65536,kRing=16;
 constexpr uint32_t kCapBytes=960,kCapSlots=8,kCapOffset=32768;
 constexpr uint32_t kAudioOutputMuted=1u<<4;
-static volatile uint32_t sheng_audio_mic_active,sheng_audio_muted;
+static volatile uint32_t sheng_audio_mic_active,sheng_audio_muted,sheng_audio_amp_mask=63;
+static bool soloChange;
 static unsigned micEdgeCalls;
 static void setMicActive(bool active){
     const uint32_t next=active?1u:0u;
@@ -120,7 +121,7 @@ extern "C" int cs35_halo_play(const Cs35HaloIo *io,Cs35HaloRuntime *r){
     return phase(io,r,Cs35HaloRunning,Cs35HaloPlaying,plays,"play");
 }
 extern "C" int cs35_halo_output(const Cs35HaloIo *io,Cs35HaloRuntime *r){
-    if(!gAudio.hwMuted){
+    if(!gAudio.hwMuted && !soloChange){
         CHECK(gAudio.done-gAudio.first>=kInFlight && gAudio.priming);
         CHECK(!(control.state&ShengAudioOutputRunning));
     } else {
@@ -291,6 +292,29 @@ int main(){
     CHECK(gAudio.running && gAudio.hwMuted && outputs==12);
     for(unsigned i=0;i<6;++i)CHECK(gAudio.ampRuntime[i].phase==Cs35HaloPlaying);
     autoProgress=false;stopOutput();CHECK(!gAudio.running && !gAudio.hwMuted && pauses==12);
+    // The amplifier mask mutes and restores single amplifiers of a running stock route; the default leaves the route alone.
+    reset(true);stage();start();autoProgress=false;soloChange=true;
+    unsigned soloMutes=mutes,soloOutputs=outputs;
+    syncAmpSolo();CHECK(mutes==soloMutes && outputs==soloOutputs);
+    sheng_audio_amp_mask=10;syncAmpSolo(); // the two tweeters, amplifiers 1 and 3
+    CHECK(mutes==soloMutes+4 && outputs==soloOutputs && gAudio.running && !gAudio.outputFault);
+    for(unsigned i=0;i<6;++i)CHECK(gAudio.ampRuntime[i].phase==((10u>>i&1)?Cs35HaloAudible:Cs35HaloPlaying));
+    CHECK(checkStockAmps());syncAmpSolo();CHECK(mutes==soloMutes+4 && outputs==soloOutputs);
+    sheng_audio_amp_mask=53;syncAmpSolo();CHECK(mutes==soloMutes+6 && outputs==soloOutputs+4);
+    for(unsigned i=0;i<6;++i)CHECK(gAudio.ampRuntime[i].phase==((53u>>i&1)?Cs35HaloAudible:Cs35HaloPlaying));
+    sheng_audio_amp_mask=63;syncAmpSolo();CHECK(mutes==soloMutes+6 && outputs==soloOutputs+6);
+    for(unsigned i=0;i<6;++i)CHECK(gAudio.ampRuntime[i].phase==Cs35HaloAudible);
+    // A hardware mute owns every amplifier until it ends, and a stopped route is not touched.
+    control.state|=kAudioOutputMuted;syncOutputMute();soloMutes=mutes;soloOutputs=outputs;
+    sheng_audio_amp_mask=10;syncAmpSolo();CHECK(mutes==soloMutes && outputs==soloOutputs);
+    control.state&=~kAudioOutputMuted;syncOutputMute();syncAmpSolo();
+    for(unsigned i=0;i<6;++i)CHECK(gAudio.ampRuntime[i].phase==((10u>>i&1)?Cs35HaloAudible:Cs35HaloPlaying));
+    stopOutput();soloMutes=mutes;soloOutputs=outputs;syncAmpSolo();CHECK(mutes==soloMutes && outputs==soloOutputs && !gAudio.running);
+    // A failed step blocks the route like any other amplifier failure.
+    reset(true);stage();sheng_audio_amp_mask=63;soloChange=false;start();autoProgress=false;soloChange=true;
+    sheng_audio_amp_mask=10;phaseFailure=int(mutes)+1;syncAmpSolo();
+    CHECK(gAudio.outputFault && gAudio.outputBlocked && shutdowns>=6);phaseFailure=-1;
+    sheng_audio_amp_mask=63;soloChange=false;
     // Legacy mute/unmute powers down / powers up CS35L43 amps.
     reset(false);native_audio_stats[6]=63;startOutput();CHECK(gAudio.running && !gAudio.hwMuted);
     const unsigned downBefore=ampDown,upBefore=ampCalls;

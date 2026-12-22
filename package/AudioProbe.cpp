@@ -83,6 +83,7 @@ extern "C" {volatile uint64_t native_audio_pa;}   // the DSP period buffer
 extern "C" {
 volatile uint32_t sheng_audio_mic_active;   // 1 while microphone capture stream is active
 volatile uint32_t sheng_audio_muted;        // 1 while HAL output mute control is active
+volatile uint32_t sheng_audio_amp_mask = 63;  // kern.unixnu_amp_solo: amplifiers that may play, bit 0-5 = TRL TLH TLL BLH BLL BRL
 void sheng_led_refresh(void) __attribute__((weak_import));
 void sheng_kb_mic_led_sync(void) __attribute__((weak_import));
 }
@@ -1193,6 +1194,21 @@ void syncOutputMute() {
         }
     }
 }
+// Applies sheng_audio_amp_mask to a running stock route, for listening to single amplifiers. With all six selected it changes nothing.
+void syncAmpSolo() {
+    if (!gAudio.running || !gAudio.stockGraphs || gAudio.priming || gAudio.hwMuted) return;
+    const uint32_t mask = __atomic_load_n(&sheng_audio_amp_mask, __ATOMIC_ACQUIRE);
+    for (unsigned amp = 0; amp < CS35_AMPS; ++amp) {
+        const Cs35HaloIo io = {reinterpret_cast<void *>((uintptr_t)amp), haloRead, haloWrite, haloDelay};
+        Cs35HaloRuntime &runtime = gAudio.ampRuntime[amp];
+        const bool selected = (mask >> amp & 1u) != 0u;
+        if (runtime.phase != (selected ? Cs35HaloPlaying : Cs35HaloAudible)) continue;
+        if (!(selected ? cs35_halo_output(&io, &runtime) : cs35_halo_mute(&io, &runtime))) {
+            stockFault(8, amp); gAudio.outputFault = true; gAudio.outputBlocked = true; shutdownStockAmps(); return;
+        }
+        pumpStockPlayback();
+    }
+}
 
 extern "C" {extern volatile int32_t native_mic_capture[8];}
 // Asks the DSP to fill capture period n.
@@ -1385,6 +1401,7 @@ void serve(uint32_t ms) {
                 if ((want & ShengAudioInputRunning) && !gAudio.capturing) startInput();
                 if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
                 syncOutputMute();
+                syncAmpSolo();
             }
         }
         ArAnswer a;
@@ -2089,6 +2106,30 @@ extern "C" int sheng_audio_request(uint32_t selector) {
     return 0;
 }
 
+// kern.unixnu_audio_diag: playback timing and amplifier state from memory only; no bus or DSP access.
+extern "C" int sheng_audio_diag_text(char *text, size_t cap) {
+    if (!gAudioStorage || !gAudio.ctl || !gAudio.ampRuntime) return -1;
+    const ShengAudioControl *c = gAudio.ctl;
+    const auto *d = reinterpret_cast<const ShengAudioDiag *>(reinterpret_cast<const uint8_t *>(c) + SHENG_AUDIO_DIAG_OFFSET);
+    const auto *f = reinterpret_cast<const ShengAudioFault *>(reinterpret_cast<const uint8_t *>(c) + SHENG_AUDIO_FAULT_OFFSET);
+    static const char format[] __attribute__((section("__DATA_CONST,__const"))) =
+        "play: state=%x stock=%u vol=%u gain_q24=%u mix_peak=%u ring_peak=%d period=%u lead=%u base=%d drift=%d..%d\n"
+        "loss: resync=%d epoch=%u late=%u holes=%u late_drops=%u sent=%u done=%u dsp=%d\n"
+        "io: frames=%u writes=%u ahead=%d..%d overlaps=%u gaps=%u/%u int=%u/%u/%u/%u/%u/%u skew=%d..%d pri=%d\n"
+        "amps: mask=%x phase=%u/%u/%u/%u/%u/%u muted=%u fault=%x/%u/%u\n";
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+    return snprintf(text, cap, format,
+        c->state, gAudio.stockGraphs ? 1u : 0u, d->volume_milli, c->volume_gain_q24, d->mix_peak, native_audio_service[7] & 0xffff,
+        c->period_frames, c->lead_frames, c->base_lead, c->drift_min, c->drift_max,
+        c->play_resyncs, c->out_epoch, c->out_late, c->out_holes, c->late_drops, c->periods_sent, c->periods_done, c->dsp_status,
+        d->io_frames, d->writes, d->ahead_min, d->ahead_max, d->overlaps, d->gaps, d->gap_frames,
+        d->interval[0], d->interval[1], d->interval[2], d->interval[3], d->interval[4], d->interval[5], d->skew_min, d->skew_max, d->io_pri,
+        sheng_audio_amp_mask, gAudio.ampRuntime[0].phase, gAudio.ampRuntime[1].phase, gAudio.ampRuntime[2].phase,
+        gAudio.ampRuntime[3].phase, gAudio.ampRuntime[4].phase, gAudio.ampRuntime[5].phase, sheng_audio_muted,
+        f->magic, f->stage, f->amp);
+#pragma clang diagnostic pop
+}
 extern "C" void sheng_audio_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("audio", &mode, sizeof mode) || !mode || mode > 15 || native_audio_stats[0]) return;

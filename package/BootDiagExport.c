@@ -596,6 +596,20 @@ static const char d_mic_diag[] BDE_DC = "Read-only microphone bring-up and Audio
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_mic_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_mic_diag, "A",
             d_mic_diag);
 
+extern int sheng_audio_diag_text(char *text, size_t cap) __attribute__((weak_import));
+static int unixnu_audio_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!sheng_audio_diag_text) return ENOTSUP;
+  char text[900];
+  const int n = sheng_audio_diag_text(text, sizeof text);
+  if (n <= 0) return ENOTSUP;
+  const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+  return SYSCTL_OUT(req, text, len + 1);
+}
+static const char d_audio_diag[] BDE_DC = "Read-only playback timing, loss and amplifier state";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_audio_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_audio_diag, "A",
+            d_audio_diag);
+
 extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_mhi[16] __attribute__((weak_import));
 extern struct {uint32_t stage, scans, frames, beacons, bss_seen; int last_err;} nw_wifi_stats __attribute__((weak_import));
@@ -720,6 +734,23 @@ static int unixnu_power_mode SYSCTL_HANDLER_ARGS {
 static const char d_power_mode[] BDE_DC = "Sheng platform power mode (0=auto, 1=low, 2=high)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_power_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_power_mode, "I",
             d_power_mode);
+
+extern volatile uint32_t sheng_audio_amp_mask __attribute__((weak_import));
+static int unixnu_amp_solo SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_audio_amp_mask) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_audio_amp_mask, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 1 || value > 63) return EINVAL;
+  __atomic_store_n(&sheng_audio_amp_mask, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_amp_solo[] BDE_DC = "Amplifiers that may play until reboot (bits 0-5 = TRL TLH TLL BLH BLL BRL, 63 = all)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_amp_solo, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_amp_solo, "I",
+            d_amp_solo);
 
 static int unixnu_psci_idle SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
