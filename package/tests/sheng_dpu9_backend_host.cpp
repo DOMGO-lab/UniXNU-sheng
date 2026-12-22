@@ -4,6 +4,10 @@
 #define SHENG_DPU9_HOST_TEST 1
 #include "../ShengDpu9Backend.cpp"
 
+static uint32_t gReleaseCallbacks = 0u;
+extern "C" bool sheng_dp_dpu_is_active(void) { return false; }
+extern "C" void native_dpu_scanout_released(void) { ++gReleaseCallbacks; }
+
 #include <cassert>
 #include <cstdio>
 #include <unordered_map>
@@ -81,16 +85,35 @@ int main() {
     // Pending flush prevents early latch; clearing CTL_FLUSH latches and updates activeScanoutKeys.
     uint64_t confirm = 0u;
     assert(!ops->pollLatched(ops->context, &confirm));
+    assert(gReleaseCallbacks == 0u);
     mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
     assert(ops->pollLatched(ops->context, &confirm));
     assert(confirm > hint && gDpu9.latches == 1u);
+    assert(gReleaseCallbacks == 1u);
     native_dpu::SurfaceKey live[4]{};
     assert(ops->activeScanoutKeys(ops->context, live, 4u) == 2u);
 
-    // 2. Same-layout fast flip updates addresses without full program.
+    // 2. Same-layout fast flip with new surface key: before hardware latches CTL_FLUSH,
+    //    BOTH old live key and new staged key must remain busy; after latch, old key releases
+    //    and native_dpu_scanout_released() fires even with waitCoord.waiters == 0.
+    const uint64_t oldKey0 = layers[0].surface.first;
+    const uint64_t newKey0 = 0x904000000ull;
     layers[0].iova = 0x14000000u;
+    layers[0].surface.first = newKey0;
     assert(ops->present(ops->context, layers, 2u, true, &hint));
     assert(gDpu9.fastFlips == 1u && gDpu9.fullPrograms == 1u);
+    assert(!ops->pollLatched(ops->context, &confirm));
+    assert(ops->scanoutBusy(ops->context, oldKey0));
+    assert(ops->scanoutBusy(ops->context, newKey0));
+    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(!ops->scanoutBusy(ops->context, oldKey0));
+    assert(ops->scanoutBusy(ops->context, newKey0));
+    assert(gReleaseCallbacks == 2u);
+    // Explicit scanoutReleased() hook also notifies Adreno waiters.
+    ops->scanoutReleased(ops->context);
+    assert(gReleaseCallbacks == 3u);
+    layers[0].surface.first = oldKey0;
 
     // 3. Scaled NV12 video layer with CSC10 + QSEED4 v3.2.
     native_dpu::LayerDesc vid{};

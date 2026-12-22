@@ -254,6 +254,7 @@ struct Dpu9State {
     uint32_t liveKeyCount = 0u;
     native_dpu::SurfaceKey stagedKeys[native_dpu::kMaxLayers]{};
     uint32_t stagedKeyCount = 0u;
+    bool hasStagedKeys = false;
 
     // Telemetry counters for diagnostics.
     uint32_t presents = 0u;
@@ -598,9 +599,14 @@ static void dpu9Stop(void *ctx) {
     st->ubwcReady = false;
     st->ubwcPipeMask = 0u;
     st->pendingFlushMask = 0u;
-    for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
+    const bool hadLive = st->waitCoord.clearAllSlots();
     st->liveKeyCount = 0u;
     st->stagedKeyCount = 0u;
+    st->hasStagedKeys = false;
+    if (hadLive) {
+        (void)st->waitCoord.scanoutReleased(true);
+        if (&native_dpu_scanout_released) native_dpu_scanout_released();
+    }
 #ifndef SHENG_DPU9_HOST_TEST
     if (st->io.cookie == &gKernelMmio) {
         gKernelMmio.unmapAll();
@@ -651,16 +657,18 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
         ++st->fullPrograms;
     }
 
-    // Track staged surface keys so pollLatched promotes them to live scanout keys.
+    // Stage incoming surface keys without retiring currently live scanout keys until
+    // hardware confirms CTL_FLUSH latch in dpu9PollLatched().
     st->stagedKeyCount = 0u;
     for (uint32_t i = 0; i < layerCount && st->stagedKeyCount < native_dpu::kMaxLayers; ++i) {
         if (!layers[i].active) continue;
         st->stagedKeys[st->stagedKeyCount++] = layers[i].surface;
         const uint64_t key = layers[i].surface.first ? layers[i].surface.first : layers[i].iova;
-        st->waitCoord.setLiveSlot(st->stagedKeyCount - 1u, key);
+        st->waitCoord.setStagedSlot(st->stagedKeyCount - 1u, key);
     }
     for (uint32_t i = st->stagedKeyCount; i < native_dpu::kMaxLayers; ++i)
-        st->waitCoord.setLiveSlot(i, 0u);
+        st->waitCoord.setStagedSlot(i, 0u);
+    st->hasStagedKeys = true;
 
     // Observe & W1C clear per-pipe UBWC error status on active pipes.
     for (unsigned i = 0; i < st->lastPlan.count; ++i) {
@@ -690,9 +698,14 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
     if (blankOn) {
         programCtl0Mixers(*st, st->lastPlan, true);
         st->blanked = true;
-        for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
+        const bool hadLive = st->waitCoord.clearAllSlots();
         st->liveKeyCount = 0u;
         st->stagedKeyCount = 0u;
+        st->hasStagedKeys = false;
+        if (hadLive) {
+            (void)st->waitCoord.scanoutReleased(true);
+            if (&native_dpu_scanout_released) native_dpu_scanout_released();
+        }
     } else {
         st->blanked = false;
         st->hasLayout = false; // force full re-program on next present
@@ -707,16 +720,20 @@ static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
     if ((pending & st->pendingFlushMask) != 0u) return false;
 
     st->pendingFlushMask = 0u;
-    for (uint32_t i = 0; i < st->stagedKeyCount; ++i) st->liveKeys[i] = st->stagedKeys[i];
-    st->liveKeyCount = st->stagedKeyCount;
+    if (st->hasStagedKeys) {
+        for (uint32_t i = 0; i < st->stagedKeyCount; ++i) st->liveKeys[i] = st->stagedKeys[i];
+        st->liveKeyCount = st->stagedKeyCount;
+        (void)st->waitCoord.promoteStagedToLive();
+        st->hasStagedKeys = false;
+    }
     ++st->latches;
     if (outConfirmAbs && st->io.nowAbs) *outConfirmAbs = st->io.nowAbs(st->io.cookie);
     syncUbwcDiag();
-    if (st->waitCoord.scanoutReleased()) {
-#ifndef SHENG_DPU9_HOST_TEST
-        if (&native_dpu_scanout_released) native_dpu_scanout_released();
-#endif
-    }
+    // External producers (Adreno740) track waiters in native_adreno_scanout_waits[4], not
+    // waitCoord.waiters; always signal native_dpu_scanout_released() on latch (fast-path
+    // atomic zero check when no producer is waiting).
+    (void)st->waitCoord.scanoutReleased(true);
+    if (&native_dpu_scanout_released) native_dpu_scanout_released();
     return true;
 }
 
@@ -727,7 +744,8 @@ static bool dpu9ScanoutBusy(void *ctx, uint64_t surfaceKey) {
 
 static void dpu9ScanoutReleased(void *ctx) {
     auto *st = static_cast<Dpu9State *>(ctx);
-    if (st) (void)st->waitCoord.scanoutReleased();
+    if (st) (void)st->waitCoord.scanoutReleased(true);
+    if (&native_dpu_scanout_released) native_dpu_scanout_released();
 }
 
 static uint32_t dpu9ActiveScanoutKeys(void *ctx, native_dpu::SurfaceKey *outKeys, uint32_t maxKeys) {
