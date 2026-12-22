@@ -84,6 +84,7 @@ extern "C" {
 volatile uint32_t sheng_audio_mic_active;   // 1 while microphone capture stream is active
 volatile uint32_t sheng_audio_muted;        // 1 while HAL output mute control is active
 volatile uint32_t sheng_audio_amp_mask = 63;  // kern.unixnu_amp_solo: amplifiers that may play, bit 0-5 = TRL TLH TLL BLH BLL BRL
+volatile uint32_t sheng_audio_dap_tuning;     // kern.unixnu_dap_tuning: the speaker tuning set to use, 0 = the one the graph starts with
 void sheng_led_refresh(void) __attribute__((weak_import));
 void sheng_kb_mic_led_sync(void) __attribute__((weak_import));
 }
@@ -223,7 +224,7 @@ struct Audio {
     bool legacyGraphs, stockGraphs;
     bool priming, stockDapEnabled, outputMapUncertain, inputMapUncertain;
     bool micHardwareReady;
-    uint32_t micGraphMask, inputRecoveryAttempts;
+    uint32_t micGraphMask, inputRecoveryAttempts, dapTuning;
     Cs35HaloRuntime *ampRuntime;
     ShengFbEqState legacyEq;
     uint32_t recoveryAttempts;
@@ -1210,6 +1211,20 @@ void syncAmpSolo() {
     }
 }
 
+// Sends the selected speaker tuning set to the open graph, playing or not. A set the DSP refuses is dropped and the last one stays.
+void syncDapTuning() {
+    const ShengStockAudio &s = native_stock_audio;
+    const uint32_t want = __atomic_load_n(&sheng_audio_dap_tuning, __ATOMIC_ACQUIRE);
+    if (!gAudio.stockGraphs || !gAudio.stockDapEnabled || gAudio.outputBlocked || gAudio.priming || want == gAudio.dapTuning) return;
+    if (want < s.tuning_count && stockCommand(AR_OP_SET_CFG, s.tunings[want].data, s.tunings[want].bytes)) {
+        gAudio.dapTuning = want;
+        IOLog("[audio-dap] tuning=%u of %u\n", want, s.tuning_count);
+        return;
+    }
+    IOLog("[audio-dap] tuning=%u refused, staying at %u\n", want, gAudio.dapTuning);
+    __atomic_store_n(&sheng_audio_dap_tuning, gAudio.dapTuning, __ATOMIC_RELEASE);
+}
+
 extern "C" {extern volatile int32_t native_mic_capture[8];}
 // Asks the DSP to fill capture period n.
 bool askCapture(uint64_t n) {
@@ -1402,6 +1417,7 @@ void serve(uint32_t ms) {
                 if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
                 syncOutputMute();
                 syncAmpSolo();
+                syncDapTuning();
             }
         }
         ArAnswer a;
@@ -1519,6 +1535,7 @@ bool stageStockGraph() {
         stockDapPolicy();
     if (configured && prepareStockAmps()) {
         gAudio.stockDapEnabled = true;
+        gAudio.dapTuning = 0;
         IOLog("[audio-stock] staged=1 dap=0x%x default=1 source=%u/16/%u backend=48000/24/4 output=muted\n",
               s.dap_iid, kRate, kChannels);
         return true;
@@ -2107,6 +2124,7 @@ extern "C" int sheng_audio_request(uint32_t selector) {
 }
 
 // kern.unixnu_audio_diag: playback timing and amplifier state from memory only; no bus or DSP access.
+extern "C" uint32_t sheng_audio_dap_tuning_count(void) {return native_stock_audio.tuning_count;}
 extern "C" int sheng_audio_diag_text(char *text, size_t cap) {
     if (!gAudioStorage || !gAudio.ctl || !gAudio.ampRuntime) return -1;
     const ShengAudioControl *c = gAudio.ctl;
@@ -2116,7 +2134,8 @@ extern "C" int sheng_audio_diag_text(char *text, size_t cap) {
         "play: state=%x stock=%u vol=%u gain_q24=%u mix_peak=%u ring_peak=%d period=%u lead=%u base=%d drift=%d..%d\n"
         "loss: resync=%d epoch=%u late=%u holes=%u late_drops=%u sent=%u done=%u dsp=%d\n"
         "io: frames=%u writes=%u ahead=%d..%d overlaps=%u gaps=%u/%u int=%u/%u/%u/%u/%u/%u skew=%d..%d pri=%d\n"
-        "amps: mask=%x phase=%u/%u/%u/%u/%u/%u muted=%u fault=%x/%u/%u\n";
+        "amps: mask=%x phase=%u/%u/%u/%u/%u/%u muted=%u fault=%x/%u/%u\n"
+        "tuning: active=%u of %u\n";
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
     return snprintf(text, cap, format,
@@ -2127,7 +2146,7 @@ extern "C" int sheng_audio_diag_text(char *text, size_t cap) {
         d->interval[0], d->interval[1], d->interval[2], d->interval[3], d->interval[4], d->interval[5], d->skew_min, d->skew_max, d->io_pri,
         sheng_audio_amp_mask, gAudio.ampRuntime[0].phase, gAudio.ampRuntime[1].phase, gAudio.ampRuntime[2].phase,
         gAudio.ampRuntime[3].phase, gAudio.ampRuntime[4].phase, gAudio.ampRuntime[5].phase, sheng_audio_muted,
-        f->magic, f->stage, f->amp);
+        f->magic, f->stage, f->amp, gAudio.dapTuning, native_stock_audio.tuning_count);
 #pragma clang diagnostic pop
 }
 extern "C" void sheng_audio_probe(void) {

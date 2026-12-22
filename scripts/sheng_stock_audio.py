@@ -604,7 +604,34 @@ def apply_dax_tuning_override(pid, data, dax_overrides, applied):
     return new_data
 
 
-def make_plan(acdb, keys, dax_tuning=None, dax_profile=None, dax_clarity=None):
+# The parameters of a speaker tuning that shape the bass: virtual bass level, bass enhancer boost and the bass compressor.
+DAX_BASS_PIDS = (0x10732, 0x108ef, 0x1075b)
+
+
+def dap_tuning_sets(iid, stock, alternates):
+    """Parameter blocks for switching the speaker tuning at run time: [(name, bytes)], the stock set first.
+
+    stock: (pid, data) of every speaker tuning parameter, in the order they are sent. alternates: (parsed tuning, keep stock bass).
+    Every set carries the same parameters, so sending one replaces the previous one completely.
+    """
+    require(sorted(pid for pid, _ in stock) == sorted(DAX_SPEAKER_TUNING_PIDS), 'incomplete stock speaker tuning')
+    sets = [('stock', b''.join(apm(iid, pid, data) for pid, data in stock))]
+    for tuning, stock_bass in alternates:
+        overrides = dict(tuning['overrides'])
+        if stock_bass:
+            base = dict(stock)
+            overrides.update({pid: base[pid] for pid in DAX_BASS_PIDS})
+            # The lowest optimizer band too, for each of the four channels.
+            old, new = (list(struct.unpack('<102i', d)) for d in (base[0x108ec], overrides[0x108ec]))
+            for channel in range(4):
+                new[22 + 20 * channel] = old[22 + 20 * channel]
+            overrides[0x108ec] = struct.pack('<102i', *new)
+        sets.append((tuning['name'] + ('+stock-bass' if stock_bass else ''),
+                     b''.join(apm(iid, pid, apply_dax_tuning_override(pid, data, overrides, {})) for pid, data in stock)))
+    return sets
+
+
+def make_plan(acdb, keys, dax_tuning=None, dax_profile=None, dax_clarity=None, dax_alternates=()):
     db = Acdb(acdb)
     matches = [(d, p) for k, d, p in db.graphs() if k == keys]
     require(len(matches) == 1, 'graph selection must match exactly one full GKV')
@@ -640,7 +667,7 @@ def make_plan(acdb, keys, dax_tuning=None, dax_profile=None, dax_clarity=None):
             body = struct.pack('<I', len(connections)) + b''.join(struct.pack('<4I', *x) for x in connections)
         return apm(iid, pid, body)
     open_data = b''.join(active_parameter(p) for sg in order for p in props[sg]['params']) + b''.join(active_parameter(p) for p in cross)
-    params, enable, dap_overrides, dax_applied = [], None, {}, {}
+    params, enable, dap_overrides, dax_applied, speaker_tuning = [], None, {}, {}, []
     dax_overrides = {}
     if dax_tuning is not None:
         dax_overrides.update(dax_tuning['overrides'])
@@ -660,6 +687,8 @@ def make_plan(acdb, keys, dax_tuning=None, dax_profile=None, dax_clarity=None):
                 data = apply_dap_override(pid, data, dap_overrides)
                 if dax_overrides:
                     data = apply_dax_tuning_override(pid, data, dax_overrides, dax_applied)
+                if pid in DAX_SPEAKER_TUNING_PIDS:
+                    speaker_tuning.append((pid, data))
             block = apm(iid, pid, data)
             if iid == dap[0] and pid == 0x10904:
                 require(data == struct.pack('<I', 1), 'unexpected default DAP enable')
@@ -681,5 +710,6 @@ def make_plan(acdb, keys, dax_tuning=None, dax_profile=None, dax_clarity=None):
                 dax_profile=(dax_profile['name'] if dax_profile is not None else None),
                 dax_clarity=dax_clarity,
                 dax_overrides=dax_applied,
+                tunings=(dap_tuning_sets(dap[0], speaker_tuning, dax_alternates) if dax_alternates else []),
                 open=open_data, calibration=params, enable=enable,
                 tdm=transport, boundaries=boundaries)

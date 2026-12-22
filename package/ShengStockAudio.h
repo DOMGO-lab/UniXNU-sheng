@@ -29,6 +29,7 @@ typedef struct {
     const Cs35FirmwareSegment *firmware; uint32_t firmware_count;
     const Cs35Control *controls; uint32_t control_count;
     Cs35StockAmp amps[6];
+    const ArStockBytes *tunings; uint32_t tuning_count;   /* speaker tuning sets for run-time switching, the active one first */
 } ShengStockAudio;
 extern const ShengStockAudio native_stock_audio;
 #ifdef __cplusplus

@@ -9,7 +9,7 @@ import unittest
 from sheng_stock_audio import (
     Acdb, DAP_STABLE_VOLUME_OVERRIDES, DAX_CLARITY_PRESETS, DAX_SPEAKER_PROFILE_PIDS, DAX_SPEAKER_TUNING_PIDS,
     Invalid, Reader, apm, apply_dap_override, apply_dax_clarity_preset, apply_dax_tuning_override, backend, make_plan,
-    parse_dax_speaker_profile, parse_dax_speaker_tuning, route_boundaries, tdm_config,
+    dap_tuning_sets, parse_dax_speaker_profile, parse_dax_speaker_tuning, route_boundaries, tdm_config,
 )
 from sheng_cs35_firmware import coefficients, controls, firmware, register
 
@@ -295,6 +295,35 @@ class ImportTests(unittest.TestCase):
             parse_dax_speaker_tuning(xml.replace(b'output_channels="4"', b'output_channels="2"'), 'speaker_landscape')
         with self.assertRaises(Invalid):
             parse_dax_speaker_tuning(b'<!DOCTYPE x><device_data/>', 'speaker_landscape')
+
+    def test_dap_tuning_sets(self):
+        freqs = [47 + 100 * i for i in range(20)]
+        def bodies(vb, be, stress, sib, reg, aob0, aob, mbdrc):
+            return {
+                0x10732: struct.pack('<i', vb), 0x108ef: struct.pack('<i', be), 0x108f6: struct.pack('<5i', 4, *[stress] * 4),
+                0x1074f: struct.pack('<26i', 4, 6, *[sib] * 24), 0x108f5: struct.pack('<81i', 20, *freqs, *[reg] * 60),
+                0x108ec: struct.pack('<102i', 20, 4, *freqs, *([aob0] + [aob] * 19) * 4), 0x1075b: struct.pack('<80i', *[mbdrc] * 80)}
+        stock = bodies(-6, 192, 240, -470, -300, -480, -100, -368)
+        landscape = dict(name='speaker_landscape', overrides=bodies(9, 31, 170, -430, -250, -24, 5, -976))
+        self.assertEqual(set(stock), set(DAX_SPEAKER_TUNING_PIDS))
+        order = list(DAX_SPEAKER_TUNING_PIDS)
+        sets = dap_tuning_sets(0x4615, [(pid, stock[pid]) for pid in order],
+                               [(landscape, False), (landscape, True)])
+        self.assertEqual([name for name, _ in sets], ['stock', 'speaker_landscape', 'speaker_landscape+stock-bass'])
+        self.assertEqual(sets[0][1], b''.join(apm(0x4615, pid, stock[pid]) for pid in order))
+        self.assertEqual(sets[1][1], b''.join(apm(0x4615, pid, landscape['overrides'][pid]) for pid in order))
+        mixed = dict(landscape['overrides'])
+        for pid in (0x10732, 0x108ef, 0x1075b):
+            mixed[pid] = stock[pid]
+        mixed[0x108ec] = struct.pack('<102i', 20, 4, *freqs, *([-480] + [5] * 19) * 4)
+        self.assertEqual(sets[2][1], b''.join(apm(0x4615, pid, mixed[pid]) for pid in order))
+        # Switching replaces the whole set: every block carries the same parameters, so none is left over from the last one.
+        self.assertEqual(len({len(data) for _, data in sets}), 1)
+        with self.assertRaises(Invalid):
+            dap_tuning_sets(0x4615, [(pid, stock[pid]) for pid in order[1:]], [(landscape, False)])
+        broken = dict(name='x', overrides={**landscape['overrides'], 0x108ef: b'\0' * 8})
+        with self.assertRaises(Invalid):
+            dap_tuning_sets(0x4615, [(pid, stock[pid]) for pid in order], [(broken, False)])
 
     def test_dax_speaker_profile_overrides(self):
         freqs = [50 * (i + 1) for i in range(20)]

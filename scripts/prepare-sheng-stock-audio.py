@@ -61,7 +61,14 @@ def generate(manifest, output):
     dax_tuning = None
     dax_profile = None
     dax_clarity = None
-    if 'dax' in inputs:
+    # dax_alternates: speaker tunings to build in beside the active one, for switching at run time. "+stock-bass" keeps the active bass.
+    alternates = []
+    for entry in doc.get('dax_alternates') or []:
+        require('dax' in inputs and len(alternates) < 7, 'dax_alternates needs the dax input and at most 7 entries')
+        match = re.fullmatch(r'([A-Za-z0-9_]{1,64})(\+stock-bass)?', entry) if isinstance(entry, str) else None
+        require(match is not None, 'invalid dax_alternates entry')
+        alternates.append((parse_dax_speaker_tuning(inputs['dax'], match.group(1)), match.group(2) is not None))
+    if 'dax' in inputs and ('dax_tuning' in doc or not alternates):
         tuning_name = doc.get('dax_tuning', 'speaker_landscape')
         require(isinstance(tuning_name, str) and re.fullmatch('[A-Za-z0-9_]{1,64}', tuning_name),
                 'invalid dax_tuning name')
@@ -76,7 +83,8 @@ def generate(manifest, output):
             require(isinstance(clarity_name, str) and re.fullmatch('[A-Za-z0-9_-]{1,64}', clarity_name),
                     'invalid dax_clarity name')
             dax_clarity = clarity_name
-    plan = make_plan(inputs['acdb'], KEYS, dax_tuning=dax_tuning, dax_profile=dax_profile, dax_clarity=dax_clarity)
+    plan = make_plan(inputs['acdb'], KEYS, dax_tuning=dax_tuning, dax_profile=dax_profile, dax_clarity=dax_clarity,
+                     dax_alternates=alternates)
     for iid, mid in ((0x4001, 0x07001000), (0x4003, 0x07001005), (0x4004, 0x07001003)):
         require(plan['modules'].get(iid, {}).get('mid') == mid, 'unsupported stock PCM boundary')
     transport = backend(inputs['resource'], inputs['mixer'])
@@ -121,10 +129,14 @@ def generate(manifest, output):
             '{' + ','.join(str(v)+'u' for v in a['tx_sources']) + '},{' +
             ','.join(str(v)+'u' for v in a['tx_slots']) + '},' +
             f'{a["tx_mask"]}u,{a["noise_gate"]}u,{a["dre"]}u}}' for a in transport['amps']]
+    if plan['tunings']:
+        sets = [f'{{{blob(data)},{len(data)}u}}' for _, data in plan['tunings']]
+        lines.append(f'static const ArStockBytes stock_tunings[] {ro_const}= {{' + ','.join(sets) + '};\n')
     lines.append(f'const ShengStockAudio native_stock_audio {ro_const}= {{1, ' +
                  f'{{{graph},{len(plan["open"])}u}},{{{cal},{sum(map(len, plan["calibration"]))}u}},{{{enable},{len(plan["enable"])}u}},' +
                  f'stock_subgraphs,{len(plan["order"])}u,{plan["dap_iid"]}u,0x4001u,0x4003u,0x4004u,' +
-                 f'stock_firmware,{len(segments)}u,stock_controls,{len(records)}u,' + '{' + ','.join(amps) + '}};\n')
+                 f'stock_firmware,{len(segments)}u,stock_controls,{len(records)}u,' + '{' + ','.join(amps) + '}' +
+                 (f',stock_tunings,{len(plan["tunings"])}u' if plan['tunings'] else '') + '};\n')
     generated = ''.join(lines)
     (output / 'ShengStockAudioData.c').write_text(generated)
     result = dict(available=True, activation='selected at boot; output requires DAP readback, graph negotiation, owned PCM progress and six healthy amps',
@@ -132,6 +144,7 @@ def generate(manifest, output):
                   modules=len(plan['modules']), dap_iid=plan['dap_iid'], dap_overrides=plan['dap_overrides'],
                   dax_tuning=plan['dax_tuning'], dax_profile=plan['dax_profile'],
                   dax_clarity=plan['dax_clarity'], dax_overrides=plan['dax_overrides'],
+                  dap_tunings=[dict(name=name, bytes=len(data), sha256=sha(data)) for name, data in plan['tunings']],
                   graph_bytes=len(plan['open']),
                   calibration_blocks=len(plan['calibration']), calibration_bytes=sum(map(len, plan['calibration'])),
                   deferred_connections=[dict(connection=list(link), external_owner=plan['owners'][link[2] if link[0] in plan['modules'] else link[0]])

@@ -20,7 +20,7 @@ constexpr uint32_t kPort=0x2001,kRate=48000,kChannels=2,kPeriodFrames=480,kPerio
 constexpr uint32_t kSlots=8,kInFlight=4,kRingFrames=SHENG_AUDIO_RING_FRAMES,kBufferBytes=65536,kRing=16;
 constexpr uint32_t kCapBytes=960,kCapSlots=8,kCapOffset=32768;
 constexpr uint32_t kAudioOutputMuted=1u<<4;
-static volatile uint32_t sheng_audio_mic_active,sheng_audio_muted,sheng_audio_amp_mask=63;
+static volatile uint32_t sheng_audio_mic_active,sheng_audio_muted,sheng_audio_amp_mask=63,sheng_audio_dap_tuning;
 static bool soloChange;
 static unsigned micEdgeCalls;
 static void setMicActive(bool active){
@@ -67,7 +67,7 @@ static struct {
     ShengAudioControl *ctl;
     bool running,statusRead,tone,micReady,capturing,outputFault,inputFault,outputBlocked,inputBlocked;
     bool legacyGraphs,stockGraphs,priming,stockDapEnabled,outputMapUncertain,inputMapUncertain,micHardwareReady,hwMuted;
-    uint32_t recoveryAttempts,inputRecoveryAttempts,micGraphMask;
+    uint32_t recoveryAttempts,inputRecoveryAttempts,micGraphMask,dapTuning;
     uint64_t next,done,first,capNext,capDone,capPos,outputProgress,inputProgress,outputRetry,inputRetry,ampProgress;
     uint32_t inFlight,capInFlight;
     uint32_t periodFrames,periodBytes,capBytes,inFlightMax;
@@ -144,7 +144,9 @@ extern "C" int cs35_halo_shutdown(const Cs35HaloIo *io,Cs35HaloRuntime *r){
     ++shutdowns;const int amp=int((uintptr_t)io->context);events.push_back("shutdown"+std::to_string(amp));
     bool ok=amp!=shutdownFailure && r->phase!=Cs35HaloPoisoned;r->phase=ok?Cs35HaloIdle:Cs35HaloPoisoned;return ok;
 }
-static bool stockCommand(uint32_t opcode,const uint8_t *,uint32_t){
+static const uint8_t *lastStock;
+static bool stockCommand(uint32_t opcode,const uint8_t *data,uint32_t){
+    lastStock=data;
     CHECK(opcode==AR_OP_GRAPH_OPEN || opcode==AR_OP_SET_CFG);return int(++stockCalls)!=stockFailure;
 }
 static void stockFault(uint32_t, int = -1) {}
@@ -315,6 +317,25 @@ int main(){
     sheng_audio_amp_mask=10;phaseFailure=int(mutes)+1;syncAmpSolo();
     CHECK(gAudio.outputFault && gAudio.outputBlocked && shutdowns>=6);phaseFailure=-1;
     sheng_audio_amp_mask=63;soloChange=false;
+    // A tuning set is sent once per change, while playing, and a refused one leaves the running set and the route alone.
+    reset(true);
+    static const uint8_t setData[3]={1,2,3};
+    static const ArStockBytes sets[3]={{&setData[0],1},{&setData[1],1},{&setData[2],1}};
+    sheng_audio_dap_tuning=1;stage();unsigned calls=stockCalls;syncDapTuning();CHECK(stockCalls==calls && !sheng_audio_dap_tuning); // none built in
+    descriptor.tunings=sets;descriptor.tuning_count=3;
+    start();autoProgress=false;syncDapTuning();CHECK(stockCalls==calls && !gAudio.dapTuning);
+    sheng_audio_dap_tuning=1;syncDapTuning();CHECK(stockCalls==calls+1 && gAudio.dapTuning==1 && lastStock==&setData[1] && gAudio.running);
+    syncDapTuning();CHECK(stockCalls==calls+1);
+    sheng_audio_dap_tuning=2;syncDapTuning();CHECK(stockCalls==calls+2 && gAudio.dapTuning==2 && lastStock==&setData[2]);
+    sheng_audio_dap_tuning=0;syncDapTuning();CHECK(stockCalls==calls+3 && !gAudio.dapTuning && lastStock==&setData[0]);
+    sheng_audio_dap_tuning=7;syncDapTuning();CHECK(stockCalls==calls+3 && !sheng_audio_dap_tuning);
+    sheng_audio_dap_tuning=1;stockFailure=int(stockCalls)+1;syncDapTuning();stockFailure=-1;
+    CHECK(!gAudio.dapTuning && !sheng_audio_dap_tuning && gAudio.running && !gAudio.outputFault && !gAudio.outputBlocked);
+    // A graph opened again starts with the stock set, so the selected one is sent again.
+    sheng_audio_dap_tuning=1;syncDapTuning();CHECK(gAudio.dapTuning==1);
+    gAudio.outputBlocked=true;stopOutput();clockMs+=5000;CHECK(recoverStockOutput() && !gAudio.dapTuning);
+    calls=stockCalls;syncDapTuning();CHECK(stockCalls==calls+1 && gAudio.dapTuning==1 && lastStock==&setData[1]);
+    descriptor.tunings=nullptr;descriptor.tuning_count=0;sheng_audio_dap_tuning=0;
     // Legacy mute/unmute powers down / powers up CS35L43 amps.
     reset(false);native_audio_stats[6]=63;startOutput();CHECK(gAudio.running && !gAudio.hwMuted);
     const unsigned downBefore=ampDown,upBefore=ampCalls;

@@ -752,6 +752,24 @@ static const char d_amp_solo[] BDE_DC = "Amplifiers that may play until reboot (
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_amp_solo, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_amp_solo, "I",
             d_amp_solo);
 
+extern volatile uint32_t sheng_audio_dap_tuning __attribute__((weak_import));
+extern uint32_t sheng_audio_dap_tuning_count(void) __attribute__((weak_import));
+static int unixnu_dap_tuning SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_audio_dap_tuning || !sheng_audio_dap_tuning_count || !sheng_audio_dap_tuning_count()) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_audio_dap_tuning, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || (uint32_t)value >= sheng_audio_dap_tuning_count()) return EINVAL;
+  __atomic_store_n(&sheng_audio_dap_tuning, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_dap_tuning[] BDE_DC = "Dolby speaker tuning set until reboot (0 = the built-in default)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dap_tuning, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_dap_tuning, "I",
+            d_dap_tuning);
+
 static int unixnu_psci_idle SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   if (!&armcpu_psci_idle_control) return ENOTSUP;

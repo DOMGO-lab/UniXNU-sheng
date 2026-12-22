@@ -23,7 +23,7 @@ signatures = ('uint32_t nextToken(', 'uint32_t captureMapHandle(', 'bool mapCapt
               'bool setupAmps(', 'bool playStockAmps(', 'bool outputStockAmps(', 'bool muteStockAmps(',
               'bool unmuteStockAmps(', 'bool pauseStockAmps(', 'bool checkStockAmps(',
               'bool submit(', 'bool graphs(', 'bool powerUpAmps(', 'void startOutput(', 'void stopOutput() {',
-              'void syncOutputMute(', 'void syncAmpSolo(',
+              'void syncOutputMute(', 'void syncAmpSolo(', 'void syncDapTuning(',
               'bool askCapture(', 'void startInput(', 'void stopInput() {', 'void captured(',
               'void handle(const ArAnswer &a) {', 'void observeStockDspState(', 'bool openGraphs(', 'bool stockDapPolicy(',
               'bool stageStockGraph(', 'bool resetStockAmps(', 'bool recoverStockOutput() {',
