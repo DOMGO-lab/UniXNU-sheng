@@ -110,9 +110,10 @@ int main() {
     assert(!ops->scanoutBusy(ops->context, oldKey0));
     assert(ops->scanoutBusy(ops->context, newKey0));
     assert(gReleaseCallbacks == 2u);
-    // Explicit scanoutReleased() hook also notifies Adreno waiters.
+    // The scanoutReleased() hook is invoked BY native_dpu_scanout_released(), which
+    // wakes Adreno waiters afterwards; the hook must not call back into it (recursion).
     ops->scanoutReleased(ops->context);
-    assert(gReleaseCallbacks == 3u);
+    assert(gReleaseCallbacks == 2u);
     layers[0].surface.first = oldKey0;
 
     // 3. Scaled NV12 video layer with CSC10 + QSEED4 v3.2.

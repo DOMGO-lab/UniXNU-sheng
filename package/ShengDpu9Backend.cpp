@@ -742,10 +742,12 @@ static bool dpu9ScanoutBusy(void *ctx, uint64_t surfaceKey) {
     return st ? st->waitCoord.scanoutBusy(surfaceKey) : false;
 }
 
+// Invoked BY native_dpu_scanout_released() (via ops->scanoutReleased), which then
+// wakes the Adreno waiters itself. Calling native_dpu_scanout_released() here
+// would recurse back into this hook and overflow the kernel stack on first latch.
 static void dpu9ScanoutReleased(void *ctx) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (st) (void)st->waitCoord.scanoutReleased(true);
-    if (&native_dpu_scanout_released) native_dpu_scanout_released();
 }
 
 static uint32_t dpu9ActiveScanoutKeys(void *ctx, native_dpu::SurfaceKey *outKeys, uint32_t maxKeys) {
