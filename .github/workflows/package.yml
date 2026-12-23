@@ -144,6 +144,14 @@ jobs:
           ref: cc2d2cff742a9bd0a578c183eef6de05d22b61bb
           path: UniXNU
           submodules: recursive
+      - name: remove submodule placeholder for GopFramebuffer
+        run: rm -rf UniXNU/drivers/GopFramebuffer
+      - uses: actions/checkout@v4
+        with:
+          repository: zus12873/GopFramebuffer
+          ref: 3c25590c4a5540e0cd4d070a345fffaa9b69742c
+          path: UniXNU/drivers/GopFramebuffer
+          submodules: false
       - uses: actions/checkout@v4
         with:
           repository: zus12873/NativeMetal
