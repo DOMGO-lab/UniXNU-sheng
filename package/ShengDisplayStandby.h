@@ -492,7 +492,7 @@ static inline uint32_t sheng_disp_mdp_clk_khz(uint32_t l, uint32_t alpha, uint32
     const uint32_t src = (cfg >> 8) & 7u, code = cfg & 31u;
     uint64_t khz = 0u;
     if (src == 0u) khz = 19200u;
-    else if (src == 1u) khz = (19200ull * (((uint64_t)l << 16) + (alpha & 0xffffu))) >> 16;
+    else if (src == 1u) khz = (19200ull * (((uint64_t)(l & 0xffffu) << 16) + (alpha & 0xffffu))) >> 16;   // CAL_L is in the high half
     return (uint32_t)(code ? khz * 2u / (code + 1u) : khz);
 }
 

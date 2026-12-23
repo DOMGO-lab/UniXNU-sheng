@@ -199,6 +199,7 @@ static void test_standby_fsm_and_formatter(void)
     // 19.2 MHz * (80 + 0x5000 / 65536) = 1542 MHz, divided by 3 (HID divider code 5) from PLL0: the 514 MHz of dispcc-sm8550.c.
     CHECK(sheng_disp_mdp_clk_khz(80u, 0x5000u, (1u << 8) | 5u) == 514000u);
     CHECK(sheng_disp_mdp_clk_khz(80u, 0x5000u, (1u << 8) | 1u) == 1542000u);
+    CHECK(sheng_disp_mdp_clk_khz(0x440050u, 0x5000u, 0x105u) == 514000u);  // as read on the tablet: the calibration L is in the high half
     CHECK(sheng_disp_mdp_clk_khz(80u, 0x5000u, 0u) == 19200u);        // crystal
     CHECK(sheng_disp_mdp_clk_khz(80u, 0x5000u, (4u << 8) | 5u) == 0u); // a source this does not know
     CHECK(sheng_disp_mdp_clk_khz(0u, 0u, (1u << 8) | 5u) == 0u);
