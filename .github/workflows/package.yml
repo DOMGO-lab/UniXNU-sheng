@@ -57,7 +57,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -124,21 +124,35 @@ jobs:
         with:
           path: device
           submodules: recursive
+      - name: remove submodule placeholders for QcomDwc3 and Ath12kWifi
+        run: rm -rf device/drivers/QcomDwc3 device/drivers/Ath12kWifi
       - uses: actions/checkout@v4
         with:
-          repository: UniXNU/UniXNU
-          ref: ${{ steps.refs.outputs.unixnu_ref }}
+          repository: zus12873/QcomDwc3
+          ref: cea6ab39ae792ce433e1e947c4e7f5148f903cd3
+          path: device/drivers/QcomDwc3
+          submodules: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zus12873/Ath12kWifi
+          ref: 3c88f01029792fe5850d53aa4835265b0e166ff1
+          path: device/drivers/Ath12kWifi
+          submodules: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zus12873/UniXNU
+          ref: cc2d2cff742a9bd0a578c183eef6de05d22b61bb
           path: UniXNU
           submodules: recursive
       - uses: actions/checkout@v4
         with:
-          repository: UniXNU/NativeMetal
-          ref: ${{ steps.refs.outputs.nativemetal_ref }}
+          repository: zus12873/NativeMetal
+          ref: 40ca63fee5a90b91495782f2179745068982b475
           path: NativeMetal
       - uses: actions/checkout@v4
         with:
-          repository: UniXNU/uefi-sheng
-          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          repository: zus12873/uefi-sheng
+          ref: 259f92d74f14ff0fadb9cf16f95787da4f9ac39e
           path: uefi-sheng
           submodules: false
 
@@ -162,12 +176,15 @@ jobs:
 
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup ipsw unifdef zstd openssl@3 glslang
           LLVM_PREFIX=$(brew --prefix llvm)
           LLD_PREFIX=$(brew --prefix lld)
           BISON_PREFIX=$(brew --prefix bison)
+          RUSTUP_PREFIX=$(brew --prefix rustup)
+          export PATH="$RUSTUP_PREFIX/bin:$HOME/.cargo/bin:$PATH"
           # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
+            echo "$RUSTUP_PREFIX/bin"
             echo "$HOME/.cargo/bin"
             echo "$BISON_PREFIX/bin"
           } >> "$GITHUB_PATH"
