@@ -152,6 +152,10 @@ jobs:
           ref: 3c25590c4a5540e0cd4d070a345fffaa9b69742c
           path: UniXNU/drivers/GopFramebuffer
           submodules: false
+      - name: pin UniXNU GopFramebuffer gitlink to 3c25590
+        run: |
+          git -C UniXNU update-index --cacheinfo 160000,3c25590c4a5540e0cd4d070a345fffaa9b69742c,drivers/GopFramebuffer
+          git -C UniXNU config submodule.drivers/GopFramebuffer.url https://github.com/zus12873/GopFramebuffer.git
       - uses: actions/checkout@v4
         with:
           repository: zus12873/NativeMetal
@@ -329,7 +333,11 @@ jobs:
           if [ "$USES_SEED" = true ] && [ "$INIT_DATA" = true ]; then
             args+=(--init-data)
           fi
+          echo "Ath12kWifi HEAD: $(git -C drivers/Ath12kWifi rev-parse HEAD)"
+          echo "QcomDwc3   HEAD: $(git -C drivers/QcomDwc3 rev-parse HEAD)"
+          echo "GopFB      HEAD: $(git -C ../UniXNU/drivers/GopFramebuffer rev-parse HEAD)"
           scripts/package.sh "${args[@]}"
+          
 
       - uses: actions/cache/save@v4
         if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
