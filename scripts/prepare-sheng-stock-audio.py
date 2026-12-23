@@ -136,7 +136,7 @@ def generate(manifest, output):
                  f'{{{graph},{len(plan["open"])}u}},{{{cal},{sum(map(len, plan["calibration"]))}u}},{{{enable},{len(plan["enable"])}u}},' +
                  f'stock_subgraphs,{len(plan["order"])}u,{plan["dap_iid"]}u,0x4001u,0x4003u,0x4004u,' +
                  f'stock_firmware,{len(segments)}u,stock_controls,{len(records)}u,' + '{' + ','.join(amps) + '}' +
-                 (f',stock_tunings,{len(plan["tunings"])}u' if plan['tunings'] else '') + '};\n')
+                 (f',stock_tunings,{len(plan["tunings"])}u' if plan['tunings'] else ',0,0u') + '};\n')
     generated = ''.join(lines)
     (output / 'ShengStockAudioData.c').write_text(generated)
     result = dict(available=True, activation='selected at boot; output requires DAP readback, graph negotiation, owned PCM progress and six healthy amps',
