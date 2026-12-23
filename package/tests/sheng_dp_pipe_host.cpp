@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <vector>
 #include "../ShengDpCore.h"
@@ -69,6 +70,20 @@ static bool dpcdWriteByte(ShengDpState *, uint32_t, uint8_t) {return true;}
 static bool fsaConfigure(ShengDpState *, bool, bool) {return true;}
 static void clearSinkInfo(ShengDpState *) {}
 static void notifyHotplugUnlocked(ShengDpState *, bool) {}
+static uint64_t nowMs;
+static uint64_t mach_absolute_time() {return nowMs * 1000000ull;}
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) {*ns = t;}
+static uint8_t dock[8];                             // DPCD 0x200..0x207 as the dock answers now
+static bool auxAnswers = true;
+static unsigned looks;
+static std::function<void()> asleep;                // what happens while the worker sleeps
+static bool dpcdRead(ShengDpState *st, uint32_t addr, uint8_t *buf, uint8_t size) {
+    CHECK(st->lock->depth == 1 && addr == 0x200 && size == 8 && st->phyAuxReady && !st->systemSleeping);
+    ++looks;
+    if (auxAnswers) std::memcpy(buf, dock, size);
+    return auxAnswers;
+}
+static void IOSleep(unsigned ms) {CHECK(gDp->lock->depth == 0); nowMs += ms; if (asleep) asleep();}
 #include "sheng-dp-pipe.inc"
 
 static ShengDpTiming timingOf(uint16_t w, uint16_t h, uint32_t khz) {
@@ -76,6 +91,83 @@ static ShengDpTiming timingOf(uint16_t w, uint16_t h, uint32_t khz) {
     t.pixel_clock_khz = khz; t.h_active = w; t.h_blank = 160; t.h_front_porch = 48; t.h_sync_width = 32;
     t.v_active = h; t.v_blank = 41; t.v_front_porch = 3; t.v_sync_width = 5; t.refresh_hz = 60;
     return t;
+}
+
+static void dockSays(uint8_t sinks, uint8_t lanes, uint8_t align) {const uint8_t v[8] = {sinks, 0, lanes, 0, align, 0, 0, 0}; std::memcpy(dock, v, 8);}
+
+// A 1080p monitor on the HDMI of a dock (2 lanes), set to 720p. The dock pulses HPD because its own output changes.
+static void modeChanges() {
+    ShengDpTiming fhd = timingOf(1920, 1080, 148500), hd = timingOf(1280, 720, 74250);
+    IOLock lock = {};
+    ShengDpAltmodeEvent pulse = {}, notice = {};
+    pulse.hpd_state = notice.hpd_state = 1; pulse.hpd_irq = 1;
+    ShengDpState st;
+    const auto plug = [&] {
+        st = {}; st.lock = &lock; gDp = &st; asleep = nullptr; auxAnswers = true; looks = 0; nowMs += 60000;
+        st.mdss.va = kMdss; st.dpMmio.va = kDp; st.dpLevel = 3; st.phyAuxReady = st.linkClkOn = true;
+        st.snap.trained = 1; st.snap.link_rate_khz = 270000; st.snap.link_lanes = 2; st.snap.edid_bytes = 256;
+        std::memset(st.edidRaw, 0x5a, sizeof(st.edidRaw));
+        st.appliedActive = st.hotplugReported = true;
+        dockSays(1, 0x77, 1);
+        ShengDpTiming t;
+        CHECK(!sheng_dp_get_resume_mode(&t));       // a cable just plugged in has nothing to come back to
+        CHECK(sheng_dp_dpu_start(&fhd, 0, 0, true));
+    };
+    const auto keeps = [&](const ShengDpAltmodeEvent &ev) {
+        IOLockLock(&lock); const bool r = dpKeepRunningLocked(&st, ev, false, false); IOLockUnlock(&lock); return r;
+    };
+    const auto change = [&](const ShengDpTiming &t) {sheng_dp_dpu_stop(); CHECK(sheng_dp_dpu_start(&t, 0, 0, true));};
+
+    // The dock has no display, or no lock, for 400 ms. The picture must stay, and so the mode.
+    for (const bool sink : {false, true}) {
+        plug(); change(hd);
+        dockSays(sink ? 1 : 0, sink ? 0x11 : 0x77, sink ? 0 : 1);
+        const uint64_t t0 = nowMs;
+        asleep = [&] {if (nowMs - t0 >= 400) dockSays(1, 0x77, 1);};
+        CHECK(keeps(pulse) && nowMs - t0 == 400 && !st.irqWaitedMs);
+    }
+    // Nothing wrong: one look, no wait. A notification without a pulse: not even a look.
+    plug(); looks = 0;
+    CHECK(keeps(pulse) && looks == 1); CHECK(keeps(notice) && looks == 1);
+    // The pulse handled between the stop and the start of the change.
+    plug(); sheng_dp_dpu_stop(); CHECK(!st.dpuActive && keeps(pulse) && keeps(notice));
+    CHECK(sheng_dp_dpu_start(&hd, 0, 0, true) && !st.dpuRestarting);
+    // The display is not up for another reason: that is not a change of mode.
+    plug(); st.hotplugReported = false; sheng_dp_dpu_stop(); CHECK(!st.dpuRestarting && !keeps(pulse));
+    // Other lanes or the plug turned over: always from the start.
+    plug(); st.appliedReverse = true; CHECK(!keeps(notice)); st.appliedReverse = false; st.appliedFourLane = true; CHECK(!keeps(notice));
+
+    // The monitor is really gone, or the dock stops answering: given up after the settle time, not later.
+    for (const bool answers : {true, false}) {
+        plug(); dockSays(0, 0x77, 1); auxAnswers = answers;
+        const uint64_t t0 = nowMs;
+        CHECK(!keeps(pulse) && nowMs - t0 == SHENG_DP_IRQ_SETTLE_MS && !st.irqWaitedMs);
+    }
+    // The cable is pulled during the wait: the worker goes to that event at once.
+    plug(); dockSays(0, 0, 0);
+    {
+        const uint64_t t0 = nowMs;
+        asleep = [&] {if (nowMs - t0 >= 100) st.dirty = true;};
+        CHECK(keeps(pulse) && nowMs - t0 == 100 && st.irqWaitedMs == 100);
+        // Had it been a harmless notification, the look goes on with the time that is left.
+        st.dirty = false; asleep = nullptr;
+        CHECK(!keeps(notice) && nowMs - t0 == SHENG_DP_IRQ_SETTLE_MS && !st.irqWaitedMs);
+    }
+    // The system goes to sleep during the wait: no AUX access after that.
+    plug(); dockSays(0, 0, 0); asleep = [&] {st.systemSleeping = true;};
+    looks = 0; CHECK(keeps(pulse) && looks == 1 && !st.irqWaitedMs);
+
+    // The link is lost for good and the same monitor is found again: 720p, not its preferred 1080p.
+    ShengDpTiming t = {};
+    plug(); change(hd);
+    CHECK(sheng_dp_get_resume_mode(&t) && t.h_active == 1280 && t.v_active == 720);
+    CHECK(sheng_dp_dpu_start(&t, 0, 0, true) && st.keepResumed);
+    nowMs += 500; CHECK(dpMsSince(st.keepSince) == 500 && !sheng_dp_resume_again(st.keepResumed, dpMsSince(st.keepSince)));
+    nowMs += SHENG_DP_RESUME_GUARD_MS; CHECK(sheng_dp_resume_again(st.keepResumed, dpMsSince(st.keepSince)));
+    change(fhd); CHECK(!st.keepResumed);            // chosen by the user, not brought back
+    // Another monitor on the same dock, or a cable that was unplugged: nothing is carried over.
+    plug(); change(hd); st.edidRaw[8] ^= 1; CHECK(!sheng_dp_get_resume_mode(&t));
+    plug(); change(hd); IOLockLock(&lock); teardownDpLocked(&st, false, false, false); IOLockUnlock(&lock); CHECK(!sheng_dp_get_resume_mode(&t));
 }
 
 int main() {
@@ -114,5 +206,6 @@ int main() {
         CHECK(st.systemSleeping && retimer.size() == 1);
         CHECK(retimer[0] == (mux == SHENG_DP_MUX_USB3_DP ? SHENG_PS5169_USB : SHENG_PS5169_SAFE));
     }
+    modeChanges();
     std::printf("PASS sheng dp pipe: %u checks\n", checks);
 }

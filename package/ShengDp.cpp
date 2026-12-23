@@ -10,6 +10,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
@@ -111,6 +112,15 @@ struct ShengDpState {
     uint8_t laneMap; // SHENG_DP_LANE_MAP_STRAIGHT (0xe4) or REVERSED (0x1b)
     unsigned modeIdx;
     int lastCtrl;
+
+    uint32_t irqWaitedMs;    // how long an HPD pulse has been looked at without a verdict, 0 none pending
+    bool dpuRestarting;      // the display stopped its scanout to start it again in another mode
+    bool keepValid;          // keepMode was shown by the display of keepEdid, and the cable has been attached since
+    bool keepResumed;        // it was brought back after a lost link
+    bool resumeTaken;
+    uint64_t keepSince;      // when it was started
+    ShengDpTiming keepMode;
+    uint8_t keepEdid[128];
 
     ShengDpHotplugCb hotplugCb;
     void *hotplugCtx;
@@ -1432,9 +1442,62 @@ void teardownDpLocked(ShengDpState *st, bool usbOnly, bool reverse, bool sendSin
     if (&qcom_qmp_set_dp_mode) (void)qcom_qmp_set_dp_mode(false, false, reverse);
     clearSinkInfo(st);
     st->appliedActive = false;
+    st->irqWaitedMs = 0u;
+    st->dpuRestarting = false;
+    st->keepValid = false;
     st->snap.dp_active = 0u;
     __atomic_store_n(&st->dpActiveFlag, 0u, __ATOMIC_RELEASE);
     st->snap.stage = 1u;
+}
+
+// Looks at the link after an HPD pulse until it is good (SHENG_DP_IRQ_KEEP) or has been bad for too long (SHENG_DP_IRQ_LOST).
+// SHENG_DP_IRQ_WAIT: something newer has to be handled first; irqWaitedMs then makes the worker come back with the time already spent.
+// Called with the lock held and returns with it held, but lets go of it between two looks.
+int dpSettleIrqLocked(ShengDpState *st) {
+    const uint8_t lanes = st->snap.link_lanes ? st->snap.link_lanes : 4u;
+    uint32_t waited = st->irqWaitedMs;
+    for (bool first = true;; first = false) {
+        uint8_t status[8] = {};
+        const bool ok = dpcdRead(st, 0x00200u, status, sizeof(status));
+        const int action = sheng_dp_irq_action(ok ? 1 : 0, status, lanes, waited);
+        if (action != SHENG_DP_IRQ_WAIT || first) {
+            IOLog("sheng dp: hpd pulse aux=%u sink=%x irq=%x lanes=%x/%x align=%x after %u ms: %s\n",
+                  ok ? 1u : 0u, status[0], status[1], status[2], status[3], status[4], waited,
+                  action == SHENG_DP_IRQ_KEEP ? "keep" : (action == SHENG_DP_IRQ_WAIT ? "wait" : "lost"));
+        }
+        if (action != SHENG_DP_IRQ_WAIT) {
+            st->irqWaitedMs = 0u;
+            return action;
+        }
+        IOLockUnlock(st->lock);
+        IOSleep(SHENG_DP_IRQ_POLL_MS);
+        IOLockLock(st->lock);
+        waited += SHENG_DP_IRQ_POLL_MS;
+        if (st->systemSleeping || !st->phyAuxReady) {
+            st->irqWaitedMs = 0u;   // the wake, or the next plug, starts over
+            return SHENG_DP_IRQ_WAIT;
+        }
+        if (st->dirty || st->reprobeReq || st->teardownReq) {
+            st->irqWaitedMs = waited;
+            return SHENG_DP_IRQ_WAIT;
+        }
+    }
+}
+
+// Whether a notification leaves the running display alone: same lanes and orientation, the display up (or between two modes), and, after an
+// HPD pulse, a link that is good or becomes good again in time.
+bool dpKeepRunningLocked(ShengDpState *st, const ShengDpAltmodeEvent &ev, bool fourLane, bool reverse) {
+    if (!st->appliedActive || st->appliedFourLane != fourLane || st->appliedReverse != reverse || st->snap.trained == 0u) return false;
+    if (st->dpLevel >= 3u && !((st->dpuActive || st->dpuRestarting) && st->hotplugReported)) return false;
+    if (!ev.hpd_irq && st->irqWaitedMs == 0u) return true;
+    return st->phyAuxReady && dpSettleIrqLocked(st) != SHENG_DP_IRQ_LOST;
+}
+
+uint32_t dpMsSince(uint64_t start) {
+    uint64_t ns = 0u;
+    absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+    const uint64_t ms = ns / 1000000ull;
+    return ms > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(ms);
 }
 
 void probeHardwareReadOnly(ShengDpState *st) {
@@ -1582,22 +1645,7 @@ void dpWorker(void *param, wait_result_t) {
             bool skipReconfigure = false;
             if (active && ev.hpd_state != 0u && !reprobe && !tpgOn && !tpgOff && !toggleMap && !cycleMode) {
                 IOLockLock(st->lock);
-                if (st->appliedActive && st->appliedFourLane == (fourLane != 0) &&
-                    st->appliedReverse == (reverse != 0) && st->snap.trained != 0u &&
-                    (st->dpLevel < 3u || (st->dpuActive && st->hotplugReported))) {
-                    if (!ev.hpd_irq) {
-                        skipReconfigure = true;
-                    } else if (st->phyAuxReady) {
-                        uint8_t irqBuf[8] = {};
-                        if (dpcdRead(st, 0x00200u, irqBuf, sizeof(irqBuf))) {
-                            const uint8_t sc = irqBuf[0] & 0x3fu;
-                            const uint8_t ln = st->snap.link_lanes ? st->snap.link_lanes : 4u;
-                            if (sc > 0u && sheng_dp_check_cr(irqBuf + 2, ln) && sheng_dp_check_eq(irqBuf + 2, ln)) {
-                                skipReconfigure = true;
-                            }
-                        }
-                    }
-                }
+                skipReconfigure = dpKeepRunningLocked(st, ev, fourLane != 0, reverse != 0);
                 IOLockUnlock(st->lock);
             }
             if (skipReconfigure) {
@@ -1624,6 +1672,8 @@ void dpWorker(void *param, wait_result_t) {
                 continue;
             }
             if (needHardwareReconfig) {
+                st->irqWaitedMs = 0u;
+                if (st->keepValid && !sheng_dp_resume_again(st->keepResumed ? 1 : 0, dpMsSince(st->keepSince))) st->keepValid = false;
                 // Always quiesce DPU, DP_P0, DP_LINK, DISPCC link/pixel0 clocks, and PHY PLL
                 // BEFORE runDpDiscoveryLocked()/phyAuxInit() can touch DP_PHY_CTRL SW_RESET_PLL.
                 dpQuiesceLinkLocked(st, true);
@@ -1919,6 +1969,18 @@ bool sheng_dp_get_active_mode(struct ShengDpTiming *out) {
     return ok;
 }
 
+bool sheng_dp_get_resume_mode(struct ShengDpTiming *out) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !out) return false;
+    IOLockLock(st->lock);
+    const bool same = st->keepValid && st->snap.edid_bytes >= sizeof(st->keepEdid) &&
+                      memcmp(st->keepEdid, st->edidRaw, sizeof(st->keepEdid)) == 0;
+    if (same) *out = st->keepMode;
+    st->resumeTaken = same;
+    IOLockUnlock(st->lock);
+    return same;
+}
+
 bool sheng_dp_set_mode(const struct ShengDpTiming *mode, bool enable_tpg) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !mode) return false;
@@ -1974,6 +2036,15 @@ bool sheng_dp_dpu_start(const struct ShengDpTiming *mode, uint32_t iova, uint32_
     if (!st || !st->lock || !mode) return false;
     IOLockLock(st->lock);
     const bool ok = dpDpuStartLocked(st, *mode, iova, stride, solid_black);
+    st->dpuRestarting = false;
+    if (ok) {
+        st->keepMode = *mode;
+        memcpy(st->keepEdid, st->edidRaw, sizeof(st->keepEdid));
+        st->keepSince = mach_absolute_time();
+        st->keepResumed = st->resumeTaken;
+        st->resumeTaken = false;
+        st->keepValid = st->snap.edid_bytes >= sizeof(st->keepEdid);
+    }
     IOLockUnlock(st->lock);
     return ok;
 }
@@ -1996,6 +2067,8 @@ void sheng_dp_dpu_stop(void) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (!st || !st->lock) return;
     IOLockLock(st->lock);
+    // An unplug takes hotplugReported back before the display stops, so with it still set this is a change of mode.
+    st->dpuRestarting = st->dpuActive && st->hotplugReported;
     dpDpuStopLocked(st);
     IOLockUnlock(st->lock);
 }
