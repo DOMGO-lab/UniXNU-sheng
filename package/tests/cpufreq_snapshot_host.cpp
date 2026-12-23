@@ -2915,6 +2915,11 @@ static int desktopComposeSaveTest() {
     // 2. DDR: desktop compositing holds tier 1 (34.4 GB/s) with the 240 ms desktop release hold; two heavy
     //    CPU windows still reach tier 2; everything else keeps the B1 behaviour.
     uint8_t hi = 0; uint64_t holdNs = 0;
+    // The floor for tests of the panel's memory bandwidth: off by default, never lowers a request, and gone with the panel.
+    CHECK(sheng_mem_bcm_with_floor(0u, 0u, 0u) == 0u && sheng_mem_bcm_with_floor(2u, 0u, 0u) == 2u);
+    CHECK(sheng_mem_bcm_with_floor(0u, 1u, 0u) == 1u && sheng_mem_bcm_with_floor(1u, 2u, 0u) == 2u);
+    CHECK(sheng_mem_bcm_with_floor(2u, 1u, 0u) == 2u && sheng_mem_bcm_with_floor(0u, 2u, 1u) == 0u);
+    CHECK(sheng_mem_bcm_with_floor(0u, 9u, 0u) == 2u);
     CHECK(sheng_mem_bcm_want_tier_b2(&hi, 2u, 1, 0, 0, 1, 40ull, 10ull, 80u, &holdNs) == 1u && holdNs == 240000000ull);
     CHECK(sheng_mem_bcm_want_tier_b2(&hi, 2u, 1, 0, 0, 1, 520ull, 10ull, 700u, &holdNs) == 1u);
     CHECK(sheng_mem_bcm_want_tier_b2(&hi, 2u, 1, 0, 0, 1, 750ull, 10ull, 900u, &holdNs) == 1u);

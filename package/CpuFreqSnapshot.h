@@ -305,6 +305,13 @@ static inline uint32_t sheng_burst_filter_step(sheng_burst_filter_state *st, uin
     return avg_pm < busy_pm ? avg_pm : busy_pm;
 }
 
+/* kern.unixnu_mem_floor, a test switch: the lowest memory tier while the panel is on. 0 leaves the governor alone. */
+static inline uint32_t sheng_mem_bcm_with_floor(uint32_t want, uint32_t floor, uint32_t panel_off)
+{
+    if (floor > 2u) floor = 2u;
+    return (panel_off || want >= floor) ? want : floor;
+}
+
 static inline uint32_t sheng_mem_bcm_want_tier_b2(
     uint8_t *hi_streak,
     uint32_t bright_save,
@@ -711,6 +718,7 @@ size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity);
 // Copies only the cached LUT under the sampler lock. Returns 0 for a short buffer.
 size_t sheng_cpufreq_lut_snapshot_copy(void *out, size_t capacity);
 int sheng_cpufreq_bright_save_control(int set, int value);
+int sheng_cpufreq_mem_floor_control(int set, int value);
 int sheng_cpufreq_panel_off_park_control(int set, int value);
 #ifdef __cplusplus
 }

@@ -58,7 +58,8 @@ static inline uint8_t sheng_ktz8866_bl_en_value(uint8_t initial_reg, int enable)
 
 // SM8550 MDSS / DPU 9.0 INTF_0 (external DP) & INTF_1 (internal DSI) interrupts
 // (sm8550.dtsi GIC_SPI 83, mdss.xml +0x10, dpu_hwio.h INTR_EN/STATUS/CLEAR +0x10/+0x14/+0x18,
-// dpu_9_0_sm8550.h: INTF_0 underrun=bit 24, vsync=bit 25; INTF_1 vsync=bit 27).
+// dpu_9_0_sm8550.h: INTF_0 underrun=bit 24, vsync=bit 25; INTF_1 underrun=bit 26, vsync=bit 27;
+// INTF_2 underrun=bit 28).
 #define SHENG_DISP_MDSS_GIC_INTID        (32u + 83u)
 #define SHENG_DISP_MDSS_HW_INTR_STATUS   0x010u
 #define SHENG_DISP_MDSS_INTR_MDP         (1u << 0)
@@ -67,7 +68,9 @@ static inline uint8_t sheng_ktz8866_bl_en_value(uint8_t initial_reg, int enable)
 #define SHENG_DISP_MDP_INTR_CLEAR        0x018u
 #define SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN (1u << 24)
 #define SHENG_DISP_MDP_IRQ_INTF0_VSYNC   (1u << 25)
+#define SHENG_DISP_MDP_IRQ_INTF1_UNDERRUN (1u << 26)
 #define SHENG_DISP_MDP_IRQ_INTF1_VSYNC   (1u << 27)
+#define SHENG_DISP_MDP_IRQ_INTF2_UNDERRUN (1u << 28)
 
 // SM8550 MDSS SMMU identity-mapped 32-bit DMA range (NativeUfs.cpp bank 3 l1[2..3]).
 #define SHENG_DISP_DMA_IOVA_MIN         UINT64_C(0x80000000)
@@ -193,6 +196,9 @@ static inline uint32_t sheng_dsi_pack_dcs_short_u32(
 // ---- SM8550 DISP_CC (dispcc-sm8550.c @ 42f3b40c) ----
 #define SHENG_DISP_CC_BASE              UINT64_C(0x0af00000)
 #define SHENG_DISP_CC_SIZE              UINT64_C(0x10000)
+#define SHENG_DISP_CC_PLL0_L            0x0010u // Lucid OLE L_VAL
+#define SHENG_DISP_CC_PLL0_ALPHA        0x0014u
+#define SHENG_DISP_CC_MDP_RCG_CFG       0x80dcu // disp_cc_mdss_mdp_clk_src cmd_rcgr + 4
 #define SHENG_DISP_CC_PCLK0_CBCR        0x8004u
 #define SHENG_DISP_CC_PCLK1_CBCR        0x8008u
 #define SHENG_DISP_CC_MDP_CBCR          0x800cu
@@ -464,10 +470,31 @@ struct sheng_disp_standby_audit {
     uint32_t vblank_suspended;
     uint32_t vblank_faulted;
     uint32_t vblank_spurious;
+    uint32_t int_underruns[2]; // frames in which INTF_1 / INTF_2 ran out of pixels
+    uint32_t mdp_rcg_cfg;      // DISP_CC MDP clock source: divider and parent
+    uint32_t pll0_l;
+    uint32_t pll0_alpha;
     uint64_t vblank_irqs;
 };
 
-enum { SHENG_DISP_STANDBY_DIAG_ROWS = 6 };
+enum { SHENG_DISP_STANDBY_DIAG_ROWS = 7 };
+
+// Which of the panel's two interfaces ran out of pixels, from MDP INTR_STATUS: bit 0 = INTF_1 (left half), bit 1 = INTF_2.
+static inline uint32_t sheng_disp_int_underruns(uint32_t mdp_status)
+{
+    return ((mdp_status & SHENG_DISP_MDP_IRQ_INTF1_UNDERRUN) ? 1u : 0u) |
+           ((mdp_status & SHENG_DISP_MDP_IRQ_INTF2_UNDERRUN) ? 2u : 0u);
+}
+
+// The MDP clock from its source register and PLL0 (dispcc-sm8550.c: parent 0 crystal, 1 PLL0 main; the divider code is 2 * div - 1).
+static inline uint32_t sheng_disp_mdp_clk_khz(uint32_t l, uint32_t alpha, uint32_t cfg)
+{
+    const uint32_t src = (cfg >> 8) & 7u, code = cfg & 31u;
+    uint64_t khz = 0u;
+    if (src == 0u) khz = 19200u;
+    else if (src == 1u) khz = (19200ull * (((uint64_t)l << 16) + (alpha & 0xffffu))) >> 16;
+    return (uint32_t)(code ? khz * 2u / (code + 1u) : khz);
+}
 
 static inline unsigned sheng_disp_standby_format_row(
     const struct sheng_disp_standby_audit *a,
@@ -510,6 +537,12 @@ static inline unsigned sheng_disp_standby_format_row(
             "[disp vblank] en=%u armed=%u susp=%u fault=%u irqs=%llu spur=%u",
             a->vblank_enabled, a->vblank_armed, a->vblank_suspended, a->vblank_faulted,
             (unsigned long long)a->vblank_irqs, a->vblank_spurious);
+    } else if (row_index == 6u) {
+        n = snprintf(out, cap,
+            "[disp underrun] i1=%u i2=%u mdp_khz=%u cfg=%#x l=%#x a=%#x",
+            a->int_underruns[0], a->int_underruns[1],
+            sheng_disp_mdp_clk_khz(a->pll0_l, a->pll0_alpha, a->mdp_rcg_cfg),
+            a->mdp_rcg_cfg, a->pll0_l, a->pll0_alpha);
     } else {
         return 0u;
     }

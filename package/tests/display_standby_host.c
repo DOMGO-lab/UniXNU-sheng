@@ -190,7 +190,27 @@ static void test_standby_fsm_and_formatter(void)
     CHECK(strstr(buf, "dma=0xbab01000 cbcr=0x5ff") != NULL);
     CHECK(sheng_disp_standby_format_row(&a, 5u, buf, sizeof buf) > 0u);
     CHECK(strstr(buf, "[disp vblank]") != NULL);
-    CHECK(sheng_disp_standby_format_row(&a, 6u, buf, sizeof buf) == 0u);
+    // Internal panel starvation and the clock that has to keep up with it.
+    CHECK(sheng_disp_int_underruns(0u) == 0u);
+    CHECK(sheng_disp_int_underruns(SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN | SHENG_DISP_MDP_IRQ_INTF1_VSYNC) == 0u);
+    CHECK(sheng_disp_int_underruns(SHENG_DISP_MDP_IRQ_INTF1_UNDERRUN) == 1u);
+    CHECK(sheng_disp_int_underruns(SHENG_DISP_MDP_IRQ_INTF2_UNDERRUN) == 2u);
+    CHECK(SHENG_DISP_MDP_IRQ_INTF1_UNDERRUN == (1u << 26) && SHENG_DISP_MDP_IRQ_INTF2_UNDERRUN == (1u << 28));
+    // 19.2 MHz * (80 + 0x5000 / 65536) = 1542 MHz, divided by 3 (HID divider code 5) from PLL0: the 514 MHz of dispcc-sm8550.c.
+    CHECK(sheng_disp_mdp_clk_khz(80u, 0x5000u, (1u << 8) | 5u) == 514000u);
+    CHECK(sheng_disp_mdp_clk_khz(80u, 0x5000u, (1u << 8) | 1u) == 1542000u);
+    CHECK(sheng_disp_mdp_clk_khz(80u, 0x5000u, 0u) == 19200u);        // crystal
+    CHECK(sheng_disp_mdp_clk_khz(80u, 0x5000u, (4u << 8) | 5u) == 0u); // a source this does not know
+    CHECK(sheng_disp_mdp_clk_khz(0u, 0u, (1u << 8) | 5u) == 0u);
+    {
+        struct sheng_disp_standby_audit u;
+        memset(&u, 0, sizeof u);
+        u.int_underruns[0] = 7u; u.int_underruns[1] = 9u; u.mdp_rcg_cfg = 0x105u; u.pll0_l = 80u; u.pll0_alpha = 0x5000u;
+        CHECK(sheng_disp_standby_format_row(&u, 6u, buf, sizeof buf) > 0u);
+        CHECK(strstr(buf, "[disp underrun] i1=7 i2=9 mdp_khz=514000 cfg=0x105 l=0x50 a=0x5000") != NULL);
+        CHECK(SHENG_DISP_STANDBY_DIAG_ROWS == 7);
+    }
+    CHECK(sheng_disp_standby_format_row(&a, SHENG_DISP_STANDBY_DIAG_ROWS, buf, sizeof buf) == 0u);
 
     // Tiny buffer must stay NUL-terminated and never overflow.
     char tiny[12];

@@ -688,6 +688,7 @@ extern int sheng_display_standby_control(int set, int value) __attribute__((weak
 extern int sheng_panel_power_control(int set, int value) __attribute__((weak_import));
 extern int sheng_panel_power_stats(uint32_t out[8]) __attribute__((weak_import));
 extern int sheng_cpufreq_bright_save_control(int set, int value) __attribute__((weak_import));
+extern int sheng_cpufreq_mem_floor_control(int set, int value) __attribute__((weak_import));
 extern int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
 extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
 extern volatile uint32_t native_ufs_readv_enabled __attribute__((weak_import));
@@ -700,6 +701,8 @@ extern int armcpu_stats_row(unsigned idx, char *buf, size_t cap) __attribute__((
 extern volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));
 extern volatile int32_t boot_reset_wdt_sleep[3] __attribute__((weak_import));
 extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
+extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
+extern volatile uint32_t native_dpu9_ubwc_diag[10] __attribute__((weak_import));
 extern int sheng_display_standby_diag_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
 extern size_t native_ufs_stats_text(char *buf, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t native_wifi_aspm[6] __attribute__((weak_import));
@@ -845,6 +848,21 @@ static int unixnu_bright_save SYSCTL_HANDLER_ARGS {
 static const char d_bright_save[] BDE_DC = "Bright-screen CPU/DDR/GPU idle saver (0=off, 1=Wave B1, 2=desktop compose, 3=burst filter)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_bright_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_bright_save, "I", d_bright_save);
+
+static int unixnu_mem_floor SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_cpufreq_mem_floor_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_cpufreq_mem_floor_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_cpufreq_mem_floor_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_mem_floor[] BDE_DC = "Lowest memory bandwidth tier while the panel is on, for tests (0=governor, 1=middle, 2=maximum)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_mem_floor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_mem_floor, "I", d_mem_floor);
 
 static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -1689,10 +1707,16 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
   if (&sheng_display_standby_diag_row) {
     char drow[256];
     static const char f_drow[] BL_DC_STR = "%s\n";
-    for (unsigned di = 0; di < 6; ++di) {
+    for (unsigned di = 0; di < 7; ++di) {
       if (!sheng_display_standby_diag_row(di, drow, sizeof drow)) break;
       DD_PUT(f_drow, drow);
     }
+  }
+  if (&native_dpu9_stats && &native_dpu9_ubwc_diag && native_dpu9_stats[0]) {
+    // The panel's pipes: frames shown compressed, decoder errors and the last error mask.
+    static const char f_d9[] BL_DC_STR = "[dpu9 ubwc] pres=%d full=%d flips=%u uerr=%u last=%#x reg=%u\n";
+    DD_PUT(f_d9, native_dpu9_stats[1], native_dpu9_stats[3], native_dpu9_ubwc_diag[5], native_dpu9_ubwc_diag[6],
+           native_dpu9_ubwc_diag[7], native_dpu9_ubwc_diag[8]);
   }
   if (&sheng_panel_power_stats && &sheng_panel_power_control) {
     uint32_t pp[8];

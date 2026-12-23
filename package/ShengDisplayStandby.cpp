@@ -92,6 +92,7 @@ struct StandbyState {
     volatile uint32_t extVblankWanted;
     volatile uint32_t extVblankCount;
     volatile uint32_t extUnderrunCount;
+    volatile uint32_t intUnderruns[2];
     volatile uint64_t lastExtVblankAbs;
     void (*volatile extVblankCb)(uint64_t, uint64_t, void *);
     void *volatile extVblankCtx;
@@ -237,6 +238,11 @@ void sampleAuditLocked(StandbyState *st) {
     a.vblank_suspended = __atomic_load_n(&st->vblankSuspended, __ATOMIC_RELAXED) ? 1u : 0u;
     a.vblank_faulted = __atomic_load_n(&st->vblankFaulted, __ATOMIC_RELAXED) ? 1u : 0u;
     a.vblank_spurious = __atomic_load_n(&st->vblankSpurious, __ATOMIC_RELAXED);
+    a.int_underruns[0] = __atomic_load_n(&st->intUnderruns[0], __ATOMIC_RELAXED);
+    a.int_underruns[1] = __atomic_load_n(&st->intUnderruns[1], __ATOMIC_RELAXED);
+    a.mdp_rcg_cfg = rd32(cc, SHENG_DISP_CC_MDP_RCG_CFG);
+    a.pll0_l = rd32(cc, SHENG_DISP_CC_PLL0_L);
+    a.pll0_alpha = rd32(cc, SHENG_DISP_CC_PLL0_ALPHA);
     a.vblank_irqs = __atomic_load_n(&st->vblankIrqs, __ATOMIC_RELAXED);
     ++a.samples;
     if (a.stage == 1) a.stage = 2;
@@ -434,6 +440,17 @@ bool ungateDispCcClocks(StandbyState *st) {
     return allOk;
 }
 
+// The status bits latch without the interrupt being enabled, so the panel's vblank reads them: at most one count for each frame,
+// and nothing to storm when every frame runs dry.
+void countIntUnderruns(StandbyState *st, uint32_t mdpSt) {
+    const uint32_t which = sheng_disp_int_underruns(mdpSt);
+    if (which == 0u) return;
+    wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR,
+         mdpSt & (SHENG_DISP_MDP_IRQ_INTF1_UNDERRUN | SHENG_DISP_MDP_IRQ_INTF2_UNDERRUN));
+    if (which & 1u) __atomic_fetch_add(&st->intUnderruns[0], 1u, __ATOMIC_RELAXED);
+    if (which & 2u) __atomic_fetch_add(&st->intUnderruns[1], 1u, __ATOMIC_RELAXED);
+}
+
 void mdssVblankIrq(void *ctx) {
     StandbyState *st = static_cast<StandbyState *>(ctx);
     if (!st || !st->mdss.va || !st->mdp.va || st->clocksGated ||
@@ -458,6 +475,7 @@ void mdssVblankIrq(void *ctx) {
     bool handled = false;
     if (!intSusp && (mdpSt & SHENG_DISP_MDP_IRQ_INTF1_VSYNC) != 0u) {
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        countIntUnderruns(st, mdpSt);
         __atomic_store_n(&st->lastVblankAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_fetch_add(&st->vblankIrqs, 1ull, __ATOMIC_RELAXED);
         void (*cb)(void *) = __atomic_load_n(&st->vblankCb, __ATOMIC_ACQUIRE);

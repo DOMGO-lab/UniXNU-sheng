@@ -347,6 +347,7 @@ struct MemBcmState {
     uint32_t wantTier, capTier, clamps, fails;
 };
 MemBcmState gMemBcm;
+volatile uint32_t gMemFloor;
 
 // Published independently of the diagnostic ring. Only the sampler touches EPSS; readers copy under gLock.
 struct DomainSnapshot {
@@ -1564,12 +1565,13 @@ void governorThread(void *, wait_result_t) {
                 wantTier = maxMemTier;
                 ++gMemBcm.clamps;
             }
+            wantTier = sheng_mem_bcm_with_floor(wantTier, __atomic_load_n(&gMemFloor, __ATOMIC_ACQUIRE), panelOff ? 1u : 0u);
             if (wantTier > memTier) {
                 memDownNs = 0;
                 if (applyMemBcmTier(wantTier)) memTier = wantTier;
             } else if (wantTier < memTier) {
                 memDownNs += ns;
-                if (memTier > maxMemTier || memDownNs >= memDownHoldNs) {
+                if ((memTier > maxMemTier && wantTier <= maxMemTier) || memDownNs >= memDownHoldNs) {
                     if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }
                 }
             } else {
@@ -1719,6 +1721,14 @@ extern "C" int sheng_cpufreq_panel_off_park_control(int set, int value) {
     if (!set) return (int)__atomic_load_n(&gPanelOffParkMode, __ATOMIC_ACQUIRE);
     if (value < 0 || value > (int)SHENG_CPUFREQ_PANEL_PARK_MAX) return -2;
     __atomic_store_n(&gPanelOffParkMode, (uint32_t)value, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" int sheng_cpufreq_mem_floor_control(int set, int value) {
+    if (gMode < 4 || !gMemBcm.ready) return -1;
+    if (!set) return (int)__atomic_load_n(&gMemFloor, __ATOMIC_ACQUIRE);
+    if (value < 0 || value > 2) return -2;
+    __atomic_store_n(&gMemFloor, (uint32_t)value, __ATOMIC_RELEASE);
     return 0;
 }
 
