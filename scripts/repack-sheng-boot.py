@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Change XNU arguments and fit a sheng boot payload to its boot partition.
+"""Change XNU arguments and fit a sheng boot payload to its boot partition (v0 and v4 boot images).
 
 repack-sheng-boot.py INPUT OUTPUT --kernel-arg autoreset=480
 repack-sheng-boot.py INPUT OUTPUT --remove-arg data-reset --partition-bytes 201326592
 repack-sheng-boot.py INPUT OUTPUT --payload-file ADDON=EFI/UniXNU/Payloads/kernel.macho.gpuaddon
 """
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -16,12 +17,46 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import zlib
 
 MIB = 1024 * 1024
+V4_PAGE = 4096
+V4_HEADER_SIZE = 1584
+VALID_UFS_PARTS = ('userdata', 'macos')
 
 
 def run(*command):
     subprocess.run([str(value) for value in command], check=True)
+
+
+def verify_xnu_toml(text, added=(), removed=()):
+    """Parse full TOML, check required/removed args on every XNU entry, and return unique ufs-part (or None)."""
+    parsed = tomllib.loads(text)
+    xnu_entries = [e for e in parsed.get('entry', []) if isinstance(e, dict) and e.get('type') == 'xnu']
+    if not xnu_entries:
+        raise ValueError('payload has no XNU entry')
+    seen_parts = set()
+    for entry in xnu_entries:
+        tokens = entry.get('args', '').split()
+        for req in added:
+            if req not in tokens:
+                raise ValueError(f'repacked XNU entry missing required arg {req!r}')
+        for rem in removed:
+            if any(t.split('=', 1)[0] == rem for t in tokens):
+                raise ValueError(f'repacked XNU entry still contains removed arg {rem!r}')
+        entry_parts = []
+        for t in tokens:
+            k, sep, v = t.partition('=')
+            if k == 'ufs-part':
+                if not sep or v not in VALID_UFS_PARTS:
+                    raise ValueError(f'XNU entry has invalid ufs-part={v!r}')
+                entry_parts.append(v)
+        if len(set(entry_parts)) > 1:
+            raise ValueError(f'XNU entry has conflicting ufs-part values: {entry_parts}')
+        seen_parts.add(entry_parts[0] if entry_parts else None)
+    if len(seen_parts) > 1:
+        raise ValueError(f'XNU entries disagree on ufs-part: {sorted(str(p) for p in seen_parts)}')
+    return next(iter(seen_parts))
 
 
 def change_arguments(text, added, removed):
@@ -48,20 +83,38 @@ def change_arguments(text, added, removed):
     if not changed:
         raise ValueError('payload has no XNU entry')
     updated = ''.join(blocks)
-    # Post-repack verification: parse full TOML and verify EVERY XNU entry carries the exact requested args.
-    parsed = tomllib.loads(updated)
-    xnu_entries = [e for e in parsed.get('entry', []) if isinstance(e, dict) and e.get('type') == 'xnu']
-    if len(xnu_entries) != changed:
-        raise ValueError(f'TOML XNU entry count mismatch after repack ({len(xnu_entries)} != {changed})')
-    for entry in xnu_entries:
-        tokens = entry.get('args', '').split()
-        for req in added:
-            if req not in tokens:
-                raise ValueError(f'repacked XNU entry missing required arg {req!r}')
-        for rem in removed:
-            if any(t.split('=', 1)[0] == rem for t in tokens):
-                raise ValueError(f'repacked XNU entry still contains removed arg {rem!r}')
+    verify_xnu_toml(updated, added=added, removed=removed)
     return updated
+
+
+def unpack_v4_embedded(kernel_blob):
+    """Split a v4 kernel blob into (gzipped, base_combined, embedded_ramdisk, trailing_dtb)."""
+    if kernel_blob[:2] == b'\x1f\x8b':
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        combined = decomp.decompress(kernel_blob) + decomp.flush()
+        dtb = decomp.unused_data
+        gzipped = True
+    else:
+        combined = kernel_blob
+        dtb = b''
+        gzipped = False
+    idx = combined.rfind(b'UNXNFAT1')
+    if idx <= 0 or (idx & 0xfff) != 0:
+        raise ValueError('v4 boot image with empty ramdisk does not contain an aligned embedded UNXNFAT1 payload')
+    return gzipped, combined[:idx], combined[idx:], dtb
+
+
+def pack_v4_embedded(gzipped, base_combined, ramdisk_bytes, dtb):
+    """Re-embed a UNXNFAT1 packed ramdisk into the v4 kernel blob, updating ARM64 image_size."""
+    if ramdisk_bytes[:8] != b'UNXNFAT1':
+        raise ValueError('v4 embedded ramdisk requires a UNXNFAT1 packed payload')
+    pad = (-len(ramdisk_bytes)) & 0xfff
+    padded = ramdisk_bytes + (b'\x00' * pad)
+    combined_buf = bytearray(base_combined + padded)
+    if len(combined_buf) >= 60 and combined_buf[56:60] == b'ARM\x64':
+        struct.pack_into('<Q', combined_buf, 0x10, len(combined_buf))
+    combined = bytes(combined_buf)
+    return (gzip.compress(combined, mtime=0) if gzipped else combined) + dtb
 
 
 def main():
@@ -76,6 +129,7 @@ def main():
     parser.add_argument('--kernel-tree', type=Path, help='Apply the payload entry/panic probes and POST seal from this resolved build tree to the replacement kernel')
     parser.add_argument('--uefi', type=Path, help='UEFI checkout providing the panic font')
     parser.add_argument('--core', type=Path, help='resolved UniXNU tree providing the payload codec')
+    parser.add_argument('--write-effective-part', type=Path, help='Write final verified ufs-part (or empty) to this file')
     args = parser.parse_args()
     board = tomllib.loads((Path(__file__).resolve().parents[1] / 'board.toml').read_text())
     core = (args.core or Path(__file__).resolve().parents[1] / board['package']['unixnu']).resolve()
@@ -86,31 +140,68 @@ def main():
     blob = args.input.read_bytes()
     if len(blob) < 4096 or blob[:8] != b'ANDROID!':
         parser.error('require an Android boot image')
-    kernel_size, _, ramdisk_size, _, second_size, _, _, page, version, _ = struct.unpack_from('<10I', blob, 8)
-    if version != 0 or page < 2048 or page & (page - 1):
-        parser.error('require a sheng header-v0 image with power-of-two page size')
-    align = lambda size: (size + page - 1) // page * page
-    ramdisk_at = page + align(kernel_size)
-    second_at = ramdisk_at + align(ramdisk_size)
-    end = second_at + align(second_size)
-    if end > len(blob) or any(blob[end:]):
-        parser.error('boot image has truncated sections or unknown trailing data')
-    kernel = blob[page:page + kernel_size]
-    second = blob[second_at:second_at + second_size]
+
+    hdr_ver = struct.unpack_from('<I', blob, 40)[0]
+    embedded_v4 = False
+    v4_meta = None
+    second = b''
+    sig_blob = b''
+
+    if hdr_ver == 4:
+        kernel_size, ramdisk_size, _os_ver, header_size = struct.unpack_from('<4I', blob, 8)
+        signature_size = struct.unpack_from('<I', blob, V4_HEADER_SIZE - 4)[0]
+        page = V4_PAGE
+        if header_size != V4_HEADER_SIZE or kernel_size == 0:
+            parser.error(f'invalid v4 boot header (header_size={header_size}, kernel_size={kernel_size})')
+        align = lambda size: (size + page - 1) // page * page
+        kernel_end = page + align(kernel_size)
+        ramdisk_at = kernel_end
+        sig_at = ramdisk_at + align(ramdisk_size)
+        end = sig_at + align(signature_size)
+        if end > len(blob) or any(blob[end:]):
+            parser.error('v4 boot image has truncated sections or unknown trailing data')
+        kernel = blob[page:page + kernel_size]
+        sig_blob = blob[sig_at:sig_at + signature_size]
+        if ramdisk_size == 0:
+            try:
+                gzipped, base_combined, raw_ramdisk, dtb = unpack_v4_embedded(kernel)
+            except ValueError as exc:
+                parser.error(str(exc))
+            embedded_v4 = True
+            v4_meta = (gzipped, base_combined, dtb)
+        else:
+            raw_ramdisk = blob[ramdisk_at:ramdisk_at + ramdisk_size]
+    elif hdr_ver == 0:
+        kernel_size, _, ramdisk_size, _, second_size, _, _, page, version, _ = struct.unpack_from('<10I', blob, 8)
+        if version != 0 or page < 2048 or page & (page - 1) or kernel_size == 0:
+            parser.error('require a valid sheng header-v0 image with power-of-two page size')
+        align = lambda size: (size + page - 1) // page * page
+        ramdisk_at = page + align(kernel_size)
+        second_at = ramdisk_at + align(ramdisk_size)
+        end = second_at + align(second_size)
+        if end > len(blob) or any(blob[end:]):
+            parser.error('boot image has truncated sections or unknown trailing data')
+        kernel = blob[page:page + kernel_size]
+        raw_ramdisk = blob[ramdisk_at:ramdisk_at + ramdisk_size]
+        second = blob[second_at:second_at + second_size]
+    else:
+        parser.error(f'require a sheng header-v0 or header-v4 boot image (got v{hdr_ver})')
+
     payload_bytes = args.payload_mib * MIB if args.payload_mib is not None else None
     maximum = board['bootimg']['image']['ramdisk_max_bytes']
     if payload_bytes is not None and payload_bytes < MIB:
         parser.error('payload size must be at least 1 MiB')
-    if args.partition_bytes:
-        room = args.partition_bytes - page - align(kernel_size) - align(second_size)
+    if args.partition_bytes and not embedded_v4:
+        room = args.partition_bytes - page - align(len(kernel)) - align(len(second)) - align(len(sig_blob))
         if room < MIB:
             parser.error('boot partition leaves no room for the payload')
         maximum = min(maximum, room)
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    effective_part = None
     with tempfile.TemporaryDirectory(prefix='sheng-repack-', dir=args.output.parent) as directory:
         work = Path(directory)
         original = work / 'original.img'
-        original.write_bytes(blob[ramdisk_at:ramdisk_at + ramdisk_size])
+        original.write_bytes(raw_ramdisk)
         compressed = codec.packed(original)
         if compressed:
             decoded = work / 'decoded.img'
@@ -129,6 +220,8 @@ def main():
             relative = Path(destination)
             if not separator or not Path(source).is_file() or relative.is_absolute() or '..' in relative.parts:
                 parser.error('--payload-file needs an existing source and relative FAT path')
+            if relative.as_posix().lower() == 'efi/unixnu/unixnu.toml':
+                parser.error('--payload-file must not overwrite EFI/UniXNU/unixnu.toml')
             replacements.append((Path(source), relative))
         if args.kernel_tree:
             tree = args.kernel_tree.resolve()
@@ -185,6 +278,12 @@ def main():
             for source, relative in replacements:
                 run('mcopy', '-o', '-i', payload, source, '::/' + relative.as_posix())
             run('mcopy', '-o', '-i', payload, config, '::/EFI/UniXNU/unixnu.toml')
+
+        # Read back EFI/UniXNU/unixnu.toml from the final FAT payload and verify args & ufs-part consistency.
+        verify_toml = work / 'verify-unixnu.toml'
+        run('mcopy', '-i', payload, '::/EFI/UniXNU/unixnu.toml', verify_toml)
+        effective_part = verify_xnu_toml(verify_toml.read_text(), added=args.kernel_arg, removed=args.remove_arg)
+
         if compressed:
             packed = work / 'packed.img'
             codec.encode(payload, packed, core)
@@ -193,18 +292,40 @@ def main():
             ramdisk = payload.read_bytes()
         if len(ramdisk) > maximum:
             parser.error(f'encoded ramdisk exceeds the {maximum}-byte sheng limit; use matching compressed-payload firmware')
+
     header = bytearray(blob[:page])
-    struct.pack_into('<I', header, 16, len(ramdisk))
-    digest = hashlib.sha1()
-    for section in (kernel, ramdisk, second):
-        digest.update(section)
-        digest.update(struct.pack('<I', len(section)))
-    header[576:608] = digest.digest() + bytes(12)
+    if hdr_ver == 4:
+        if embedded_v4:
+            gzipped, base_combined, dtb = v4_meta
+            new_kernel = pack_v4_embedded(gzipped, base_combined, ramdisk, dtb)
+            new_ramdisk = b''
+            struct.pack_into('<I', header, 8, len(new_kernel))
+            struct.pack_into('<I', header, 12, 0)
+        else:
+            new_kernel = kernel
+            new_ramdisk = ramdisk
+            struct.pack_into('<I', header, 12, len(new_ramdisk))
+        sections = (new_kernel, new_ramdisk, sig_blob)
+        if args.partition_bytes:
+            total_out = page + sum(align(len(s)) for s in sections)
+            if total_out > args.partition_bytes:
+                parser.error(f'repacked v4 boot image ({total_out} bytes) exceeds partition size ({args.partition_bytes} bytes)')
+    else:
+        struct.pack_into('<I', header, 16, len(ramdisk))
+        digest = hashlib.sha1()
+        for section in (kernel, ramdisk, second):
+            digest.update(section)
+            digest.update(struct.pack('<I', len(section)))
+        header[576:608] = digest.digest() + bytes(12)
+        sections = (kernel, ramdisk, second)
+
     with args.output.open('wb') as output:
         output.write(header)
-        for section in (kernel, ramdisk, second):
+        for section in sections:
             output.write(section)
             output.write(bytes(align(len(section)) - len(section)))
+    if args.write_effective_part:
+        args.write_effective_part.write_text((effective_part or '') + '\n')
     print(f'{args.output}: {args.output.stat().st_size} bytes, FAT {payload_bytes // MIB} MiB, encoded ramdisk {len(ramdisk)} bytes')
 
 

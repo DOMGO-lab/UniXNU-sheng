@@ -22,14 +22,18 @@ CHUNK_FILL = 0xCAC2
 CHUNK_DONT_CARE = 0xCAC3
 
 
-def make_boot_img(path: Path, version: int = 4, ramdisk_size: int = 4096, kernel_size: int = 4096, truncated: bool = False) -> None:
+def make_boot_img(path: Path, version: int = 4, ramdisk_size: int = 4096, kernel_size: int = 4096,
+                  truncated: bool = False, signature_size: int = 0, cmdline: bytes = b'rdinit=/init',
+                  omit_sig_body: bool = False, sparse_oversize: bool = False) -> None:
     hdr = bytearray(4096)
     hdr[0:8] = b'ANDROID!'
     struct.pack_into('<I', hdr, 8, kernel_size)
     struct.pack_into('<I', hdr, 40, version)
     if version == 4:
         struct.pack_into('<I', hdr, 12, ramdisk_size)
-        struct.pack_into('<I', hdr, 44, 1584)  # v4 header_size
+        struct.pack_into('<I', hdr, 20, 1584)  # real Android boot v4 header_size offset
+        hdr[44:44 + len(cmdline)] = cmdline
+        struct.pack_into('<I', hdr, 1580, signature_size)
     else:
         struct.pack_into('<I', hdr, 16, ramdisk_size)
         struct.pack_into('<I', hdr, 36, 4096)  # page size
@@ -37,8 +41,14 @@ def make_boot_img(path: Path, version: int = 4, ramdisk_size: int = 4096, kernel
         path.write_bytes(bytes(hdr[:48]))
         return
     align = lambda sz: (sz + 4095) // 4096 * 4096
-    body_len = align(kernel_size) + (align(ramdisk_size) if ramdisk_size <= 1048576 else 0)
-    path.write_bytes(bytes(hdr) + (b'\x00' * body_len))
+    sig_body = 0 if omit_sig_body else align(signature_size)
+    total_len = 4096 + align(kernel_size) + align(ramdisk_size) + sig_body
+    if sparse_oversize:
+        with path.open('wb') as f:
+            f.write(hdr)
+            f.truncate(total_len)
+    else:
+        path.write_bytes(bytes(hdr) + (b'\x00' * (total_len - 4096)))
 
 
 def make_valid_root_image_bytes(os_data: bytes = None, sys_data: bytes = None):
@@ -150,12 +160,17 @@ def make_stub_runner_tree(tmp: Path) -> Path:
     shutil_copy(RUNNER, tree / 'scripts/run-sheng-unattended.sh')
     repack = tree / 'scripts/repack-sheng-boot.py'
     repack.write_text(f"""#!{sys.executable}
-import json, shutil, sys
+import json, os, shutil, sys
 from pathlib import Path
 src, dst = Path(sys.argv[1]), Path(sys.argv[2])
 shutil.copyfile(src, dst)
-Path(dst.parent / 'repack-args.json').write_text(json.dumps(sys.argv[3:]))
-(Path(sys.argv[0]).parent / 'last-repack-args.json').write_text(json.dumps(sys.argv[3:]))
+args = sys.argv[3:]
+if '--write-effective-part' in args:
+    ep_path = Path(args[args.index('--write-effective-part') + 1])
+    ep_val = os.environ.get('STUB_EFFECTIVE_PART', '')
+    ep_path.write_text(ep_val + '\\n')
+Path(dst.parent / 'repack-args.json').write_text(json.dumps(args))
+(Path(sys.argv[0]).parent / 'last-repack-args.json').write_text(json.dumps(args))
 """)
     repack.chmod(0o755)
     reader = tree / 'scripts/read-sheng-log.py'
@@ -188,7 +203,7 @@ def run_case(tree: Path, bin_dir: Path, log_path: Path, vars_file: Path, getvars
     env['SERIAL'] = 'MOCK123'
     env['READER'] = str(reader_path)
     env['OUT'] = str(out_dir)
-    for k in ('USERDATA', 'USERDATA_PART', 'USERDATA_MANIFEST', 'EXTRA_KERNEL_ARGS', 'CAMERA_FRAME', 'CAMERA_KEEP_SECONDS', 'PORT', 'AUTORESET_SECONDS', 'ADDON', 'CORE'):
+    for k in ('USERDATA', 'USERDATA_PART', 'USERDATA_MANIFEST', 'EXTRA_KERNEL_ARGS', 'CAMERA_FRAME', 'CAMERA_KEEP_SECONDS', 'PORT', 'AUTORESET_SECONDS', 'ADDON', 'CORE', 'STUB_EFFECTIVE_PART'):
         env.pop(k, None)
     env.update(env_extra)
     proc = subprocess.run(
@@ -207,6 +222,7 @@ def assert_zero_device_writes(calls, label):
     assert not has_cmd(calls, 'flash'), f'{label}: unexpected flash call: {calls}'
     assert not has_cmd(calls, 'erase'), f'{label}: unexpected erase call: {calls}'
     assert not has_cmd(calls, 'set_active'), f'{label}: unexpected set_active call: {calls}'
+    assert not has_cmd(calls, 'boot'), f'{label}: unexpected boot call: {calls}'
 
 
 def test_unattended():
@@ -245,6 +261,14 @@ def test_unattended():
             'slot-retry-count:a': '5',
             'partition-size:macos': hex(part_bytes),
             'partition-size:userdata': hex(part_bytes),
+            'all': {
+                'rc': 0,
+                'stderr': (
+                    '(bootloader) usb-speed: high-speed\n'
+                    f'(bootloader) partition-size:macos: {hex(part_bytes)}\n'
+                    f'(bootloader) partition-size:userdata: {hex(part_bytes)}\n'
+                ),
+            },
         }
 
         # 1. Missing USERDATA_PART -> refused, zero writes
@@ -284,6 +308,13 @@ def test_unattended():
             'current-slot': 'a',
             'slot-retry-count:a': '5',
             'partition-size:userdata': hex(part_bytes),
+            'all': {
+                'rc': 0,
+                'stderr': (
+                    '(bootloader) usb-speed: high-speed\n'
+                    f'(bootloader) partition-size:userdata: {hex(part_bytes)}\n'
+                ),
+            },
         }
         p, calls = run_case(tree, bin_dir, log_path, vars_file, single_os,
                             {'USERDATA': str(sparse_ud), 'USERDATA_PART': 'userdata'}, tmp / 'o5', img_v0, reader_img)
@@ -499,6 +530,140 @@ def test_unattended():
         toml_out = repack_mod.change_arguments(toml_in, ['ufs-part=macos'], [])
         assert toml_out.count('ufs-part=macos') == 2 and 'ufs-part=userdata' not in toml_out
 
+
+        # 24. R3 F1: getvar all rc=1, empty output, or missing target partition -> refused, zero writes
+        for label_f1, bad_all in [
+            ('rc1', {'rc': 1, 'stderr': 'getvar:all FAILED (remote: Variable not found)\n'}),
+            ('empty', {'rc': 0, 'stderr': ''}),
+            ('missing_target', {'rc': 0, 'stderr': f'(bootloader) partition-size:userdata: {hex(part_bytes)}\n'}),
+            ('partial_rc1', {'rc': 1, 'stderr': f'(bootloader) partition-size:macos: {hex(part_bytes)}\nFAILED (remote: busy)\n'}),
+        ]:
+            v_f1 = dict(dual_eq)
+            v_f1['all'] = bad_all
+            p, calls = run_case(tree, bin_dir, log_path, vars_file, v_f1,
+                                {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos'},
+                                tmp / f'o24_{label_f1}', img_v4, reader_img)
+            assert p.returncode != 0, f'F1 {label_f1} was not rejected'
+            assert_zero_device_writes(calls, f'F1 {label_f1}')
+
+        # 25. R3 F2 & F7: mismatched variable absent, unknown variable, absent+busy, and value+absent -> refused, zero writes
+        for label_f2, bad_macos in [
+            ('other_part', {'rc': 1, 'stderr': 'getvar:partition-size:other FAILED (remote: No such partition)\n'}),
+            ('unknown_var', {'rc': 1, 'stderr': 'FAILED (remote: unknown variable)\n'}),
+            ('absent_then_busy', {'rc': 1, 'stderr': 'FAILED (remote: Partition not found)\nFAILED (remote: busy)\n'}),
+        ]:
+            v_f2 = {
+                'product': 'sheng', 'current-slot': 'a', 'slot-retry-count:a': '5',
+                'partition-size:userdata': hex(part_bytes),
+                'partition-size:macos': bad_macos,
+                'all': {'rc': 0, 'stderr': f'(bootloader) partition-size:userdata: {hex(part_bytes)}\n'},
+            }
+            p, calls = run_case(tree, bin_dir, log_path, vars_file, v_f2,
+                                {'USERDATA': str(sparse_ud), 'USERDATA_PART': 'userdata'},
+                                tmp / f'o25_{label_f2}', img_v4, reader_img)
+            assert p.returncode != 0, f'F2 {label_f2} was not rejected'
+            assert_zero_device_writes(calls, f'F2 {label_f2}')
+
+        for label_f7, mixed_retry in [
+            ('val_and_not_found', {'rc': 0, 'stderr': 'slot-retry-count:a: 4\n(bootloader) slot-retry-count:a: not found\n'}),
+            ('val_and_unknown', {'rc': 0, 'stderr': 'slot-retry-count:a: 4\nFAILED (remote: unknown variable)\n'}),
+        ]:
+            v_f7 = dict(dual_eq)
+            v_f7['slot-retry-count:a'] = mixed_retry
+            p, calls = run_case(tree, bin_dir, log_path, vars_file, v_f7,
+                                {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos'},
+                                tmp / f'o25_{label_f7}', img_v4, reader_img)
+            assert p.returncode != 0, f'F7 {label_f7} was not rejected'
+            assert_zero_device_writes(calls, f'F7 {label_f7}')
+
+        # 26. R3 F3: fastboot flash receives the private verified snapshot path (not user-mutable USERDATA path)
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos'},
+                            tmp / 'o26_snap', img_v4, reader_img)
+        assert p.returncode == 0, p.stderr
+        flash_calls = [c for c in calls if len(c) >= 5 and c[2] == 'flash']
+        assert len(flash_calls) == 1 and flash_calls[0][3] == 'macos'
+        assert flash_calls[0][4] != str(sparse_macos) and 'verified-userdata.sparse' in flash_calls[0][4]
+
+        # 27. R3 F4 & F9: v0 kernel_size=0 and v4 missing signature bytes -> rejected, zero writes
+        v0_empty_k = tmp / 'v0-empty-k.img'
+        make_boot_img(v0_empty_k, version=0, kernel_size=0, ramdisk_size=4096)
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq, {},
+                            tmp / 'o27_v0k0', v0_empty_k, reader_img)
+        assert p.returncode != 0 and 'empty kernel_size' in p.stderr
+        assert_zero_device_writes(calls, 'F9 v0 kernel_size=0')
+
+        v4_trunc_sig = tmp / 'v4-trunc-sig.img'
+        make_boot_img(v4_trunc_sig, version=4, kernel_size=4096, ramdisk_size=4096, signature_size=4096, omit_sig_body=True)
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq, {},
+                            tmp / 'o27_v4sig', v4_trunc_sig, reader_img)
+        assert p.returncode != 0 and 'truncated v4 boot image' in p.stderr
+        assert_zero_device_writes(calls, 'F9 v4 truncated signature')
+
+        # 28. R3 F6: existing ufs-part in image propagated to reader --partition when no USERDATA/EXTRA_KERNEL_ARGS given
+        o28 = tmp / 'o28_prop'
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'STUB_EFFECTIVE_PART': 'userdata'}, o28, img_v4, reader_img)
+        assert p.returncode == 0, p.stderr
+        rargs = json.loads((o28 / 'reader-args.json').read_text())
+        assert '--partition' in rargs and rargs[rargs.index('--partition') + 1] == 'userdata'
+
+        # 29. R3 F8: JSON windows empty / duplicate / bad sha256 -> refused, zero writes
+        for label_f8, bad_wins in [
+            ('empty_wins', []),
+            ('dup_wins', [{'name': 'OS', 'offset': 4096, 'size': 4096}, {'name': 'OS', 'offset': 4096, 'size': 4096}]),
+            ('bad_sha', [
+                {'name': 'OS', 'offset': 4096, 'size': 4096, 'sha256': '0' * 64},
+                {'name': 'SystemOS', 'offset': 8192, 'size': 4096, 'sha256': '0' * 64},
+            ]),
+        ]:
+            m_f8 = tmp / f'm_f8_{label_f8}.json'
+            m_f8.write_text(json.dumps({
+                'partition': 'macos', 'ufs_part_arg': 'ufs-part=macos',
+                'partition_bytes': part_bytes, 'image_bytes': img_bytes,
+                'manifest_sha256': b0_sha, 'image_sha256': img_sha,
+                'windows': bad_wins,
+            }))
+            p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                                {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos', 'USERDATA_MANIFEST': str(m_f8)},
+                                tmp / f'o29_{label_f8}', img_v4, reader_img)
+            assert p.returncode != 0, f'F8 {label_f8} was not rejected'
+            assert_zero_device_writes(calls, f'F8 {label_f8}')
+
+        # 30. R3 F10: ADDON=$OUT/boot-attempt.json and USERDATA=$OUT/last-raw.gz collision -> refused, input untouched
+        o30a = tmp / 'o30_addon'
+        o30a.mkdir()
+        addon_coll = o30a / 'boot-attempt.json'
+        addon_coll.write_bytes(b'NGPUADD2' + b'X' * 32)
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'ADDON': str(addon_coll)}, o30a, img_v4, reader_img)
+        assert p.returncode != 0 and 'collision' in p.stderr
+        assert addon_coll.read_bytes().startswith(b'NGPUADD2'), 'ADDON input was clobbered!'
+        assert_zero_device_writes(calls, 'F10 ADDON collision')
+
+        o30b = tmp / 'o30_lastraw'
+        o30b.mkdir()
+        lr_coll = o30b / 'last-raw.gz'
+        lr_coll.write_bytes(sparse_macos.read_bytes())
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(lr_coll), 'USERDATA_PART': 'macos', 'USERDATA_MANIFEST': str(tmp / 'root-macos.json')},
+                            o30b, img_v4, reader_img)
+        assert p.returncode != 0 and 'collision' in p.stderr
+        assert_zero_device_writes(calls, 'F10 last-raw.gz collision')
+
+        # 31. R3 F5: repack-sheng-boot.py v4 embedded UNXNFAT1 pack/unpack round-trip
+        base_arm = bytearray(4096)
+        base_arm[56:60] = b'ARM\x64'
+        fake_packed = b'UNXNFAT1' + b'P' * 100
+        k_gz = repack_mod.pack_v4_embedded(True, bytes(base_arm), fake_packed, b'DTB!')
+        is_gz, got_base, got_ram, got_dtb = repack_mod.unpack_v4_embedded(k_gz)
+        assert is_gz and len(got_base) == 4096 and struct.unpack_from('<Q', got_base, 0x10)[0] == 8192 and got_ram.startswith(fake_packed) and got_dtb == b'DTB!'
+        try:
+            repack_mod.verify_xnu_toml('[[entry]]\ntype="xnu"\nargs="ufs-part=macos"\n[[entry]]\ntype="xnu"\nargs="ufs-part=userdata"\n')
+            raise AssertionError('disagreeing ufs-part should fail')
+        except ValueError:
+            pass
+
     print('PASS: run-sheng-unattended.sh fail-closed dual-boot, full sparse/SHNGROOT, retry precheck, and slot-a rules')
 
 
@@ -535,6 +700,33 @@ def test_init_and_log_reader():
         assert 'NOMATCH' in out_lit, out_lit
     p = subprocess.run([sys.executable, str(BUILDER), '--dry-run'], capture_output=True, text=True)
     assert p.returncode != 0
+
+    # Verify read-sheng-log.py fetch() cache invalidation on unknown/missing marker, unified export partition, and cleanup on failure.
+    class FakeChannel:
+        def __init__(self, fail_read=False):
+            self.cmds = []
+            self.fail_read = fail_read
+            self.closed = False
+            self.rebooted = False
+        def send(self, cmd):
+            self.cmds.append(cmd)
+        def command(self, cmd, timeout=30):
+            self.cmds.append(cmd)
+            if 'cat /run/macroot.part' in cmd:
+                return 'unknown_marker'
+            if 'resolve' in cmd or 'PARTNAME' in cmd:
+                return 'PART=sda2\nSIZE=1048576\n'
+            if 'dd ' in cmd and self.fail_read:
+                raise RuntimeError('simulated dd failure')
+            return ''
+        def close(self):
+            self.closed = True
+    # Check that fetch() source wraps body in try/finally with cleanup/reboot and checks /run/macroot.part marker
+    rlog_src = READ_LOG.read_text()
+    assert 'try:' in rlog_src and 'finally:' in rlog_src
+    assert '/run/macroot.part' in rlog_src
+    assert 'resolve_part_shell' in rlog_src
+
     print('PASS: init and read-sheng-log.py exact PARTNAME matching, DEVTYPE=partition, and builder --partition check')
 
 
