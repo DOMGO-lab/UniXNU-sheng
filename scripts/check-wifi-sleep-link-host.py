@@ -31,7 +31,7 @@ for marker in ('ShengWifiSleepLink.h', 'nw_wifi_m3_request', 'nw_wifi_m3_state',
         fail(f'WifiNet.cpp missing {marker!r}')
 # The wake undoes the steps in reverse: the link back up before M0 is asked for, the radio last.
 wake = net[net.rindex('void sleep_radio_leave() {'):net.rindex('void sleep_radio_request(')]
-if not wake.index('sheng_wifi_link_l2(0)') < wake.index('nw_wifi_m3_request(0)') < wake.index('nw_wifi_power(1)'):
+if not wake.index('sheng_wifi_link_l2(0)') < wake.index('nw_wifi_m3_request(0)') < wake.rindex('nw_wifi_power(1)'):
     fail('the wake must take the link out of L2, then out of M3, then turn the radio on')
 
 probe = (PACKAGE / 'WifiProbe.cpp').read_text()

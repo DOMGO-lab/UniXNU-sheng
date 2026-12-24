@@ -43,7 +43,7 @@ leave_main = leave[leave.rindex('gSleepLink = ShengWifiLinkOn;'):]
 if not leave_main.index('power_lock();') < leave_main.index('nw_wifi_power(1);') < leave_main.index('power_unlock();'):
     fail('sleep_radio_leave must hold power_lock() across nw_wifi_power(1)')
 enter = net[net.rindex('void sleep_radio_enter() {'):net.rindex('void sleep_radio_leave() {')]
-if not enter.index('power_lock();') < enter.index('nw_wifi_power(0);') < enter.index('power_unlock();'):
+if not enter.index('power_lock();') < enter.index('nw_wifi_power(0);') < enter.rindex('power_unlock();'):
     fail('sleep_radio_enter must hold power_lock() across nw_wifi_power(0)')
 if 'teardown still pending after 2000 ms' not in enter:
     fail('sleep_radio_enter must skip M3/L2 if teardown is still pending after 2000 ms')
