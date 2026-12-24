@@ -521,6 +521,50 @@ int main() {
     assert(gen2 > gen1 && suppression_active());
     assert(!clear_suppression_gen(gen1) && suppression_active());
     assert(clear_suppression_gen(gen2) && !suppression_active());
+    // Regression 8 (R3 Finding 4a): disconnect_user_locked enqueues nw_wifi_disconnect() BEFORE publishing suppression,
+    // so visible_status() sees teardown_pending=true and does NOT prematurely clear suppression.
+    disconnect_queued = false; hold_disconnect = true; physical.state = NW_STA_IDLE; gPower = true; gHwPowerOn = true;
+    uint32_t gen8 = disconnect_user();
+    assert(gen8 > gen2 && disconnect_queued && suppression_active());
+    {
+        nw_wifi_status vis{};
+        visible_status(vis);
+        assert(suppression_active()); // must NOT be cleared while teardown_pending is true
+    }
+    hold_disconnect = false; disconnect_queued = false;
+    assert(clear_suppression_gen(gen8));
+    // Regression 9 (R3 Finding 5): kPower(0) while sleep_radio_held() is true must update gPower=false
+    // WITHOUT issuing redundant nw_wifi_power(0) or nw_wifi_disconnect().
+    gPower = true; gHwPowerOn = false; sleep_held = true; physical.state = NW_STA_OFF;
+    power_calls = 0; disconnects = 0;
+    {
+        uint32_t in[6] = {0, 0, 0, 0, 0, 0};
+        apple80211req prq = {sizeof in, reinterpret_cast<user_addr_t>(in)};
+        assert(power(prq) == 0);
+        assert(!gPower && power_calls == 0 && disconnects == 0);
+    }
+    sleep_held = false;
+    // Regression 10 (R3 Finding 4b): Superseding an in-flight join (gJoinPending=true) via kAssociate
+    // must deliver a completion notification for the superseded join before queueing the new join.
+    gPower = true; gHwPowerOn = true; physical.state = NW_STA_IDLE; disconnect_queued = false; hold_disconnect = false;
+    gJoinPending = false; calls = 0;
+    {
+        apple80211req arq1 = fixture(656, 0, 0);
+        const size_t events_before = sent.size();
+        assert(associate(arq1) == 0 && gJoinPending && calls == 1);
+        // Second associate while join 1 is still pending (even with physical.state == NW_STA_IDLE):
+        physical.state = NW_STA_IDLE;
+        assert(associate(arq1) == 0 && gJoinPending && calls == 2);
+        // Superseded join 1 must have received kEvAssocDone notification!
+        int assoc_done_seen = 0;
+        for (size_t i = events_before; i < sent.size(); ++i) {
+            if (sent[i].code == kEvAssocDone) ++assoc_done_seen;
+        }
+        assert(assoc_done_seen == 1);
+        physical.state = NW_STA_UP;
+        on_connect_done(0); // join 2 completes
+        assert(!gJoinPending);
+    }
         puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise and Apple80211 status IOCTLs");
 }
 '''

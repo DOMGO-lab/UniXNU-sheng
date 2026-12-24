@@ -40,7 +40,7 @@ if not leave.rindex('nw_wifi_power(1)') < leave.index('clear_suppression_gen(gSl
     fail('the wake clears the suppression after the radio is on, then posts the power state')
 # Verify nw_wifi_power(1) runs while power_lock() is held in sleep_radio_leave
 leave_main = leave[leave.rindex('gSleepLink = ShengWifiLinkOn;'):]
-if not leave_main.index('power_lock();') < leave_main.index('nw_wifi_power(1);') < leave_main.index('power_unlock();'):
+if not leave_main.index('power_lock();') < leave_main.index('nw_wifi_power(1);') < leave_main.rindex('power_unlock();'):
     fail('sleep_radio_leave must hold power_lock() across nw_wifi_power(1)')
 enter = net[net.rindex('void sleep_radio_enter() {'):net.rindex('void sleep_radio_leave() {')]
 if not enter.index('power_lock();') < enter.index('nw_wifi_power(0);') < enter.rindex('power_unlock();'):
@@ -55,8 +55,9 @@ if '&& !expired) return EBUSY;' not in scan:
     fail('a scan must stop answering EBUSY once the disconnect suppression is older than kLinkSuppressedMaxMs')
 
 for marker in ('sheng_wifi_sleep_gate_try_recover(&gSleepGate)', 'bool sleep_radio_recover()',
-               'M3 exit timed out', 'gSleepSuppressedGen', 'gScanState', 'gPowerMtx', 'power_lock()',
-               'platform_sleep_active()'):
+               'M3 exit timed out', 'gSleepSuppressedGen', 'gScanState', 'gPowerMtx', 'ensure_power_mtx()',
+               'power_lock()', 'platform_sleep_active()', 'disconnect_user_locked(', 'disconnect_user_notify(',
+               'sleep_needs_deferred_power_on()'):
     if marker not in net:
         fail(f'WifiNet.cpp missing rework invariant {marker!r}')
 if scan.index('sleep_radio_recover()') > scan.index('if (suppression_active('):
@@ -64,4 +65,16 @@ if scan.index('sleep_radio_recover()') > scan.index('if (suppression_active('):
 probe = (PACKAGE / 'WifiProbe.cpp').read_text()
 if 'const int rc = __atomic_load_n(&gAspmReady' not in probe:
     fail('WifiProbe.cpp must guard ASPM writes with gAspmReady inside gAspmLock')
+
+if 'gPowerSubmitLock' in net:
+    fail('WifiNet.cpp must not keep fallback gPowerSubmitLock alongside gPowerMtx')
+if 'clear_suppression_any()' in net:
+    fail('WifiNet.cpp must not use unconditional clear_suppression_any()')
+if 'if (platform_sleep_active()) {' not in leave_main:
+    fail('sleep_radio_leave must check platform_sleep_active() inside power_lock() before clearing held')
+if not (enter.index('nw_wifi_m3_request(1);') < enter.rindex('power_unlock();')):
+    fail('sleep_radio_enter must submit nw_wifi_m3_request(1) under power_lock() after rechecking teardown')
+aspm_blk = probe[probe.index('if (gAspmLock) {'):probe.index('for (unsigned i = 0; i < s.count; ++i) s.saved[i]')]
+if not (aspm_blk.index('IOLockLock(gAspmLock);') < aspm_blk.index('s.aspmWasOn =') < aspm_blk.index('IOLockUnlock(gAspmLock);')):
+    fail('WifiProbe.cpp must snapshot s.aspmWasOn while holding gAspmLock')
 print('wifi sleep gate wiring: PASS')

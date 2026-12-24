@@ -1313,13 +1313,14 @@ extern "C" int sheng_wifi_link_l2(int enter) {
         s.count = sheng_pcie_cfg_save_list((uint8_t)gPcieCap, (uint8_t)gMsiCap, (cfg[gMsiCap / 4] >> 23) & 1, s.offsets,
                                            SHENG_PCIE_CFG_SAVE_MAX);
         if (!s.pmCap || !s.count) {unpark(); return -4;}
-        s.aspmWasOn = (__atomic_load_n(&gAspmEnabled, __ATOMIC_ACQUIRE) != 0u);
         if (gAspmLock) {
             IOLockLock(gAspmLock);
+            s.aspmWasOn = (__atomic_load_n(&gAspmEnabled, __ATOMIC_ACQUIRE) != 0u);
             __atomic_store_n(&gAspmReady, 0u, __ATOMIC_RELEASE);
             if (s.aspmWasOn) (void)applyWifiAspmLocked(false);
             IOLockUnlock(gAspmLock);
         } else {
+            s.aspmWasOn = (__atomic_load_n(&gAspmEnabled, __ATOMIC_ACQUIRE) != 0u);
             __atomic_store_n(&gAspmReady, 0u, __ATOMIC_RELEASE);
         }
         for (unsigned i = 0; i < s.count; ++i) s.saved[i] = gCfg[s.offsets[i] / 4];
