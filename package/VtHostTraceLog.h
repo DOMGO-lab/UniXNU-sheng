@@ -5,26 +5,28 @@
 #include <stdint.h>
 
 // Shared capacity contract with QcomIris/kernel/VtHost.cpp.
-// QcomIris exports extern "C" const uint32_t vt_host_trace_capacity (8 when QCOM_IRIS_HEAP_TABLES is set,
-// 64 otherwise). When linked against an older QcomIris without that symbol (e.g. decclose1), BootLog.c falls
-// back to VT_HOST_TRACE_CAPACITY (64 by default, or 8 when compiled with QCOM_IRIS_HEAP_TABLES).
+// New QcomIris exports extern "C" const uint32_t vt_host_trace_capacity (8 when QCOM_IRIS_HEAP_TABLES is set,
+// 64 otherwise). Legacy QcomIris (e.g. d037ff9, decclose1) does not export that symbol: in static kernel links
+// BootLogDefaults.c provides a zero-initialized weak definition, and in dynamic host links weak_import resolves
+// to NULL. In either unexported case, fall back to VT_HOST_TRACE_CAPACITY.
+#define VT_HOST_TRACE_HEAP_CAPACITY 8u
+#define VT_HOST_TRACE_MAX_CAPACITY 64u
+#define VT_HOST_TRACE_LINE_BYTES 112u
+
 #ifndef VT_HOST_TRACE_CAPACITY
 #ifdef QCOM_IRIS_HEAP_TABLES
-#define VT_HOST_TRACE_CAPACITY 8u
+#define VT_HOST_TRACE_CAPACITY VT_HOST_TRACE_HEAP_CAPACITY
 #else
-#define VT_HOST_TRACE_CAPACITY 64u
+#define VT_HOST_TRACE_CAPACITY VT_HOST_TRACE_MAX_CAPACITY
 #endif
 #endif
-
-#define VT_HOST_TRACE_LINE_BYTES 112u
-#define VT_HOST_TRACE_MAX_CAPACITY 64u
 
 static inline uint32_t vt_host_trace_effective_capacity(const uint32_t *exported_capacity) {
-  if (exported_capacity) {
-    const uint32_t c = *exported_capacity;
-    return (c > 0u && c <= VT_HOST_TRACE_MAX_CAPACITY) ? c : 0u;
+  if (!exported_capacity || *exported_capacity == 0u) {
+    return VT_HOST_TRACE_CAPACITY;
   }
-  return VT_HOST_TRACE_CAPACITY;
+  const uint32_t c = *exported_capacity;
+  return (c == VT_HOST_TRACE_HEAP_CAPACITY || c == VT_HOST_TRACE_MAX_CAPACITY) ? c : 0u;
 }
 
 static inline uint32_t vt_host_trace_oldest_index(uint32_t count, uint32_t ring_capacity) {

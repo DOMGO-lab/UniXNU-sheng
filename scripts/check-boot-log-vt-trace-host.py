@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Host ASan/UBSan check for VT-05: vt_host_trace ring capacity (8-entry, 64-entry, legacy fallback, and wrap-around)."""
+"""Host ASan/UBSan check for VT-05: vt_host_trace ring capacity, BootLogDefaults.c -Werror build, and legacy fallback."""
+import importlib.util
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -21,13 +23,22 @@ char vt_host_trace[8][VT_HOST_TRACE_LINE_BYTES];
 const uint32_t vt_host_trace_capacity = 64;
 char vt_host_trace[64][VT_HOST_TRACE_LINE_BYTES];
 #define REAL_CAP 64u
-#elif defined(TEST_LEGACY_64)
-// No vt_host_trace_capacity symbol exported (decclose1 compatibility): weak_import resolves to NULL.
+#elif defined(TEST_LEGACY_DYNAMIC_64)
+// Dynamic host link without vt_host_trace_capacity: weak_import resolves to NULL.
 extern const uint32_t vt_host_trace_capacity __attribute__((weak_import));
 char vt_host_trace[64][VT_HOST_TRACE_LINE_BYTES];
 #define REAL_CAP 64u
+#elif defined(TEST_LEGACY_STATIC_WEAK_ZERO_64)
+// Static kernel link against legacy QcomIris: BootLogDefaults.c provides a zero-initialized weak definition.
+__attribute__((weak, visibility("hidden"))) const uint32_t vt_host_trace_capacity;
+char vt_host_trace[64][VT_HOST_TRACE_LINE_BYTES];
+#define REAL_CAP 64u
+#elif defined(TEST_LEGACY_STATIC_WEAK_ZERO_HEAP_8)
+__attribute__((weak, visibility("hidden"))) const uint32_t vt_host_trace_capacity;
+char vt_host_trace[8][VT_HOST_TRACE_LINE_BYTES];
+#define REAL_CAP 8u
 #else
-#error "define TEST_CAP_8, TEST_CAP_64, or TEST_LEGACY_64"
+#error "define a valid TEST_* mode"
 #endif
 
 volatile uint32_t vt_host_trace_count = 0;
@@ -68,38 +79,78 @@ int main(void) {
   verify_dump(REAL_CAP);
   verify_dump(REAL_CAP + 1);
   verify_dump(REAL_CAP * 3 + 5);
-  // Invalid exported capacities (0 or >64) must be rejected safely.
-  const uint32_t zero_cap = 0, huge_cap = 65;
-  assert(vt_host_trace_effective_capacity(&zero_cap) == 0);
-  assert(vt_host_trace_effective_capacity(&huge_cap) == 0);
+  // Invalid non-zero exported capacities must be rejected safely.
+  const uint32_t bad_caps[] = {1u, 7u, 9u, 16u, 63u, 65u, 0xffffffffu};
+  for (size_t i = 0; i < sizeof(bad_caps) / sizeof(bad_caps[0]); ++i) {
+    assert(vt_host_trace_effective_capacity(&bad_caps[i]) == 0u);
+  }
+  // Unexported (NULL or 0 weak default) falls back to VT_HOST_TRACE_CAPACITY.
+  const uint32_t zero_cap = 0u;
+  assert(vt_host_trace_effective_capacity(NULL) == VT_HOST_TRACE_CAPACITY);
+  assert(vt_host_trace_effective_capacity(&zero_cap) == VT_HOST_TRACE_CAPACITY);
   return 0;
 }
 """
 
+
+def check_generated_bootlog_defaults(tmp: Path) -> None:
+    storage_script = ROOT.parent / 'UniXNU/scripts/build-sheng-source-storage.py'
+    if not storage_script.exists():
+        print('SKIP: UniXNU/scripts/build-sheng-source-storage.py not found')
+        return
+    sys.path.insert(0, str(storage_script.parent))
+    spec = importlib.util.spec_from_file_location('build_sheng_source_storage', storage_script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    defaults_src = mod.weak_defaults(ROOT / 'package/BootLog.c')
+    vt_lines = [line for line in defaults_src.splitlines() if 'vt_host_trace' in line]
+    assert len(vt_lines) == 3, f'unexpected vt_host_trace defaults: {vt_lines}'
+    for line in defaults_src.splitlines():
+        if line.startswith('__attribute__((weak') and line.endswith(';'):
+            assert '[]' not in line, f'incomplete tentative array in BootLogDefaults.c: {line}'
+    vt_defaults_c = tmp / 'VtBootLogDefaults.c'
+    vt_defaults_c.write_text('#include "VtHostTraceLog.h"\n' + '\n'.join(vt_lines) + '\n')
+    for extra in ([], ['-DQCOM_IRIS_HEAP_TABLES']):
+        cmd = [
+            'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wtentative-definition-array',
+            '-fsyntax-only', '-I', str(ROOT / 'package'), *extra, str(vt_defaults_c),
+        ]
+        subprocess.run(cmd, check=True, timeout=60)
+    print('PASS: generated BootLogDefaults.c vt_host_trace -Werror compile check (default + QCOM_IRIS_HEAP_TABLES)')
+
+
 def main():
+    modes = [
+        ('TEST_CAP_8', []),
+        ('TEST_CAP_64', []),
+        ('TEST_LEGACY_DYNAMIC_64', ['-Wl,-undefined,dynamic_lookup']),
+        ('TEST_LEGACY_STATIC_WEAK_ZERO_64', []),
+        ('TEST_LEGACY_STATIC_WEAK_ZERO_HEAP_8', ['-DQCOM_IRIS_HEAP_TABLES']),
+    ]
     with tempfile.TemporaryDirectory(prefix='vt05-host-') as td:
         tmp = Path(td)
         src = tmp / 'harness.c'
         src.write_text(HARNESS)
-        for mode in ('TEST_CAP_8', 'TEST_CAP_64', 'TEST_LEGACY_64'):
+        for mode, extra in modes:
             exe = tmp / mode
             cmd = [
                 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
                 '-fsanitize=address,undefined', '-g',
                 '-I', str(ROOT / 'package'),
-                f'-D{mode}', str(src), '-o', str(exe),
+                f'-D{mode}', *extra, str(src), '-o', str(exe),
             ]
-            if mode == 'TEST_LEGACY_64':
-                cmd += ['-Wl,-undefined,dynamic_lookup']
             subprocess.run(cmd, check=True, timeout=60)
             subprocess.run([str(exe)], check=True, timeout=20)
             print('PASS:', mode)
-    # Also verify BootLog.c references VtHostTraceLog.h and no hardcoded vt_host_trace[64] or % 64 remains.
+        check_generated_bootlog_defaults(tmp)
+
     bootlog = (ROOT / 'package/BootLog.c').read_text()
     assert 'vt_host_trace[64]' not in bootlog, 'hardcoded vt_host_trace[64] still in BootLog.c'
+    assert 'vt_host_trace[][VT_HOST_TRACE_LINE_BYTES]' not in bootlog, 'incomplete array breaks BootLogDefaults.c'
     assert 'vt_host_trace[i % 64]' not in bootlog, 'hardcoded % 64 still in BootLog.c'
     assert 'vt_host_trace_effective_capacity' in bootlog
-    print('PASS: VT-05 vt_host_trace ring capacity (8, 64, legacy fallback, wrap-around, BootLog.c check)')
+    print('PASS: VT-05 vt_host_trace ring capacity (8, 64, static/dynamic legacy fallback, BootLogDefaults.c -Werror)')
+
 
 if __name__ == '__main__':
     main()

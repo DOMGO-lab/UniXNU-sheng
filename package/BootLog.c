@@ -421,7 +421,7 @@ extern volatile uint32_t vt_host_sessions __attribute__((weak_import)), vt_host_
     vt_host_frames_out __attribute__((weak_import)), vt_host_frames_dropped __attribute__((weak_import)),
     vt_host_errors __attribute__((weak_import)), vt_host_error_stage __attribute__((weak_import));
 extern volatile int32_t vt_host_error_value __attribute__((weak_import));
-extern char vt_host_trace[][VT_HOST_TRACE_LINE_BYTES] __attribute__((weak_import));
+extern char vt_host_trace[VT_HOST_TRACE_MAX_CAPACITY][VT_HOST_TRACE_LINE_BYTES] __attribute__((weak_import));
 extern volatile uint32_t vt_host_trace_count __attribute__((weak_import));
 extern const uint32_t vt_host_trace_capacity __attribute__((weak_import));
 extern volatile uint32_t iris_media_stats[14] __attribute__((weak_import));
