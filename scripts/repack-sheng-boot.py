@@ -45,29 +45,32 @@ def verify_xnu_toml(text, added=(), removed=()):
         for rem in removed:
             if any(t.split('=', 1)[0] == rem for t in tokens):
                 raise ValueError(f'repacked XNU entry still contains removed arg {rem!r}')
-        entry_parts = []
-        for field_name in ('args', 'confirm_args'):
-            field_val = entry.get(field_name)
-            if field_val is None:
-                continue
-            if isinstance(field_val, str):
-                arg_strings = [field_val]
-            elif field_name == 'confirm_args' and isinstance(field_val, list):
-                if not all(isinstance(item, str) for item in field_val):
-                    raise ValueError('XNU entry confirm_args list must contain only strings')
-                arg_strings = field_val
-            else:
-                raise ValueError(f'XNU entry {field_name} has unsupported type {type(field_val).__name__}')
-            for arg_str in arg_strings:
-                for t in arg_str.split():
-                    k, sep, v = t.partition('=')
-                    if k == 'ufs-part':
-                        if not sep or v not in VALID_UFS_PARTS:
-                            raise ValueError(f'XNU entry {field_name} has invalid ufs-part={v!r}')
-                        entry_parts.append(v)
-        if len(set(entry_parts)) > 1:
-            raise ValueError(f'XNU entry has conflicting ufs-part values: {entry_parts}')
-        seen_parts.add(entry_parts[0] if entry_parts else None)
+        base_val = entry.get('args', '')
+        if not isinstance(base_val, str):
+            raise ValueError(f'XNU entry args has unsupported type {type(base_val).__name__}')
+        cargs_val = entry.get('confirm_args')
+        if cargs_val is None:
+            confirm_opts = []
+        elif isinstance(cargs_val, str):
+            confirm_opts = [cargs_val]
+        elif isinstance(cargs_val, list):
+            if not all(isinstance(item, str) for item in cargs_val):
+                raise ValueError('XNU entry confirm_args list must contain only strings')
+            confirm_opts = cargs_val
+        else:
+            raise ValueError(f'XNU entry confirm_args has unsupported type {type(cargs_val).__name__}')
+        boot_paths = [base_val + ' ' + opt for opt in confirm_opts] if confirm_opts else [base_val]
+        for path_args in boot_paths:
+            path_parts = []
+            for t in path_args.split():
+                k, sep, v = t.partition('=')
+                if k == 'ufs-part':
+                    if not sep or v not in VALID_UFS_PARTS:
+                        raise ValueError(f'XNU entry has invalid ufs-part={v!r}')
+                    path_parts.append(v)
+            if len(set(path_parts)) > 1:
+                raise ValueError(f'XNU entry has conflicting ufs-part values: {path_parts}')
+            seen_parts.add(path_parts[0] if path_parts else None)
     if len(seen_parts) > 1:
         raise ValueError(f'XNU entries disagree on ufs-part: {sorted(str(p) for p in seen_parts)}')
     return next(iter(seen_parts))
@@ -115,48 +118,59 @@ def parse_unxnfat1_bounds(blob, start):
         return None
     if raw_size == 0 or (raw_size % 512) != 0 or raw_size > (1024 ** 3):
         return None
-    if chunk_size == 0 or (chunk_size % 512) != 0 or count == 0:
+    # Match locked BootShim & UniXNU ramdisk codec: fixed 1 MiB chunks, max 1024 chunks, >= 8-byte compressed chunks.
+    if chunk_size != MIB or count == 0 or count > 1024:
         return None
     if count != (raw_size + chunk_size - 1) // chunk_size:
         return None
     table_end = UNXNFAT_HEADER.size + count * UNXNFAT_ENTRY.size
     if table_end > rem:
         return None
-    payload_end = table_end
+    last_off, last_clen = UNXNFAT_ENTRY.unpack_from(
+        blob, start + UNXNFAT_HEADER.size + (count - 1) * UNXNFAT_ENTRY.size)
+    if last_off < table_end or last_clen < 8 or last_off + last_clen > rem:
+        return None
+    last_end = last_off + last_clen
     for i in range(count):
         off, clen = UNXNFAT_ENTRY.unpack_from(blob, start + UNXNFAT_HEADER.size + i * UNXNFAT_ENTRY.size)
-        if off < table_end or clen == 0 or off + clen > rem:
+        if off < table_end or clen < 8 or off + clen > last_end:
             return None
-        if off + clen > payload_end:
-            payload_end = off + clen
-    return payload_end
+    return last_end
+
+
+def split_v4_kernel(kernel_blob):
+    """Decompress if gzipped and return (gzipped, combined, trailing_dtb)."""
+    if kernel_blob[:2] == b'\x1f\x8b':
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        combined = decomp.decompress(kernel_blob) + decomp.flush()
+        if not decomp.eof:
+            raise ValueError('v4 embedded kernel gzip stream is truncated')
+        return True, combined, decomp.unused_data
+    if len(kernel_blob) >= 64 and kernel_blob[56:60] == b'ARM\x64':
+        img_size = struct.unpack_from('<Q', kernel_blob, 0x10)[0]
+        if 64 <= img_size <= len(kernel_blob):
+            return False, kernel_blob[:img_size], kernel_blob[img_size:]
+    return False, kernel_blob, b''
+
+
+def kernel_has_embedded_unxnfat1(kernel_blob):
+    """Return True if kernel_blob contains a valid UNXNFAT1 payload at BootShim's fixed offset 0x300150."""
+    try:
+        _, combined, _ = split_v4_kernel(kernel_blob)
+    except (ValueError, zlib.error):
+        return False
+    return (len(combined) > BOOTSHIM_PAYLOAD_OFFSET and
+            parse_unxnfat1_bounds(combined, BOOTSHIM_PAYLOAD_OFFSET) is not None)
 
 
 def unpack_v4_embedded(kernel_blob):
     """Split a v4 kernel blob into (gzipped, base_combined, embedded_ramdisk, trailing_dtb)."""
-    if kernel_blob[:2] == b'\x1f\x8b':
-        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        combined = decomp.decompress(kernel_blob) + decomp.flush()
-        dtb = decomp.unused_data
-        gzipped = True
-    else:
-        gzipped = False
-        if len(kernel_blob) >= 64 and kernel_blob[56:60] == b'ARM\x64':
-            img_size = struct.unpack_from('<Q', kernel_blob, 0x10)[0]
-            if 64 <= img_size <= len(kernel_blob):
-                combined = kernel_blob[:img_size]
-                dtb = kernel_blob[img_size:]
-            else:
-                combined = kernel_blob
-                dtb = b''
-        else:
-            combined = kernel_blob
-            dtb = b''
-    # Verify ARM64 Image header image_size matches the combined blob length when present.
-    if len(combined) >= 60 and combined[56:60] == b'ARM\x64':
-        arm64_img_size = struct.unpack_from('<Q', combined, 0x10)[0]
-        if arm64_img_size != len(combined):
-            raise ValueError(f'v4 embedded kernel ARM64 image_size ({arm64_img_size}) != combined size ({len(combined)})')
+    gzipped, combined, dtb = split_v4_kernel(kernel_blob)
+    if len(combined) < 64 or combined[56:60] != b'ARM\x64':
+        raise ValueError('v4 embedded kernel is missing required ARM64 Image header magic')
+    arm64_img_size = struct.unpack_from('<Q', combined, 0x10)[0]
+    if arm64_img_size != len(combined):
+        raise ValueError(f'v4 embedded kernel ARM64 image_size ({arm64_img_size}) != combined size ({len(combined)})')
     # Collect ALL structurally valid UNXNFAT1 payloads (regardless of trailing length) so a dual-payload
     # image cannot hide a first payload that BootShim would load while rewriting a second trailing one.
     valid_payloads = []
@@ -174,9 +188,12 @@ def unpack_v4_embedded(kernel_blob):
     idx, plen = valid_payloads[0]
     if idx != BOOTSHIM_PAYLOAD_OFFSET:
         raise ValueError(f'v4 embedded UNXNFAT1 payload at unexpected offset {idx:#x} (expected BootShim payload offset {BOOTSHIM_PAYLOAD_OFFSET:#x})')
+    expected_img_size = BOOTSHIM_PAYLOAD_OFFSET + ((plen + V4_PAGE - 1) // V4_PAGE * V4_PAGE)
+    if arm64_img_size != expected_img_size:
+        raise ValueError(f'v4 embedded kernel ARM64 image_size ({arm64_img_size:#x}) != expected padded payload end ({expected_img_size:#x})')
     tail = combined[idx + plen:]
-    if len(tail) >= V4_PAGE or any(tail):
-        raise ValueError(f'v4 embedded UNXNFAT1 payload has invalid trailing data ({len(tail)} bytes)')
+    if any(tail):
+        raise ValueError(f'v4 embedded UNXNFAT1 payload has non-zero trailing padding ({len(tail)} bytes)')
     return gzipped, combined[:idx], combined[idx:idx + plen], dtb
 
 
@@ -184,11 +201,12 @@ def pack_v4_embedded(gzipped, base_combined, ramdisk_bytes, dtb):
     """Re-embed a UNXNFAT1 packed ramdisk into the v4 kernel blob, updating ARM64 image_size."""
     if ramdisk_bytes[:8] != b'UNXNFAT1':
         raise ValueError('v4 embedded ramdisk requires a UNXNFAT1 packed payload')
+    if len(base_combined) != BOOTSHIM_PAYLOAD_OFFSET or base_combined[56:60] != b'ARM\x64':
+        raise ValueError('v4 embedded kernel base must be a 0x300150-byte ARM64 BootShim+FD image')
     pad = (-len(ramdisk_bytes)) & 0xfff
     padded = ramdisk_bytes + (b'\x00' * pad)
     combined_buf = bytearray(base_combined + padded)
-    if len(combined_buf) >= 60 and combined_buf[56:60] == b'ARM\x64':
-        struct.pack_into('<Q', combined_buf, 0x10, len(combined_buf))
+    struct.pack_into('<Q', combined_buf, 0x10, len(combined_buf))
     combined = bytes(combined_buf)
     return (gzip.compress(combined, mtime=0) if gzipped else combined) + dtb
 
@@ -252,6 +270,8 @@ def main():
             embedded_v4 = True
             v4_meta = (gzipped, base_combined, dtb)
         else:
+            if kernel_has_embedded_unxnfat1(kernel):
+                parser.error('refusing hybrid v4 boot image with both standalone ramdisk and embedded BootShim UNXNFAT1 payload')
             raw_ramdisk = blob[ramdisk_at:ramdisk_at + ramdisk_size]
     elif hdr_ver == 0:
         kernel_size, _, ramdisk_size, _, second_size, _, _, page, version, _ = struct.unpack_from('<10I', blob, 8)
@@ -416,11 +436,16 @@ def main():
         fk_sz, fr_sz, _, fhdr_sz = struct.unpack_from('<4I', final_blob, 8)
         if fhdr_sz != V4_HEADER_SIZE or fk_sz == 0:
             parser.error('post-write verification failed: invalid v4 header')
-        if embedded_v4:
-            if fr_sz != 0:
-                parser.error('post-write verification failed: expected empty standalone ramdisk for embedded v4')
-            _, _, final_raw_rd, _ = unpack_v4_embedded(final_blob[page:page + fk_sz])
+        final_kernel = final_blob[page:page + fk_sz]
+        if fr_sz == 0:
+            if not embedded_v4:
+                parser.error('post-write verification failed: unexpected empty standalone ramdisk')
+            _, _, final_raw_rd, _ = unpack_v4_embedded(final_kernel)
         else:
+            if embedded_v4:
+                parser.error('post-write verification failed: expected empty standalone ramdisk for embedded v4')
+            if kernel_has_embedded_unxnfat1(final_kernel):
+                parser.error('post-write verification failed: output is a hybrid v4 image')
             fr_at = page + align(fk_sz)
             final_raw_rd = final_blob[fr_at:fr_at + fr_sz]
     else:

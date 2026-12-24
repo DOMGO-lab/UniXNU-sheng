@@ -370,7 +370,7 @@ def check_no_output_collision(input_paths, out_dir):
         inp_st = inp_res.stat() if inp_res.exists() else None
         for out_f in out_files:
             out_res = out_f.resolve()
-            if inp_res == out_res:
+            if inp_res == out_res or (sys.platform == 'darwin' and str(inp_res).lower() == str(out_res).lower()):
                 sys.exit(f'refusing path collision between input {inp_res} and runner output {out_res}')
             if inp_st is not None and out_res.exists():
                 out_st = out_res.stat()

@@ -724,6 +724,31 @@ def test_unattended():
             raise AssertionError('invalid array confirm_args ufs-part should fail')
         except ValueError as exc:
             assert 'invalid ufs-part' in str(exc), exc
+        # R6 Important 1: missing ARM64 magic, wrong image_size within page pad (0x301000 vs 0x301150), and bad chunk size rejected
+        nomagic_buf = bytearray(bytes(base_real) + real_packed)
+        nomagic_buf += b'\x00' * ((-len(nomagic_buf)) & 0xfff)
+        nomagic_buf[56:60] = b'NOPE'
+        try:
+            repack_mod.unpack_v4_embedded(bytes(nomagic_buf))
+            raise AssertionError('missing ARM64 magic must fail')
+        except ValueError as exc:
+            assert 'ARM64 Image header magic' in str(exc), exc
+        short_pad_buf = bytearray(bytes(base_real) + real_packed)
+        short_pad_buf += b'\x00' * ((-len(short_pad_buf)) & 0xfff)
+        struct.pack_into('<Q', short_pad_buf, 0x10, 0x301000)
+        try:
+            repack_mod.unpack_v4_embedded(bytes(short_pad_buf))
+            raise AssertionError('wrong ARM64 image_size 0x301000 must fail')
+        except ValueError as exc:
+            assert 'expected padded payload end' in str(exc), exc
+        bad_chunk_hdr = struct.pack('<8sQII', b'UNXNFAT1', 4096, 4096, 1) + struct.pack('<II', 32, 16) + (b'A' * 16)
+        assert repack_mod.parse_unxnfat1_bounds(bad_chunk_hdr, 0) is None
+        # R6 Important 2: mixed default (None) and explicit ufs-part across confirm_args options must fail
+        try:
+            repack_mod.verify_xnu_toml('[[entry]]\ntype="xnu"\nargs="debug=0x144"\nconfirm="Continue?"\nconfirm_titles=["Default","Use userdata"]\nconfirm_args=["data-reset=1","ufs-part=userdata"]\n')
+            raise AssertionError('mixed None and explicit ufs-part across confirm_args options must fail')
+        except ValueError as exc:
+            assert 'disagree on ufs-part' in str(exc), exc
 
         # 32. R4 Blocker 2: getvar_status absent branch rejects generic Variable not found, unbound FAILED,
         # abnormal rc=2, and contradictory partition-type:macos in getvar all -> ZERO device writes
@@ -832,6 +857,55 @@ def test_unattended():
         out_blob = zero_sig_out.read_bytes()
         assert struct.unpack_from('<I', out_blob, 1580)[0] == 4096
         assert not any(out_blob[-4096:])
+
+        # R6 Blocker: hybrid v4 image with BOTH standalone ramdisk AND embedded BootShim UNXNFAT1 at 0x300150 rejected
+        hyb_k = repack_mod.pack_v4_embedded(True, bytes(base_real), real_packed, b'DTB!')
+        hyb_k_pad = hyb_k + (b'\x00' * ((-len(hyb_k)) & 0xfff))
+        hyb_hdr = bytearray(4096)
+        hyb_hdr[0:8] = b'ANDROID!'
+        struct.pack_into('<4I', hyb_hdr, 8, len(hyb_k), len(fat_bytes), 0, 1584)
+        struct.pack_into('<I', hyb_hdr, 40, 4)
+        struct.pack_into('<I', hyb_hdr, 1580, 4096)
+        hyb_v4 = tmp / 'hybrid-v4.img'
+        hyb_v4.write_bytes(bytes(hyb_hdr) + hyb_k_pad + fat_bytes + (b'\x00' * 4096))
+        p_hyb = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-sheng-boot.py'),
+                                str(hyb_v4), str(tmp / 'hybrid-out.img'), '--kernel-arg', 'ufs-part=macos'],
+                               capture_output=True, text=True)
+        assert p_hyb.returncode != 0 and 'hybrid v4' in p_hyb.stderr, p_hyb.stderr
+
+        # R6 Minor 2: real end-to-end embedded v4 (real UNXNFAT1 codec -> 0x300150 -> gzip+DTB -> empty ramdisk -> 4096 zero sig)
+        core_path = (ROOT / '..' / 'UniXNU').resolve()
+        if (core_path / 'scripts' / 'unixnu' / 'ramdisk.py').is_file():
+            sys.path.insert(0, str(core_path / 'scripts'))
+            from unixnu import ramdisk as _real_codec
+            uefi_root = (ROOT / '..' / 'uefi-sheng').resolve()
+            have_tiano = False
+            try:
+                _real_codec.compressor(core_path, uefi_root)
+                have_tiano = True
+            except FileNotFoundError:
+                pass
+            if have_tiano:
+                real_packed_fat = tmp / 'esp-packed.unxnfat1'
+                _real_codec.encode(fat_img, real_packed_fat, core_path, uefi_root)
+                emb_k = repack_mod.pack_v4_embedded(True, bytes(base_real), real_packed_fat.read_bytes(), b'DTB_REAL!')
+                emb_k_pad = emb_k + (b'\x00' * ((-len(emb_k)) & 0xfff))
+                emb_hdr = bytearray(4096)
+                emb_hdr[0:8] = b'ANDROID!'
+                struct.pack_into('<4I', emb_hdr, 8, len(emb_k), 0, 0, 1584)
+                struct.pack_into('<I', emb_hdr, 40, 4)
+                struct.pack_into('<I', emb_hdr, 1580, 4096)
+                emb_v4 = tmp / 'real-emb-v4.img'
+                emb_v4.write_bytes(bytes(emb_hdr) + emb_k_pad + (b'\x00' * 4096))
+                emb_out = tmp / 'real-emb-out.img'
+                emb_eff = tmp / 'real-emb-eff.txt'
+                p_emb = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-sheng-boot.py'),
+                                        str(emb_v4), str(emb_out),
+                                        '--kernel-arg', 'ufs-part=macos',
+                                        '--write-effective-part', str(emb_eff)],
+                                       capture_output=True, text=True)
+                assert p_emb.returncode == 0, p_emb.stderr
+                assert emb_eff.read_text().strip() == 'macos', emb_eff.read_text()
 
         # 38. R5 Important 2: existing colliding CAMERA_FRAME rejected, non-existent colliding CAMERA_FRAME rejected,
         # and non-existent non-colliding CAMERA_FRAME succeeds without FileNotFoundError
