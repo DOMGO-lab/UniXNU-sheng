@@ -109,6 +109,12 @@ typedef struct {
     uint32_t fcc_sets;
     int32_t fcc_result;
     uint8_t temp_get_late;
+    /* B6-2: bounded late-GET drain so a truly lost reply cannot loop forever. */
+    uint8_t thermal_get_drained_in_flight, fcc_get_drained_in_flight, temp_get_drained_in_flight;
+    /* M6-2: prevent double-counting late_pending when mark_ambiguous precedes timeout. */
+    uint8_t thermal_in_flight_ambig, fcc_in_flight_ambig;
+    /* I6-1: versioned BmSmartChg readback so stale pre-enable zeros never satisfy clear verification. */
+    uint32_t smart_chg_ver, smart_chg_get_ver;
 } ShengBattmgr;
 
 /* What a power source shows. Temperatures are hundredths of a degree Celsius, as the firmware reports them. The charge comes from the

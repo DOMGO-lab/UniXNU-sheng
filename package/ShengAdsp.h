@@ -45,6 +45,11 @@ int sheng_adsp_cancel_other_tags(ShengAdspChannel *channel, uint64_t keep_tag,
                                  uint64_t current_req_id, int *current_cancelled_out);
 /* Cancels every queued/sending message on the channel (I4-5 / M4-1 reclaim). */
 int sheng_adsp_cancel_all(ShengAdspChannel *channel);
+/* I6-4: cancels one specific req_id; returns SHENG_ADSP_CANCEL_NONE / REMOVED / IN_FLIGHT. */
+int sheng_adsp_cancel_req_id(ShengAdspChannel *channel, uint64_t req_id);
+/* I6-3: registers an optional atomic pm_desired word checked at GLINK submit boundary. */
+void sheng_adsp_set_tag_guard(ShengAdspChannel *channel, const volatile uint64_t *pm_desired_ptr,
+                              uint64_t normal_tag);
 
 #ifdef __cplusplus
 }

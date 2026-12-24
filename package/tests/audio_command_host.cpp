@@ -23,10 +23,13 @@ static void clock_interval_to_deadline(uint32_t ms, int, uint64_t *deadline) { *
 static void IOLockSleepDeadline(void *, void *, uint64_t deadline, int) { clockMs = deadline; }
 static struct {
     void *lock, *ringLock, *channel;
-    struct RingSlot { uint32_t length; uint8_t data[kMessage]; };
+    struct RingSlot { uint32_t length; uint32_t gen; uint8_t data[kMessage]; };
     RingSlot ringStorage[kRing];
     RingSlot *ring;
     uint32_t ringHead, ringCount, token, handle, rxRejected, rxOverflow, serving;
+    volatile uint32_t up;
+    uint32_t channelGen;
+    uint64_t sessionEpoch;
     struct {uint32_t endpoint;} playback, capture;
 } gAudio;
 static int32_t native_audio_stats[16], native_mic_stats[16], native_audio_passed;
@@ -38,11 +41,17 @@ static unsigned sendCount;
 static int failedStage;
 static void IOSleep(unsigned ms) { clockMs += ms; }
 static void fail(int stage) { failedStage = stage; }
-static int sheng_adsp_send(void *, const void *, uint32_t);
+static uint64_t mockEpoch;
+static uint64_t sheng_adsp_channel_epoch(void *);
+static int sheng_adsp_send_epoch(void *, const void *, uint32_t, uint64_t);
 static void handle(const ArAnswer &a) { handled.push_back(a.opcode); }
 #include "audio-command-production.inc"
 
-static int sheng_adsp_send(void *, const void *data, uint32_t size) {
+static uint64_t sheng_adsp_channel_epoch(void *) {
+    return __atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE) ? mockEpoch : 0u;
+}
+static int sheng_adsp_send_epoch(void *, const void *data, uint32_t size, uint64_t epoch) {
+    if (epoch == 0u || !__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE) || epoch != mockEpoch) return -3;
     const auto *bytes = static_cast<const uint8_t *>(data);
     ++sendCount;
     sent.assign(bytes, bytes + size);
@@ -56,6 +65,9 @@ static void reset() {
     std::memset(native_mic_stats, 0, sizeof native_mic_stats);
     native_audio_passed = 0; clockMs = 0; sendResult = 0; sendCount = 0; failedStage = 0;
     replies.clear(); handled.clear(); sent.clear();
+    gAudio.up = 1u;
+    mockEpoch = 1u;
+    gAudio.sessionEpoch = 0u;
     gAudio.playback.endpoint=AR_IID_PLAY_SHMEM; gAudio.capture.endpoint=AR_IID_CAP_SHMEM;
 }
 static void put32(std::vector<uint8_t> &b, size_t at, uint32_t v) {
@@ -233,5 +245,23 @@ int main() {
     std::vector<uint8_t> malformed(GPR_HEADER_BYTES, 0);
     dspReceive(nullptr, malformed.data(), (uint32_t)malformed.size());
     CHECK(!nextAnswer(answer, 10) && clockMs <= 15);
+    /* B6-3 & I6-7: reject send on down, zero epoch, and stale sessionEpoch after reconnect. */
+    {
+        reset();
+        /* Link down -> rejected */
+        gAudio.up = 0u;
+        CHECK(!send(b.data(), (uint32_t)b.size()) && sendCount == 0u);
+        /* Link up but epoch == 0 -> rejected */
+        gAudio.up = 1u;
+        mockEpoch = 0u;
+        CHECK(!send(b.data(), (uint32_t)b.size()) && sendCount == 0u);
+        /* Stale sessionEpoch (1) after reconnect to epoch (2) -> rejected! */
+        mockEpoch = 2u;
+        gAudio.sessionEpoch = 1u;
+        CHECK(!send(b.data(), (uint32_t)b.size()) && sendCount == 0u);
+        /* Matching sessionEpoch (2) -> accepted! */
+        gAudio.sessionEpoch = 2u;
+        CHECK(send(b.data(), (uint32_t)b.size()) && sendCount == 1u);
+    }
     std::printf("PASS audio command: %u checks\n", checks);
 }

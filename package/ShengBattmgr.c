@@ -234,7 +234,10 @@ void sheng_battmgr_force_thermal_release(ShengBattmgr *b)
 void sheng_battmgr_clear_charge_limit_fault(ShengBattmgr *b)
 {
     if (!b) return;
-    b->charge_limit_faulted = 0u;
+    b->charge_limit_faulted = 0;
+    /* I6-1: stale cached BmSmartChg==0 must never satisfy verification after a clear fault. */
+    b->smart_chg_ver++;
+    b->valid &= ~(UINT64_C(1) << BmSmartChg);
 }
 
 void sheng_battmgr_force_clear_smart_chg(ShengBattmgr *b, uint8_t saved_mode)
@@ -250,19 +253,23 @@ void sheng_battmgr_force_clear_smart_chg(ShengBattmgr *b, uint8_t saved_mode)
     b->suspend_acked = -1;
     b->suspend_tries = 0;
     b->suspend_verify_pending = 0;
+    /* I6-1: force fresh BmSmartChg readback after reconnect/recovery clear. */
+    b->smart_chg_ver++;
+    b->valid &= ~(UINT64_C(1) << BmSmartChg);
 }
 
 void sheng_battmgr_mark_in_flight_ambiguous(ShengBattmgr *b)
 {
     if (!b) return;
-    /* B5-3: MsgSending cancel hit an in-flight request whose wire outcome is unknown. */
     if (b->thermal_in_flight >= 0) {
+        if (!b->thermal_in_flight_ambig && b->thermal_late_pending < 255u) b->thermal_late_pending++;
+        b->thermal_in_flight_ambig = 1u;
         b->thermal_set_ambiguous = 1u;
-        if (b->thermal_late_pending < 255u) b->thermal_late_pending++;
     }
     if (b->fcc_in_flight != 0u) {
+        if (!b->fcc_in_flight_ambig && b->fcc_late_pending < 255u) b->fcc_late_pending++;
+        b->fcc_in_flight_ambig = 1u;
         b->fcc_set_ambiguous = 1u;
-        if (b->fcc_late_pending < 255u) b->fcc_late_pending++;
     }
 }
 
@@ -417,6 +424,8 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         put32(out + 12, 0);
         put32(out + 16, SHENG_BATTMGR_SMART_CHG);
         put32(out + 20, val);
+        b->smart_chg_ver++;
+        b->valid &= ~(UINT64_C(1) << BmSmartChg);
         b->suspend_in_flight = b->suspend_wanted;
         b->suspend_in_flight_val = val;
         b->suspend_acked = -1;  /* after a timeout the firmware may still have applied this write */
@@ -447,6 +456,7 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         put32(out + 16, SHENG_BATTMGR_PROP_THERMAL_LEVEL);
         put32(out + 20, (uint32_t)b->thermal_wanted);
         b->thermal_in_flight = b->thermal_wanted;
+        b->thermal_in_flight_ambig = 0u;
         b->thermal_in_flight_gen = b->thermal_req_gen;
         b->thermal_acked = -1;
         b->thermal_tries++;
@@ -458,6 +468,7 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         put32(out + 16, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
         put32(out + 20, b->fcc_wanted);
         b->fcc_in_flight = b->fcc_wanted;
+        b->fcc_in_flight_ambig = 0u;
         b->fcc_in_flight_gen = b->fcc_req_gen;
         b->fcc_acked = 0u;
         b->fcc_tries++;
@@ -478,6 +489,7 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
     put32(out + 12, 0);
     put32(out + 16, kFields[b->cursor].property);
     put32(out + 20, 0);
+    if (b->cursor == BmSmartChg) b->smart_chg_get_ver = b->smart_chg_ver;
     b->in_flight = 1;
     return SHENG_BATTMGR_REQUEST_BYTES;
 }
@@ -517,6 +529,8 @@ static void smart_chg_fallback_clear(ShengBattmgr *b)
 
 static void smart_chg_give_up_clear(ShengBattmgr *b)
 {
+    b->smart_chg_ver++;
+    b->valid &= ~(UINT64_C(1) << BmSmartChg);
     b->charge_limit_faulted = 1;
     b->suspend_verify_pending = 0;
     b->suspend_wanted = -1;
@@ -674,21 +688,26 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
         b->thermal_verify_in_flight = 0;
         b->thermal_result = -60;
         b->timeouts++;
-        if (b->thermal_get_late < 255u) b->thermal_get_late++;
+        /* B6-2: if we already drained a reply during this GET, the prior reply was truly lost; do not loop! */
+        if (b->thermal_get_drained_in_flight) b->thermal_get_drained_in_flight = 0u;
+        else if (b->thermal_get_late < 255u) b->thermal_get_late++;
         return;
     }
     if (b->fcc_verify_in_flight) {
         b->fcc_verify_in_flight = 0;
         b->fcc_result = -60;
         b->timeouts++;
-        if (b->fcc_get_late < 255u) b->fcc_get_late++;
+        if (b->fcc_get_drained_in_flight) b->fcc_get_drained_in_flight = 0u;
+        else if (b->fcc_get_late < 255u) b->fcc_get_late++;
         return;
     }
     if (b->thermal_in_flight >= 0) {
         b->thermal_in_flight = -1;
         b->thermal_result = -60;
         b->timeouts++;
-        if (b->thermal_late_pending < 255u) b->thermal_late_pending++;
+        /* M6-2: do not double-count if mark_in_flight_ambiguous already accounted for this request. */
+        if (!b->thermal_in_flight_ambig && b->thermal_late_pending < 255u) b->thermal_late_pending++;
+        b->thermal_in_flight_ambig = 0u;
         b->thermal_set_ambiguous = 1u;
         return;
     }
@@ -696,15 +715,25 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
         b->fcc_in_flight = 0u;
         b->fcc_result = -60;
         b->timeouts++;
-        if (b->fcc_late_pending < 255u) b->fcc_late_pending++;
+        if (!b->fcc_in_flight_ambig && b->fcc_late_pending < 255u) b->fcc_late_pending++;
+        b->fcc_in_flight_ambig = 0u;
         b->fcc_set_ambiguous = 1u;
         return;
     }
     if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return;}
     if (b->cursor == NO_CYCLE || !b->in_flight) return;
-    if (b->cursor == BmThermalLevel && b->thermal_get_late < 255u) b->thermal_get_late++;
-    if (b->cursor == BmChargeCurrent && b->fcc_get_late < 255u) b->fcc_get_late++;
-    if (b->cursor == BmTemperature && b->temp_get_late < 255u) b->temp_get_late++;
+    if (b->cursor == BmThermalLevel) {
+        if (b->thermal_get_drained_in_flight) b->thermal_get_drained_in_flight = 0u;
+        else if (b->thermal_get_late < 255u) b->thermal_get_late++;
+    }
+    if (b->cursor == BmChargeCurrent) {
+        if (b->fcc_get_drained_in_flight) b->fcc_get_drained_in_flight = 0u;
+        else if (b->fcc_get_late < 255u) b->fcc_get_late++;
+    }
+    if (b->cursor == BmTemperature) {
+        if (b->temp_get_drained_in_flight) b->temp_get_drained_in_flight = 0u;
+        else if (b->temp_get_late < 255u) b->temp_get_late++;
+    }
     b->timeouts++;
     b->last_timeout = b->cursor;
     b->valid &= ~(UINT64_C(1) << b->cursor);
@@ -868,12 +897,14 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
         if (b->thermal_verify_in_flight && prop == SHENG_BATTMGR_PROP_THERMAL_LEVEL) {
             b->responses++;
             if (b->thermal_get_late > 0) {
-                /* B5-2: drain late reply WITHOUT retiring verify_in_flight or cancelling its timer. */
+                /* B5-2/B6-2: drain late reply WITHOUT retiring verify_in_flight; arm lost-reply guard. */
                 b->thermal_get_late--;
+                b->thermal_get_drained_in_flight = 1u;
                 b->thermal_acked = -1;
                 b->ignored++;
                 return BmIgnored;
             }
+            b->thermal_get_drained_in_flight = 0u;
             b->thermal_verify_in_flight = 0;
             if (!res) {
                 b->value[BmThermalLevel] = (int32_t)val;
@@ -898,12 +929,14 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
         if (b->fcc_verify_in_flight && prop == SHENG_BATTMGR_PROP_CHARGE_CURRENT) {
             b->responses++;
             if (b->fcc_get_late > 0) {
-                /* B5-2: drain late reply WITHOUT retiring verify_in_flight or cancelling its timer. */
+                /* B5-2/B6-2: drain late reply WITHOUT retiring verify_in_flight; arm lost-reply guard. */
                 b->fcc_get_late--;
+                b->fcc_get_drained_in_flight = 1u;
                 b->fcc_acked = 0u;
                 b->ignored++;
                 return BmIgnored;
             }
+            b->fcc_get_drained_in_flight = 0u;
             b->fcc_verify_in_flight = 0;
             if (!res) {
                 b->value[BmChargeCurrent] = (int32_t)val;
@@ -951,28 +984,37 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     const uint32_t property = le32(data + 12), value = le32(data + 16), result = le32(data + 20);
     if (opcode != kFields[b->cursor].opcode || property != kFields[b->cursor].property) {b->ignored++; return BmIgnored;}
     b->responses++;
-    /* B5-2: late GET drain must NOT retire current in-flight GET or cancel its timeout timer (return BmIgnored). */
+    /* B5-2/B6-2: late GET drain keeps in-flight GET active and arms lost-reply guard against infinite drop loops. */
     if (b->cursor == BmThermalLevel && b->thermal_get_late > 0u) {
         b->thermal_get_late--;
+        b->thermal_get_drained_in_flight = 1u;
         b->valid &= ~(UINT64_C(1) << b->cursor);
         b->ignored++;
         return BmIgnored;
     }
     if (b->cursor == BmChargeCurrent && b->fcc_get_late > 0u) {
         b->fcc_get_late--;
+        b->fcc_get_drained_in_flight = 1u;
         b->valid &= ~(UINT64_C(1) << b->cursor);
         b->ignored++;
         return BmIgnored;
     }
     if (b->cursor == BmTemperature && b->temp_get_late > 0u) {
         b->temp_get_late--;
+        b->temp_get_drained_in_flight = 1u;
         b->valid &= ~(UINT64_C(1) << b->cursor);
         b->ignored++;
         return BmIgnored;
     }
+    if (b->cursor == BmThermalLevel) b->thermal_get_drained_in_flight = 0u;
+    if (b->cursor == BmChargeCurrent) b->fcc_get_drained_in_flight = 0u;
+    if (b->cursor == BmTemperature) b->temp_get_drained_in_flight = 0u;
     if (result) {
         b->errors++;
         b->valid &= ~(UINT64_C(1) << b->cursor);
+    } else if (b->cursor == BmSmartChg && b->smart_chg_get_ver != b->smart_chg_ver) {
+        /* I6-1: discard BmSmartChg readback issued before a subsequent enable/disable/fault mutation. */
+        b->valid &= ~(UINT64_C(1) << BmSmartChg);
     } else {
         b->value[b->cursor] = (int32_t)value;
         b->valid |= UINT64_C(1) << b->cursor;
@@ -1008,11 +1050,13 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
     const int gauges = HAS(BmGauge1Remaining) && HAS(BmGauge1Full) && HAS(BmGauge2Remaining) && HAS(BmGauge2Full);
     const int64_t remaining = gauges ? (int64_t)(uint32_t)V(BmGauge1Remaining) + (uint32_t)V(BmGauge2Remaining) : 0;
     const int64_t full = gauges ? (int64_t)(uint32_t)V(BmGauge1Full) + (uint32_t)V(BmGauge2Full) : 0;
-    int percent = full > 0 ? (int)((remaining * 100 + full / 2) / full) : HAS(BmCapacity) ? (V(BmCapacity) + 50) / 100 : 0;
-    s->percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+    const int64_t pct64 = full > 0
+        ? ((remaining * 100 + full / 2) / full)
+        : HAS(BmCapacity) ? (((int64_t)V(BmCapacity) + 50) / 100) : 0;
+    s->percent = pct64 < 0 ? 0 : pct64 > 100 ? 100 : (int)pct64;
     s->charge_known = full > 0 || HAS(BmCapacity);
-    s->voltage_mv = HAS(BmVoltage) ? V(BmVoltage) / 1000 : 0;
-    s->current_ma = HAS(BmCurrent) ? -V(BmCurrent) / 1000 : 0;
+    s->voltage_mv = HAS(BmVoltage) ? (int)((int64_t)V(BmVoltage) / 1000) : 0;
+    s->current_ma = HAS(BmCurrent) ? (int)(-(int64_t)V(BmCurrent) / 1000) : 0;
     int adapter = 0;
     if (s->external) {
         adapter = HAS(BmUsbAdapter) && V(BmUsbAdapter) > 0 ? V(BmUsbAdapter) : HAS(BmUsbType) ? V(BmUsbType) : 0;

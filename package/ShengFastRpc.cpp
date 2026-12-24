@@ -31,6 +31,7 @@ extern "C" {
  * [7] vfs_writes, [8] dma_pa_lo, [9] heap_pa_lo, [10] ch_up, [11] def_handle, [12] tx_count,
  * [13] last_sc, [14] last_handle, [15] ro_file_count */
 volatile int32_t native_fastrpc_stats[16];
+volatile uint32_t native_fastrpc_rx_rejected;
 char native_fastrpc_misses[192];
 }
 
@@ -96,6 +97,7 @@ struct FastRpcState {
     uint8_t txInFlight = 0;
     uint64_t txCtx = 0;
     uint64_t activeEpoch = 0;
+    uint64_t linkEpoch = 0; /* I6-6: published atomically with chUp and stateSeq under rxLock */
     volatile uint32_t stateSeq = 0;
     uint32_t appliedStateSeq = 0;
     uint32_t rxRejected = 0;
@@ -194,19 +196,28 @@ uint32_t waitWorker(uint32_t timeoutMs)
 void onState(void *ctx, int up)
 {
     (void)ctx;
+    int linkUp = up ? 1 : 0;
+    uint64_t ep = 0u;
+    if (up && gFrpc.ch) {
+        sheng_adsp_channel_snapshot(gFrpc.ch, &linkUp, &ep);
+    }
+    const uint32_t nextUp = (linkUp && ep != 0u) ? 1u : 0u;
     if (gFrpc.rxLock) {
         IOLockLock(gFrpc.rxLock);
         __atomic_add_fetch(&gFrpc.stateSeq, 1u, __ATOMIC_ACQ_REL);
-        if (!up) {
+        __atomic_store_n(&gFrpc.chUp, nextUp, __ATOMIC_RELEASE);
+        gFrpc.linkEpoch = nextUp ? ep : 0u;
+        if (!nextUp) {
             gFrpc.rxCount = 0u;
             gFrpc.rxHead = 0u;
         }
         IOLockUnlock(gFrpc.rxLock);
     } else {
         __atomic_add_fetch(&gFrpc.stateSeq, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&gFrpc.chUp, nextUp, __ATOMIC_RELEASE);
+        gFrpc.linkEpoch = nextUp ? ep : 0u;
     }
-    __atomic_store_n(&gFrpc.chUp, up ? 1u : 0u, __ATOMIC_RELEASE);
-    native_fastrpc_stats[10] = up ? 1 : 0;
+    native_fastrpc_stats[10] = nextUp ? 1 : 0;
     wakeWorker(kEvState);
 }
 
@@ -234,6 +245,8 @@ int popRx(uint8_t *out, uint32_t cap, uint32_t expectedSeq)
     IOLockLock(gFrpc.rxLock);
     while (gFrpc.rxCount > 0) {
         RxSlot &slot = gFrpc.rxQ[gFrpc.rxHead];
+        /* I6-6: stop without consuming if head belongs to a newer session stateSeq! */
+        if ((int32_t)(slot.seq - expectedSeq) > 0) break;
         gFrpc.rxHead = (gFrpc.rxHead + 1u) % kFrpcRxQueue;
         gFrpc.rxCount--;
         if (slot.seq != expectedSeq) continue;
@@ -528,15 +541,16 @@ void handleRx(const uint8_t *rx, uint32_t len)
     uint64_t rctx = 0;
     int32_t rv = -1;
     if (qcom_fastrpc_parse_rsp(rx, len, &rctx, &rv) != 0) return;
-    native_fastrpc_stats[1] = rv;
 
     const uint8_t st = gFrpc.stage;
-    /* B5-1 / M5-2: verify exact wire rctx against in-flight msg.ctx across ALL stages (including stage 9);
-     * clear txInFlight before advancing so duplicate replies are rejected without touching stats[15] (ro). */
+    /* B5-1 / M5-2 / M6-5: verify exact wire rctx BEFORE overwriting stats[1] (last valid rv);
+     * export rejected count via native_fastrpc_rx_rejected without touching stats[15] (ro). */
     if (st == 0u || !gFrpc.txInFlight || rctx != gFrpc.txCtx) {
         gFrpc.rxRejected++;
+        __atomic_store_n(&native_fastrpc_rx_rejected, gFrpc.rxRejected, __ATOMIC_RELEASE);
         return;
     }
+    native_fastrpc_stats[1] = rv;
     gFrpc.txInFlight = 0u;
     gFrpc.txCtx = 0u;
     if (st == 9u) {
@@ -626,8 +640,17 @@ void fastrpcThread(void *, wait_result_t)
         (void)waitWorker(waitMs);
         int linkUp = 0;
         uint64_t curEpoch = 0u;
-        sheng_adsp_channel_snapshot(gFrpc.ch, &linkUp, &curEpoch);
-        const uint32_t curSeq = __atomic_load_n(&gFrpc.stateSeq, __ATOMIC_ACQUIRE);
+        uint32_t curSeq = 0u;
+        if (gFrpc.rxLock) {
+            IOLockLock(gFrpc.rxLock);
+            linkUp = __atomic_load_n(&gFrpc.chUp, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+            curEpoch = linkUp ? gFrpc.linkEpoch : 0u;
+            curSeq = __atomic_load_n(&gFrpc.stateSeq, __ATOMIC_ACQUIRE);
+            IOLockUnlock(gFrpc.rxLock);
+        } else {
+            sheng_adsp_channel_snapshot(gFrpc.ch, &linkUp, &curEpoch);
+            curSeq = __atomic_load_n(&gFrpc.stateSeq, __ATOMIC_ACQUIRE);
+        }
         if (!linkUp || curEpoch == 0u || curSeq != gFrpc.appliedStateSeq || curEpoch != gFrpc.activeEpoch) {
             if (gFrpc.ch && (!linkUp || curEpoch != gFrpc.activeEpoch)) sheng_adsp_cancel_all(gFrpc.ch);
             if (gFrpc.stage != 0u || gFrpc.txPending || gFrpc.txInFlight) {

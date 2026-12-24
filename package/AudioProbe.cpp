@@ -61,6 +61,8 @@ extern "C" bool sm8550_gcc_update32(volatile uint32_t *,uint32_t,uint32_t) __att
 
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
 extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
+extern "C" uint64_t sheng_adsp_channel_epoch(ShengAdspChannel *) __attribute__((weak_import));
+extern "C" int sheng_adsp_send_epoch(ShengAdspChannel *, const void *, uint32_t, uint64_t) __attribute__((weak_import));
 // [0] stage (see the list above, x10 for sub-steps, 60 serving; negative: the step that failed), [1] last DSP status, [2] DSP
 // answers, [3] buffer map handle, [4] periods sent, [5] periods returned, [6] amplifiers identified (bit per amplifier),
 // [7] amplifiers with the PLL locked, [8] amplifiers reporting errors, [9] SMMU result (bit per stream, or an error code << 8),
@@ -195,10 +197,12 @@ struct Audio {
     IOLock *lock;
     IOSimpleLock *ringLock;
     // Allocated at runtime in sheng_audio_probe() (~24.6 KiB) to stay within macOS prelinked __DATA budget.
-    struct RingSlot {uint32_t length; uint8_t data[kMessage];};
+    struct RingSlot {uint32_t length; uint32_t gen; uint8_t data[kMessage];};
     RingSlot *ring;
     uint32_t ringHead, ringCount, token, handle, captureHandle, rxRejected, rxOverflow;
     volatile uint32_t up;
+    uint32_t channelGen;
+    uint64_t sessionEpoch;
     uint32_t toneMs, atten, mode;
     uint32_t periodFrames, periodBytes, capBytes, inFlightMax, leadFrames, inLeadFrames;
     // The shared memory of the service (ShengAudioAbi.h).
@@ -243,6 +247,13 @@ Audio *gAudioStorage;
 
 // DSP thread: copy and wake, nothing else.
 void dspState(void *, int up) {
+    IOSimpleLockLock(gAudio.ringLock);
+    gAudio.channelGen++;
+    if (!up) {
+        gAudio.ringHead = 0u;
+        gAudio.ringCount = 0u;
+    }
+    IOSimpleLockUnlock(gAudio.ringLock);
     __atomic_store_n(&gAudio.up, up ? 1u : 0u, __ATOMIC_RELEASE);
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
 }
@@ -250,11 +261,20 @@ void dspReceive(void *, const uint8_t *data, uint32_t length) {
     IOSimpleLockLock(gAudio.ringLock);
     if (!data || length < GPR_HEADER_BYTES || length > kMessage) {
         __atomic_fetch_add(&gAudio.rxRejected, 1u, __ATOMIC_RELAXED);
-    } else if (gAudio.ring && gAudio.ringCount < kRing) {
-        auto &slot = gAudio.ring[(gAudio.ringHead + gAudio.ringCount) % kRing];
-        slot.length = length;
-        memcpy(slot.data, data, length);
-        gAudio.ringCount++;
+    } else if (gAudio.ring) {
+        if (gAudio.ringCount == kRing && gAudio.ring[gAudio.ringHead].gen != gAudio.channelGen) {
+            gAudio.ringHead = (gAudio.ringHead + 1) % kRing;
+            gAudio.ringCount--;
+        }
+        if (gAudio.ringCount < kRing) {
+            auto &slot = gAudio.ring[(gAudio.ringHead + gAudio.ringCount) % kRing];
+            slot.length = length;
+            slot.gen = gAudio.channelGen;
+            memcpy(slot.data, data, length);
+            gAudio.ringCount++;
+        } else {
+            __atomic_fetch_add(&gAudio.rxOverflow, 1u, __ATOMIC_RELAXED);
+        }
     } else {
         __atomic_fetch_add(&gAudio.rxOverflow, 1u, __ATOMIC_RELAXED);
     }
@@ -345,7 +365,7 @@ uint32_t nextToken() {return gAudio.token == UINT32_MAX ? 0 : ++gAudio.token;}
 bool send(const uint8_t *packet, uint32_t length) {
     GprPacket request;
     if (!__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE)) return false;
-    const uint64_t ep = sheng_adsp_channel_epoch(gAudio.channel);
+    const uint64_t ep = gAudio.sessionEpoch ? gAudio.sessionEpoch : sheng_adsp_channel_epoch(gAudio.channel);
     if (ep == 0u) return false;
     return gpr_decode(packet, length, &request) == GprOk && request.token &&
         sheng_adsp_send_epoch(gAudio.channel, packet, length, ep) == 0;

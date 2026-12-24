@@ -126,6 +126,8 @@ struct ShengAdspChannel {
     uint32_t head, count;
     bool link_up;
     uint64_t link_epoch;
+    const volatile uint64_t *pm_desired_guard;
+    uint64_t normal_tag_guard;
 };
 namespace {
 ShengAdspChannel gClients[kClients];
@@ -412,13 +414,23 @@ void serviceSmp2p() {
 
 void applyClients();
 void pumpSends();
+void clientState(void *context, QcomGlinkChannel *, int up);
 void serviceGlink() {
     if (!gGlinkStarted) return;
     if (!gGlink.rx.data) {
         uint32_t size = 0;
         if (volatile uint8_t *rx = item(kItemGlinkRx, &size)) qcom_glink_set_rx(&gGlink, rx, size);
     }
-    qcom_glink_poll(&gGlink);
+    const int pollRc = qcom_glink_poll(&gGlink);
+    if (pollRc < 0 || gGlink.broken) {
+        const unsigned nDown = __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);
+        for (unsigned i = 0; i < nDown; ++i) {
+            if (gClients[i].link_up) {
+                if (gClients[i].glink) gClients[i].glink->up = 0;
+                clientState(&gClients[i], gClients[i].glink, 0);
+            }
+        }
+    }
     pumpSends();
     uint32_t up = 0;
     const unsigned nClients = __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);
@@ -536,7 +548,11 @@ void pumpSends() {
                 ShengAdspMsgMeta meta = {
                     h.length, h.state, h.cancel_pending, h.epoch, h.tag, h.req_id, h.deadline_ms
                 };
-                if (!sheng_adsp_msg_is_stale(&meta, c.link_up ? 1 : 0, c.link_epoch, preNowMs)) break;
+                const int tagOk = (!c.pm_desired_guard ||
+                    sheng_adsp_msg_tag_valid(&meta,
+                        __atomic_load_n(c.pm_desired_guard, __ATOMIC_ACQUIRE),
+                        c.normal_tag_guard));
+                if (!sheng_adsp_msg_is_stale(&meta, c.link_up ? 1 : 0, c.link_epoch, preNowMs) && tagOk) break;
                 h.state = MsgCancelled;
                 h.length = 0u;
                 h.cancel_pending = 0u;
@@ -572,7 +588,14 @@ void pumpSends() {
             if (after == SHENG_ADSP_AFTER_DEQUEUE || after == SHENG_ADSP_AFTER_DROP) {
                 c.head = (c.head + 1) % kQueue;
                 __atomic_store_n(&c.count, c.count - 1u, __ATOMIC_RELEASE);
+                const bool fatalBroken = (send_kind == SHENG_ADSP_SEND_FAIL &&
+                                          (gGlink.broken || !c.glink || !c.glink->up) && c.link_up);
                 IOLockUnlock(gClientLock);
+                if (fatalBroken) {
+                    if (c.glink) c.glink->up = 0;
+                    clientState(&c, c.glink, 0);
+                    break;
+                }
                 if (after == SHENG_ADSP_AFTER_DEQUEUE) continue;
                 break;
             }
@@ -940,6 +963,43 @@ extern "C" int sheng_aoss_qmp_send(const char *text) {
     }
     IOLockUnlock(gQmpReqLock);
     return rc == QCOM_QMP_REQ_PENDING ? QCOM_QMP_REQ_TIMEOUT : rc;
+}
+
+extern "C" int sheng_adsp_cancel_req_id(ShengAdspChannel *channel, uint64_t req_id) {
+    if (!channel || req_id == 0u || !gClientLock) return SHENG_ADSP_CANCEL_NONE;
+    ShengAdspChannel &c = *channel;
+    int result = SHENG_ADSP_CANCEL_NONE;
+    IOLockLock(gClientLock);
+    for (uint32_t i = 0; i < c.count; ++i) {
+        Message &m = c.queue[(c.head + i) % kQueue];
+        ShengAdspMsgMeta meta = {
+            m.length, m.state, m.cancel_pending, m.epoch, m.tag, m.req_id, m.deadline_ms
+        };
+        const int r = sheng_adsp_msg_request_cancel_req_id(&meta, req_id);
+        if (r != SHENG_ADSP_CANCEL_NONE) {
+            m.state = meta.state;
+            m.length = meta.length;
+            m.cancel_pending = meta.cancel_pending;
+            m.tag = meta.tag;
+            m.req_id = meta.req_id;
+            m.deadline_ms = meta.deadline_ms;
+            result = r;
+            break;
+        }
+    }
+    IOLockUnlock(gClientLock);
+    return result;
+}
+
+extern "C" void sheng_adsp_set_tag_guard(ShengAdspChannel *channel,
+                                         const volatile uint64_t *pm_desired_ptr,
+                                         uint64_t normal_tag) {
+    if (!channel || !gClientLock) return;
+    ShengAdspChannel &c = *channel;
+    IOLockLock(gClientLock);
+    c.pm_desired_guard = pm_desired_ptr;
+    c.normal_tag_guard = normal_tag;
+    IOLockUnlock(gClientLock);
 }
 
 extern "C" void sheng_battery_probe(void) __attribute__((weak_import));

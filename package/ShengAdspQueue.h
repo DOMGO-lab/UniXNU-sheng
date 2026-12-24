@@ -83,6 +83,41 @@ static inline int sheng_adsp_msg_request_cancel(ShengAdspMsgMeta *m, uint64_t ta
 }
 
 /* I5-10: ONLY SHENG_ADSP_SEND_AGAIN may re-queue; SHENG_ADSP_SEND_FAIL always drops. */
+/* I6-3: validates message tag against live pm_desired word right before GLINK FIFO submit.
+ * Returns 1 if valid to submit, 0 if stale (must drop). */
+static inline int sheng_adsp_msg_tag_valid(const ShengAdspMsgMeta *m, uint64_t pm_desired,
+                                           uint64_t normal_tag)
+{
+    if (!m || m->tag == 0u) return 1;
+    const uint32_t want_sleep = (uint32_t)(pm_desired & 1u);
+    const uint64_t pm_gen = (pm_desired >> 1) & ((UINT64_C(1) << 56) - 1u);
+    if (normal_tag != 0u && m->tag == normal_tag) {
+        return want_sleep == 0u ? 1 : 0;
+    }
+    /* Sleep-tagged packet: valid ONLY while PM still wants sleep for this exact generation. */
+    return (want_sleep != 0u && pm_gen == m->tag) ? 1 : 0;
+}
+
+/* I6-4: cancels one specific req_id; returns SHENG_ADSP_CANCEL_NONE / REMOVED / IN_FLIGHT. */
+static inline int sheng_adsp_msg_request_cancel_req_id(ShengAdspMsgMeta *m, uint64_t req_id)
+{
+    if (!m || req_id == 0u || m->length == 0u || m->req_id != req_id) return SHENG_ADSP_CANCEL_NONE;
+    if (m->state == SHENG_ADSP_MSG_QUEUED) {
+        m->state = SHENG_ADSP_MSG_CANCELLED;
+        m->length = 0u;
+        m->cancel_pending = 0u;
+        m->tag = 0u;
+        m->req_id = 0u;
+        m->deadline_ms = 0u;
+        return SHENG_ADSP_CANCEL_REMOVED;
+    }
+    if (m->state == SHENG_ADSP_MSG_SENDING) {
+        m->cancel_pending = 1u;
+        return SHENG_ADSP_CANCEL_IN_FLIGHT;
+    }
+    return SHENG_ADSP_CANCEL_NONE;
+}
+
 static inline int sheng_adsp_msg_after_send(ShengAdspMsgMeta *m, int send_rc, int link_up,
                                             uint64_t link_epoch, uint64_t now_ms)
 {

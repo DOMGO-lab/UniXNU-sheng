@@ -280,6 +280,11 @@ class ShengBattery : public IOPMPowerSource {
         }
         IOSimpleLockLock(self->ringLock);
         self->channelGen++;
+        /* M6-1: immediately reclaim stale-gen RX slots so a full ring cannot drop new-gen replies! */
+        while (self->ringCount && self->ring[self->ringHead].gen != self->channelGen) {
+            self->ringHead = (self->ringHead + 1) % kRing;
+            self->ringCount--;
+        }
         if (!linkUp) self->ringChannelLost = 1u;
         self->ringChannelUp = (linkUp && ep != 0u) ? 1u : 0u;
         self->ringChannelEpoch = (linkUp && ep != 0u) ? ep : 0u;
@@ -290,6 +295,12 @@ class ShengBattery : public IOPMPowerSource {
     static void dspReceive(void *context, const uint8_t *data, uint32_t length) {
         ShengBattery *self = static_cast<ShengBattery *>(context);
         IOSimpleLockLock(self->ringLock);
+        if (self->ringCount == kRing && length <= kMessage &&
+            self->ring[self->ringHead].gen != self->channelGen) {
+            /* M6-1: evict stale-gen head slot before dropping a fresh-gen message. */
+            self->ringHead = (self->ringHead + 1) % kRing;
+            self->ringCount--;
+        }
         if (self->ringCount < kRing && length <= kMessage) {
             auto &slot = self->ring[(self->ringHead + self->ringCount) % kRing];
             memcpy(slot.data, data, length);
@@ -679,7 +690,8 @@ class ShengBattery : public IOPMPowerSource {
             sheng_battmgr_send_failed(&bm);
             return;
         }
-        const uint64_t absDeadline = (tag != 0u && sleepState.release_deadline_ms != 0u)
+        /* B6-1: sleep deadline applies ONLY to sleep-tagged packets, never to kNormalWriteTag! */
+        const uint64_t absDeadline = (isSleepTagged && sleepState.release_deadline_ms != 0u)
                                      ? sleepState.release_deadline_ms : 0u;
         const int sendRc = (&sheng_adsp_send_tagged_deadline)
             ? sheng_adsp_send_tagged_deadline(channel, out, n, activeChannelEpoch, tag, reqId, absDeadline)
@@ -1042,32 +1054,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->activeChannelEpoch = snapEpoch;
                 channelCameUp = true;
             }
-            if (false) {
-                self->request->cancelTimeout(); self->authTimer->cancelTimeout();
-                if (self->ucsiTimer) self->ucsiTimer->cancelTimeout();
-                if (self->panTimer) self->panTimer->cancelTimeout();
-                self->ucsiPending = false;
-                self->panAcked = false;
-                self->panAttempts = 0;
-                if (sheng_dp_altmode_reset_link) sheng_dp_altmode_reset_link();
-                if (self->acDebounceTimer) self->acDebounceTimer->cancelTimeout();
-                self->acDebounceArmed = false;
-                if (self->chargeThermalTimer) self->chargeThermalTimer->cancelTimeout();
-                self->chargeThermalArmed = false;
-                self->lastCtMs = 0;
-                sheng_ct_prepare_sleep(&self->chargeThermal);
-                self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
-                self->lastSmartChgMode = self->lastSmartChgPct = 0;
-                self->lastChargeFaulted = false;
-                sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
-                sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
-                self->cableKnown = self->usbDisconnected = false;
-                self->activeChannelEpoch = 0u;
-                self->inFlightReqId = 0u;
-                self->inFlightTempWakeGen = 0u;
-                self->requestOrigDeadlineMs = 0;
-                self->logTerminalSleepIfNeeded();
-            }
+
         }
         /* I5: sync physical channel_up into sleepState BEFORE sync_pm() so coalesced channelCameUp +
          * WillSleep never publishes a spurious transient CHANNEL_DOWN terminal status. */
@@ -1273,8 +1260,19 @@ class ShengBattery : public IOPMPowerSource {
         if (self->auth.pending) {
             sheng_charge_auth_timeout(&self->auth, chargeNowMs()); self->handle(BmAnswer); return;
         }
+        const uint64_t timedOutReqId = self->inFlightReqId;
         self->inFlightReqId = 0u;
         const uint32_t before = self->bm.cycles_done;
+        /* I6-4: retire queued ADSP packet on timeout; if confirmed REMOVED before wire, treat as send_failed! */
+        int cancelRes = SHENG_ADSP_CANCEL_NONE;
+        if (timedOutReqId != 0u && self->channel && (&sheng_adsp_cancel_req_id)) {
+            cancelRes = sheng_adsp_cancel_req_id(self->channel, timedOutReqId);
+        }
+        if (cancelRes == SHENG_ADSP_CANCEL_REMOVED) {
+            const int failRes = sheng_battmgr_send_failed(&self->bm);
+            self->handle(failRes == BmCycleDone ? BmCycleDone : BmAnswer);
+            return;
+        }
         sheng_battmgr_timeout(&self->bm);
         self->handle(self->bm.cycles_done != before ? BmCycleDone : BmAnswer);
     }
@@ -1337,6 +1335,9 @@ public:
         const ShengAdspClient client = {&ShengBattery::dspState, &ShengBattery::dspReceive};
         channel = sheng_adsp_channel ? sheng_adsp_channel("PMIC_RTR_ADSP_APPS", 1024, 16, 0, &client, this) : nullptr;
         if (!channel) return false;
+        if (&sheng_adsp_set_tag_guard) {
+            sheng_adsp_set_tag_guard(channel, &sleepState.pm_desired, kNormalWriteTag);
+        }
         native_battery_stats[0] = 2;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         ensureSleepInterest();
