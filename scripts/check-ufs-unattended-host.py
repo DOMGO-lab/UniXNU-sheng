@@ -914,7 +914,7 @@ def test_unattended():
         p_tgz = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-sheng-boot.py'),
                                 str(tgz_v4), str(tmp / 'hybrid-tgz-out.img'), '--kernel-arg', 'ufs-part=macos'],
                                capture_output=True, text=True)
-        assert p_tgz.returncode != 0 and 'gzip' in p_tgz.stderr.lower(), p_tgz.stderr
+        assert p_tgz.returncode != 0 and 'v4 kernel gzip stream is truncated' in p_tgz.stderr, p_tgz.stderr
 
         # R7 Blocker 1c: uncompressed kernel with image_size stopping at 0x300150 hiding UNXNFAT1 right at 0x300150 must be rejected
         raw_hide = bytearray(bytes(base_real) + ooo_payload)
@@ -946,27 +946,123 @@ def test_unattended():
         p_crc = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-sheng-boot.py'),
                                 str(crc_v4), str(tmp / 'hybrid-crc-out.img'), '--kernel-arg', 'ufs-part=macos'],
                                capture_output=True, text=True)
-        assert p_crc.returncode != 0 and 'gzip' in p_crc.stderr.lower(), p_crc.stderr
+        assert p_crc.returncode != 0 and 'v4 kernel gzip decompression failed' in p_crc.stderr, p_crc.stderr
 
-        # R8 Minor 3b: independent post-write readback failure check via check_standalone_v4_kernel_safe()
+        # R9 Minor 1: real post-write readback failure path through repack_mod.main():
+        # valid standalone v4 input passes initial check, write succeeds, controlled Path.read_bytes
+        # returns a hybrid v4 image ONLY on final output readback; main() must fail closed without
+        # creating --write-effective-part.
+        import contextlib, io as _io
+        valid_k = bytes(base_real)
+        valid_k_pad = valid_k + (b'\x00' * ((-len(valid_k)) & 0xfff))
+        valid_hdr = bytearray(4096)
+        valid_hdr[0:8] = b'ANDROID!'
+        struct.pack_into('<4I', valid_hdr, 8, len(valid_k), len(fat_bytes), 0, 1584)
+        struct.pack_into('<I', valid_hdr, 40, 4)
+        struct.pack_into('<I', valid_hdr, 1580, 4096)
+        post_in = tmp / 'post-readback-in.img'
+        post_in.write_bytes(bytes(valid_hdr) + valid_k_pad + fat_bytes + (b'\x00' * 4096))
+        post_out = tmp / 'post-readback-out.img'
+        post_eff = tmp / 'post-readback-eff.txt'
+
+        hyb_k = bytes(base_real) + b'UNXNFAT1' + b'\x00' * 16
+        hyb_k_pad = hyb_k + (b'\x00' * ((-len(hyb_k)) & 0xfff))
+        hyb_hdr = bytearray(4096)
+        hyb_hdr[0:8] = b'ANDROID!'
+        struct.pack_into('<4I', hyb_hdr, 8, len(hyb_k), len(fat_bytes), 0, 1584)
+        struct.pack_into('<I', hyb_hdr, 40, 4)
+        struct.pack_into('<I', hyb_hdr, 1580, 4096)
+        hybrid_readback_blob = bytes(hyb_hdr) + hyb_k_pad + fat_bytes + (b'\x00' * 4096)
+
+        orig_read_bytes = Path.read_bytes
+        orig_argv = sys.argv
+        readback_injected = False
+        def _inject_hybrid_readback(self):
+            nonlocal readback_injected
+            if self == post_out:
+                readback_injected = True
+                return hybrid_readback_blob
+            return orig_read_bytes(self)
+        err_buf = _io.StringIO()
+        Path.read_bytes = _inject_hybrid_readback
         try:
-            repack_mod.check_standalone_v4_kernel_safe(bytes(base_real) + b'UNXNFAT1' + b'\x00' * 16)
-            raise AssertionError('expected post-write readback probe to reject UNXNFAT1 at 0x300150')
-        except ValueError as exc:
-            assert 'hybrid v4' in str(exc), exc
+            sys.argv = [
+                'repack-sheng-boot.py', str(post_in), str(post_out),
+                '--kernel-arg', 'ufs-part=macos',
+                '--write-effective-part', str(post_eff),
+            ]
+            with contextlib.redirect_stderr(err_buf):
+                try:
+                    repack_mod.main()
+                    raise AssertionError('expected main() to reject hybrid v4 on final output readback')
+                except SystemExit as exc:
+                    assert exc.code != 0, f'expected nonzero exit code, got {exc.code}'
+        finally:
+            Path.read_bytes = orig_read_bytes
+            sys.argv = orig_argv
+        assert readback_injected, 'controlled post-write readback substitute was never invoked'
+        assert 'post-write verification failed: refusing hybrid v4' in err_buf.getvalue(), err_buf.getvalue()
+        assert not post_eff.exists(), 'effective-part file must not be created when post-write verification fails'
 
-        # R8 Important 1: real end-to-end embedded v4 integration test (unified production core_path TianoCompress discovery,
-        # never silently skipped; asserts ramdisk_size == 0, DTB preservation, and 4096B all-zero signature page)
+        # R9 Important 1 & Minor 3: distinguish real TianoCompress integration from MOCKTNO1 structural shim.
+        # Unified production core_path discovery; restore process PATH via try/finally; never disguise
+        # a mock shim run as a real TianoCompress PASS.
         core_path = (ROOT / '..' / 'UniXNU').resolve()
         assert (core_path / 'scripts' / 'unixnu' / 'ramdisk.py').is_file(), f'missing {core_path}/scripts/unixnu/ramdisk.py'
         sys.path.insert(0, str(core_path / 'scripts'))
         from unixnu import ramdisk as _real_codec
-        emb_env = dict(os.environ)
         try:
             _real_codec.compressor(core_path)
+            has_real_tiano = True
         except FileNotFoundError:
-            # Host without built EDK II BaseTools: provide a lossless zlib TianoCompress shim on PATH so
-            # both test and production repack-sheng-boot.py use identical core_path discovery and NEVER skip.
+            has_real_tiano = False
+
+        def _run_embedded_v4_repack(env_override, tag):
+            orig_path = os.environ.get('PATH')
+            try:
+                if env_override is not None:
+                    os.environ['PATH'] = env_override['PATH']
+                real_packed_fat = tmp / f'esp-packed-{tag}.unxnfat1'
+                _real_codec.encode(fat_img, real_packed_fat, core_path)
+                expected_dtb = b'DTB_REAL_VERIFY_R8!'
+                emb_k = repack_mod.pack_v4_embedded(True, bytes(base_real), real_packed_fat.read_bytes(), expected_dtb)
+                emb_k_pad = emb_k + (b'\x00' * ((-len(emb_k)) & 0xfff))
+                emb_hdr = bytearray(4096)
+                emb_hdr[0:8] = b'ANDROID!'
+                struct.pack_into('<4I', emb_hdr, 8, len(emb_k), 0, 0, 1584)
+                struct.pack_into('<I', emb_hdr, 40, 4)
+                struct.pack_into('<I', emb_hdr, 1580, 4096)
+                emb_v4 = tmp / f'emb-v4-{tag}.img'
+                emb_v4.write_bytes(bytes(emb_hdr) + emb_k_pad + (b'\x00' * 4096))
+                emb_out = tmp / f'emb-out-{tag}.img'
+                emb_eff = tmp / f'emb-eff-{tag}.txt'
+                p_emb = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-sheng-boot.py'),
+                                        str(emb_v4), str(emb_out),
+                                        '--kernel-arg', 'ufs-part=macos',
+                                        '--write-effective-part', str(emb_eff)],
+                                       env=env_override, capture_output=True, text=True)
+                assert p_emb.returncode == 0, p_emb.stderr
+                assert emb_eff.read_text().strip() == 'macos', emb_eff.read_text()
+                out_raw = emb_out.read_bytes()
+                out_k_sz, out_r_sz, _, _ = struct.unpack_from('<4I', out_raw, 8)
+                out_sig_sz, = struct.unpack_from('<I', out_raw, 1580)
+                assert out_r_sz == 0, f'expected empty standalone ramdisk_size==0, got {out_r_sz}'
+                assert out_sig_sz == 4096, f'expected 4096B signature_size, got {out_sig_sz}'
+                out_k_end = 4096 + ((out_k_sz + 4095) & ~4095)
+                assert out_raw[out_k_end:out_k_end + 4096] == b'\x00' * 4096, '4096B signature page must be all zero'
+                _, _, _, out_dtb = repack_mod.unpack_v4_embedded(out_raw[4096:4096 + out_k_sz])
+                assert out_dtb == expected_dtb, f'DTB mismatch: {out_dtb!r} != {expected_dtb!r}'
+            finally:
+                if orig_path is None:
+                    os.environ.pop('PATH', None)
+                else:
+                    os.environ['PATH'] = orig_path
+
+        if has_real_tiano:
+            _run_embedded_v4_repack(None, 'real')
+            embedded_v4_status = 'PASS (real TianoCompress)'
+        else:
+            # Explicit structural-only mock test; real TianoCompress integration is reported as SKIP.
             tiano_dir = tmp / 'tiano_bin'
             tiano_dir.mkdir(exist_ok=True)
             tiano_shim = tiano_dir / 'TianoCompress'
@@ -986,38 +1082,11 @@ def test_unattended():
                 '    out_p.write_bytes(zlib.decompress(data[8:]))\n'
             )
             tiano_shim.chmod(0o755)
-            emb_env['PATH'] = str(tiano_dir) + os.pathsep + emb_env.get('PATH', '')
-            os.environ['PATH'] = emb_env['PATH']
-        real_packed_fat = tmp / 'esp-packed.unxnfat1'
-        _real_codec.encode(fat_img, real_packed_fat, core_path)
-        expected_dtb = b'DTB_REAL_VERIFY_R8!'
-        emb_k = repack_mod.pack_v4_embedded(True, bytes(base_real), real_packed_fat.read_bytes(), expected_dtb)
-        emb_k_pad = emb_k + (b'\x00' * ((-len(emb_k)) & 0xfff))
-        emb_hdr = bytearray(4096)
-        emb_hdr[0:8] = b'ANDROID!'
-        struct.pack_into('<4I', emb_hdr, 8, len(emb_k), 0, 0, 1584)
-        struct.pack_into('<I', emb_hdr, 40, 4)
-        struct.pack_into('<I', emb_hdr, 1580, 4096)
-        emb_v4 = tmp / 'real-emb-v4.img'
-        emb_v4.write_bytes(bytes(emb_hdr) + emb_k_pad + (b'\x00' * 4096))
-        emb_out = tmp / 'real-emb-out.img'
-        emb_eff = tmp / 'real-emb-eff.txt'
-        p_emb = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-sheng-boot.py'),
-                                str(emb_v4), str(emb_out),
-                                '--kernel-arg', 'ufs-part=macos',
-                                '--write-effective-part', str(emb_eff)],
-                               env=emb_env, capture_output=True, text=True)
-        assert p_emb.returncode == 0, p_emb.stderr
-        assert emb_eff.read_text().strip() == 'macos', emb_eff.read_text()
-        out_raw = emb_out.read_bytes()
-        out_k_sz, out_r_sz, _, _ = struct.unpack_from('<4I', out_raw, 8)
-        out_sig_sz, = struct.unpack_from('<I', out_raw, 1580)
-        assert out_r_sz == 0, f'expected empty standalone ramdisk_size==0, got {out_r_sz}'
-        assert out_sig_sz == 4096, f'expected 4096B signature_size, got {out_sig_sz}'
-        out_k_end = 4096 + ((out_k_sz + 4095) & ~4095)
-        assert out_raw[out_k_end:out_k_end + 4096] == b'\x00' * 4096, '4096B signature page must be all zero'
-        _, _, _, out_dtb = repack_mod.unpack_v4_embedded(out_raw[4096:4096 + out_k_sz])
-        assert out_dtb == expected_dtb, f'DTB mismatch: {out_dtb!r} != {expected_dtb!r}'
+            mock_env = dict(os.environ)
+            mock_env['PATH'] = str(tiano_dir) + os.pathsep + mock_env.get('PATH', '')
+            _run_embedded_v4_repack(mock_env, 'mock')
+            print('SKIP: real embedded v4 repack requires TianoCompress (ran structural MOCKTNO1 shim only)')
+            embedded_v4_status = 'SKIP (missing TianoCompress; structural MOCKTNO1 only)'
 
         # 38. R5 Important 2: existing colliding CAMERA_FRAME rejected, non-existent colliding CAMERA_FRAME rejected,
         # and non-existent non-colliding CAMERA_FRAME succeeds without FileNotFoundError
@@ -1054,7 +1123,7 @@ def test_unattended():
                             tmp / 'o38c', img_v4, reader_img)
         assert p.returncode == 0, p.stderr
 
-    print('PASS: run-sheng-unattended.sh fail-closed dual-boot, full sparse/SHNGROOT, retry precheck, and slot-a rules')
+    print(f'PASS: run-sheng-unattended.sh fail-closed dual-boot, full sparse/SHNGROOT, retry precheck, and slot-a rules [real embedded v4: {embedded_v4_status}]')
 
 
 def test_init_and_log_reader():
@@ -1101,7 +1170,7 @@ def test_init_and_log_reader():
     diag_raw = b'M2VCACH1' + struct.pack('<I', 1) + b'/' + struct.pack('<I', 1) + struct.pack('<IIIIQ', 5, 0o644, 0, 0, 2) + b'd.txt' + b'dg'
     diag_blob = b'SHEXR001' + struct.pack('<II', len(diag_raw), len(diag_raw)) + diag_raw
     mod.HEADER.pack_into(win_buf, 0, b'SHLOG001', 4, *([0] * 17), b'\x00' * 32)
-    mod.EXPORT.pack_into(win_buf, mod.HEADER.size, 0, 1, len(exp_blob), 1)
+    mod.EXPORT.pack_into(win_buf, mod.HEADER.size, 0, 2, len(exp_blob), 1)
     mod.EXPORT3.pack_into(win_buf, mod.HEADER.size + mod.EXPORT.size, 2)
     mod.DIAG4.pack_into(win_buf, mod.HEADER.size + mod.EXPORT.size + mod.EXPORT3.size, 1, len(diag_blob))
     fake_gz = _gzip.compress(bytes(win_buf))
@@ -1136,9 +1205,11 @@ def test_init_and_log_reader():
                     return f'{mod.LOG_BLOCKS * mod.BLOCK}\n'.encode()
                 if 'dd if=/dev/$P of=/run/export.bin' in cmd:
                     assert exact_part_shell in cmd, f'export cmd missing exact resolve_part_shell({resolved_part!r}): {cmd}'
+                    assert f'skip=$((B - {mod.LOG_BLOCKS} - 2 + 0))' in cmd and 'count=1' in cmd, f'unexpected export skip/count: {cmd}'
                     return f'{mod.BLOCK}\n'.encode()
                 if 'dd if=/dev/$P of=/run/diag.bin' in cmd:
                     assert exact_part_shell in cmd, f'diag cmd missing exact resolve_part_shell({resolved_part!r}): {cmd}'
+                    assert f'skip=$((B - {mod.LOG_BLOCKS} - 2 + 1))' in cmd and 'count=1' in cmd, f'unexpected diag skip/count: {cmd}'
                     return f'{mod.BLOCK}\n'.encode()
                 return b''
             def pull(self, path, timeout=120, retries=6):
