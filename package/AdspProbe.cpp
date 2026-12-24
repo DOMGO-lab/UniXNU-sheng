@@ -516,7 +516,6 @@ static inline uint64_t adspNowMs() {
 
 void pumpSends() {
     const unsigned nClients = __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);
-    const uint64_t now_ms = adspNowMs();
     for (unsigned i = 0; i < nClients; ++i) {
         ShengAdspChannel &c = gClients[i];
         /* M4-1: reclaim cancelled slots even while the channel is down. */
@@ -531,12 +530,13 @@ void pumpSends() {
         if (!c.glink || !c.glink->up) continue;
         for (;;) {
             IOLockLock(gClientLock);
+            const uint64_t preNowMs = adspNowMs();
             while (c.count) {
                 Message &h = c.queue[c.head];
                 ShengAdspMsgMeta meta = {
                     h.length, h.state, h.cancel_pending, h.epoch, h.tag, h.req_id, h.deadline_ms
                 };
-                if (!sheng_adsp_msg_is_stale(&meta, c.link_up ? 1 : 0, c.link_epoch, now_ms)) break;
+                if (!sheng_adsp_msg_is_stale(&meta, c.link_up ? 1 : 0, c.link_epoch, preNowMs)) break;
                 h.state = MsgCancelled;
                 h.length = 0u;
                 h.cancel_pending = 0u;
@@ -562,7 +562,7 @@ void pumpSends() {
             const int send_kind = (rc == QcomGlinkOk) ? SHENG_ADSP_SEND_OK
                                  : (rc == QcomGlinkAgain) ? SHENG_ADSP_SEND_AGAIN : SHENG_ADSP_SEND_FAIL;
             const int after = sheng_adsp_msg_after_send(&meta, send_kind, c.link_up ? 1 : 0,
-                                                        c.link_epoch, now_ms);
+                                                        c.link_epoch, adspNowMs());
             cur.state = meta.state;
             cur.length = meta.length;
             cur.cancel_pending = meta.cancel_pending;
@@ -871,12 +871,12 @@ static int adspCancelLoop(ShengAdspChannel *c, uint64_t tag, uint64_t keep_tag, 
                 if (m.state == MsgSending) {
                     m.cancel_pending = 1u;
                     if (current_cancelled_out && current_req_id != 0u && m.req_id == current_req_id)
-                        *current_cancelled_out = 1;
+                        *current_cancelled_out = SHENG_ADSP_CANCEL_IN_FLIGHT;
                     hit = 1;
                 } else {
                     hit = 1;
                     if (current_cancelled_out && current_req_id != 0u && m.req_id == current_req_id)
-                        *current_cancelled_out = 1;
+                        *current_cancelled_out = SHENG_ADSP_CANCEL_REMOVED;
                     m.state = MsgCancelled;
                     m.length = 0u;
                     m.tag = 0u;

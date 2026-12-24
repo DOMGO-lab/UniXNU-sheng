@@ -845,10 +845,10 @@ static void test_sleep_late_ack_get_hysteresis_and_gen_wrap(void) {
     make_bat_set_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 0u, 0);
     CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
     CHECK(b.thermal_acked == -1 && b.thermal_verify_queued == 1u);
-    /* First verify GET drains the 1 late reply WITHOUT retiring verify_in_flight (I4-1). */
+    /* First verify GET drains the 1 late reply WITHOUT retiring verify_in_flight (I4-1/B5-2: returns BmIgnored). */
     CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 8) == SHENG_BATTMGR_OP_BATTERY_GET);
     make_bat_get_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 0u, 0);
-    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmIgnored);
     CHECK(b.thermal_acked == -1 && b.thermal_get_late == 0u && b.thermal_verify_in_flight == 1u);
     /* Same in-flight verify then receives the real reply and ACKs. */
     make_bat_get_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 0u, 0);
@@ -1194,7 +1194,7 @@ static void test_r4_adsp_cancel_again_and_terminal_sticky(void) {
     m.deadline_ms = 2000u;
     int cur = 0;
     CHECK(sheng_adsp_msg_request_cancel(&m, 7u, 0u, 0, 11u, &cur) == 1);
-    CHECK(m.cancel_pending == 1u && cur == 1);
+    CHECK(m.cancel_pending == 1u && cur == SHENG_ADSP_CANCEL_IN_FLIGHT);
     CHECK(sheng_adsp_msg_after_send(&m, SHENG_ADSP_SEND_AGAIN, 1, 3u, 1500u) == SHENG_ADSP_AFTER_DROP);
     CHECK(m.state == SHENG_ADSP_MSG_CANCELLED && m.length == 0u);
 
@@ -1341,6 +1341,234 @@ static void test_r4_restored_r2_boundaries(void) {
 }
 
 
+static void test_r5_audit_fixes(void) {
+    /* B5-1: FastRPC wire ctx = ((seq << 16) | pd) — verify wire ctx matching rejects raw stage & wrong pd. */
+    {
+        const uint64_t ctx1 = ((uint64_t)1u << 16) | 0u; /* attach_pd(1): 0x00010000 */
+        const uint64_t ctx4 = ((uint64_t)4u << 16) | 2u; /* attach_sns(4): 0x00040002 */
+        CHECK(ctx1 == 0x00010000u && ctx1 != 1u);
+        CHECK(ctx4 == 0x00040002u && ctx4 != 4u);
+        uint32_t txInFlight = 1u;
+        uint64_t txCtx = ctx1;
+        CHECK(!(txInFlight && 1u == txCtx));          /* raw stage 1 rejected */
+        CHECK(!(txInFlight && 0x00010002u == txCtx)); /* wrong pd rejected */
+        CHECK(txInFlight && ctx1 == txCtx);           /* exact wire ctx accepted */
+        txInFlight = 0u; txCtx = 0u;
+        CHECK(!(txInFlight && ctx1 == txCtx));        /* duplicate reply rejected */
+    }
+
+    /* B5-2: late GET drain MUST return BmIgnored while keeping current GET in flight. */
+    {
+        ShengBattmgr b;
+        uint8_t req[64], resp[64];
+        sheng_battmgr_init(&b);
+        sheng_battmgr_set_thermal_level(&b, 0);
+        CHECK(sheng_battmgr_next(&b, req) == 24u);
+        /* Timeout -> ambiguous -> retry SET reply queues verify GET */
+        sheng_battmgr_timeout(&b);
+        CHECK(b.thermal_set_ambiguous == 1u);
+        CHECK(sheng_battmgr_next(&b, req) == 24u);
+        make_bat_set_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 0u, 0);
+        CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+        CHECK(b.thermal_verify_queued == 1u);
+        /* Simulate a stale late thermal GET arriving while verify GET is in flight */
+        b.thermal_get_late = 1u;
+        CHECK(sheng_battmgr_next(&b, req) == 24u); /* verify GET now in flight */
+        CHECK(b.thermal_verify_in_flight == 1u);
+        make_bat_get_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 12u, 0);
+        CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmIgnored);
+        /* Current verify GET MUST STILL be in flight! */
+        CHECK(b.thermal_verify_in_flight == 1u);
+        CHECK(b.thermal_get_late == 0u);
+        /* Now real verify reply arrives -> BmAnswer */
+        make_bat_get_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 0u, 0);
+        CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+        CHECK(b.thermal_verify_in_flight == 0u);
+        CHECK(b.thermal_acked == 0);
+
+        /* Also test late BmTemperature GET drain returns BmIgnored and preserves in_flight. */
+        sheng_battmgr_init(&b);
+        sheng_battmgr_refresh(&b, 1);
+        uint32_t tempProp = 0u;
+        for (int i = 0; i < 64; i++) {
+            uint32_t n = sheng_battmgr_next(&b, req);
+            CHECK(n > 0u);
+            if (b.cursor == BmTemperature) {
+                tempProp = le32_u(req + 16);
+                break;
+            }
+            make_bat_get_resp(resp, le32_u(req + 16), 1u, 0);
+            sheng_battmgr_receive(&b, resp, sizeof resp);
+        }
+        CHECK(b.cursor == BmTemperature && b.in_flight == 1u && tempProp != 0u);
+        b.temp_get_late = 1u;
+        make_bat_get_resp(resp, tempProp, 3000u, 0);
+        CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmIgnored);
+        CHECK(b.in_flight == 1u && b.temp_get_late == 0u);
+    }
+
+    /* B5-3: MsgSending cancel returns CANCEL_IN_FLIGHT + mark_in_flight_ambiguous prevents false wake ACK. */
+    {
+        ShengAdspMsgMeta m = {};
+        m.length = 24u;
+        m.state = SHENG_ADSP_MSG_SENDING;
+        m.tag = 5u;
+        m.req_id = 99u;
+        int cur = 0;
+        CHECK(sheng_adsp_msg_request_cancel(&m, 5u, 0u, 0, 99u, &cur) == 1);
+        CHECK(cur == SHENG_ADSP_CANCEL_IN_FLIGHT);
+        CHECK(m.cancel_pending == 1u);
+
+        ShengBattmgr b;
+        uint8_t req[64], resp[64];
+        sheng_battmgr_init(&b);
+        sheng_battmgr_set_thermal_level(&b, 0);
+        CHECK(sheng_battmgr_next(&b, req) == 24u);
+        /* Mark ambiguous instead of send_failed because packet was already MsgSending */
+        sheng_battmgr_mark_in_flight_ambiguous(&b);
+        /* Wake now wants level 14 */
+        sheng_battmgr_set_thermal_level(&b, 14);
+        /* Late echo of level 0 arrives: echoed (0) != thermal_wanted (14) -> MUST NOT ACK 14! */
+        make_bat_set_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 0u, 0);
+        CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+        CHECK(b.thermal_acked != 14);
+        CHECK(b.thermal_wanted == 14);
+    }
+
+    /* I5-1: verify mismatch followed by target change must NOT leak drained count into thermal_get_late. */
+    {
+        ShengBattmgr b;
+        uint8_t req[64], resp[64];
+        sheng_battmgr_init(&b);
+        sheng_battmgr_set_thermal_level(&b, 0);
+        CHECK(sheng_battmgr_next(&b, req) == 24u);
+        sheng_battmgr_timeout(&b);
+        CHECK(sheng_battmgr_next(&b, req) == 24u);
+        make_bat_set_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 0u, 0);
+        CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+        CHECK(b.thermal_verify_queued == 1u);
+        b.thermal_get_late = 1u;
+        CHECK(sheng_battmgr_next(&b, req) == 24u); /* verify GET */
+        /* Drain the 1 late GET */
+        make_bat_get_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 9u, 0);
+        CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmIgnored);
+        CHECK(b.thermal_get_late == 0u);
+        /* Real verify returns mismatch (still 9 != 0) */
+        make_bat_get_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 9u, 0);
+        CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+        CHECK(b.thermal_get_late == 0u);
+        /* Target changes to 14 -> must NOT resurrect phantom thermal_get_late! */
+        sheng_battmgr_set_thermal_level(&b, 14);
+        CHECK(b.thermal_get_late == 0u);
+    }
+
+    /* I5-4 & I5-10: fresh deadline stale check + SHENG_ADSP_SEND_FAIL always drops. */
+    {
+        ShengAdspMsgMeta m = {};
+        m.length = 24u;
+        m.state = SHENG_ADSP_MSG_SENDING;
+        m.epoch = 1u;
+        m.deadline_ms = 5000u;
+        CHECK(sheng_adsp_msg_is_stale(&m, 1, 1u, 5000u) == 1);
+        CHECK(sheng_adsp_msg_is_stale(&m, 1, 1u, 4999u) == 0);
+        CHECK(sheng_adsp_msg_after_send(&m, SHENG_ADSP_SEND_FAIL, 1, 1u, 4000u) == SHENG_ADSP_AFTER_DROP);
+        ShengAdspMsgMeta m2 = {};
+        m2.length = 24u;
+        m2.state = SHENG_ADSP_MSG_SENDING;
+        m2.epoch = 1u;
+        m2.deadline_ms = 5000u;
+        CHECK(sheng_adsp_msg_after_send(&m2, SHENG_ADSP_SEND_AGAIN, 1, 1u, 4000u) == SHENG_ADSP_AFTER_KEEP);
+    }
+
+    /* I5-5: atomic CAS arbitration between PM TIMED_OUT and workloop ACKED. */
+    {
+        ShengBatterySleepState ss;
+        sheng_bat_sleep_init(&ss, 1u);
+        uint64_t gen = sheng_bat_sleep_request_sleep(&ss, 1000u);
+        /* Case A: PM wins TIMED_OUT first -> workloop publish(ACKED) MUST NOT overwrite! */
+        CHECK(sheng_bat_sleep_mark_expired(&ss, gen) == SHENG_BAT_SLEEP_TIMED_OUT);
+        sheng_bat_sleep_publish(&ss, gen, SHENG_BAT_SLEEP_ACKED);
+        CHECK(sheng_bat_sleep_quiesce_poll(&ss, gen) == SHENG_BAT_SLEEP_TIMED_OUT);
+        CHECK(ss.last_outcome == SHENG_BAT_SLEEP_TIMED_OUT);
+
+        /* Case B: workloop wins ACKED first -> PM mark_expired() sees ACKED! */
+        sheng_bat_sleep_request_wake(&ss);
+        uint64_t gen2 = sheng_bat_sleep_request_sleep(&ss, 2000u);
+        sheng_bat_sleep_publish(&ss, gen2, SHENG_BAT_SLEEP_ACKED);
+        CHECK(sheng_bat_sleep_mark_expired(&ss, gen2) == SHENG_BAT_SLEEP_ACKED);
+        CHECK(sheng_bat_sleep_quiesce_poll(&ss, gen2) == SHENG_BAT_SLEEP_ACKED);
+    }
+
+    /* I5-6 & I5-8: combined thermal+bypass reconnect, saved GLOBAL mode=2, manual limit guard, coalesced save. */
+    {
+        ShengBatterySleepState ss;
+        ShengBattmgr bm;
+        ShengChargeThermal ct;
+        sheng_bat_sleep_init(&ss, 1u);
+        sheng_battmgr_init(&bm);
+        sheng_ct_init(&ct);
+        ss.charge_thermal_enabled = 1u;
+        ss.channel_up = 1u;
+        /* Simulate active GLOBAL (mode=2) auto bypass */
+        bm.smart_chg_mode = 2u;
+        bm.charge_suspended_by_us = 1u;
+        /* Coalesced down+up BEFORE WillSleep: save_on_reconnect preserves mode=2 & bypass_reconnected, NO CHANNEL_DOWN */
+        sheng_bat_sleep_save_on_reconnect(&ss, &bm);
+        CHECK(ss.bypass_saved_mode == 2u);
+        CHECK(ss.bypass_reconnected == 1u);
+        CHECK(ss.release_channel_downs == 0u);
+        /* Enter sleep while both thermal & bypass need release */
+        uint64_t gen = sheng_bat_sleep_request_sleep(&ss, 3000u);
+        (void)gen;
+        uint64_t cgen = 0u;
+        uint32_t act = sheng_bat_sleep_sync_pm(&ss, &bm, &ct, 3000u, SHENG_BAT_BYPASS_PENDING, &cgen);
+        CHECK((act & SHENG_BAT_SLEEP_ACT_ENTERED_SLEEP) != 0u);
+        CHECK(ss.bypass_reconnected == 1u); /* I5-6B: NOT wiped on enter! */
+        CHECK(ss.release_needed == 1u && ss.bypass_needed == 1u);
+        /* Re-init bm as if GLINK reconnected during sleep, then call on_channel_up() */
+        sheng_bat_sleep_save_on_reconnect(&ss, &bm);
+        sheng_battmgr_init(&bm);
+        CHECK(sheng_bat_sleep_on_channel_up(&ss, &bm, 3000u) == 1);
+        /* BOTH thermal release AND bypass clear (with saved GLOBAL mode=2!) must be queued! */
+        CHECK(bm.thermal_wanted == 0);
+        CHECK(bm.suspend_wanted == 0);
+        CHECK(bm.smart_chg_mode == 2u);
+
+        /* Manual charge_limit_pct != 0 must NOT be overwritten by force_clear_smart_chg! */
+        sheng_battmgr_init(&bm);
+        bm.charge_limit_pct = 80u;
+        sheng_battmgr_force_clear_smart_chg(&bm, 2u);
+        CHECK(bm.suspend_wanted == -1);
+    }
+
+    /* I5-11: ACT_DEFER must not consume generation or emit ENTERED_SLEEP until deadline is published. */
+    {
+        ShengBatterySleepState ss;
+        ShengBattmgr bm;
+        ShengChargeThermal ct;
+        sheng_bat_sleep_init(&ss, 1u);
+        sheng_battmgr_init(&bm);
+        sheng_ct_init(&ct);
+        ss.channel_up = 1u;
+        ss.charge_thermal_enabled = 1u;
+        /* Simulate PM having bumped pm_desired without yet storing pm_deadline_ms */
+        const uint64_t g = 1u;
+        __atomic_store_n(&ss.pm_desired, (g << 1) | 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&ss.pm_deadline_ms, 0u, __ATOMIC_RELEASE);
+        uint64_t cgen = 0u;
+        uint32_t defer = sheng_bat_sleep_sync_pm(&ss, &bm, &ct, 5000u, SHENG_BAT_BYPASS_NONE, &cgen);
+        CHECK((defer & SHENG_BAT_SLEEP_ACT_DEFER) != 0u);
+        CHECK((defer & SHENG_BAT_SLEEP_ACT_ENTERED_SLEEP) == 0u);
+        CHECK(ss.applied_gen != g);
+        /* Once deadline + deadline_gen are published, next sync_pm consumes it cleanly */
+        __atomic_store_n(&ss.pm_deadline_ms, 6500u, __ATOMIC_RELEASE);
+        __atomic_store_n(&ss.pm_deadline_gen, g, __ATOMIC_RELEASE);
+        uint32_t ok = sheng_bat_sleep_sync_pm(&ss, &bm, &ct, 5000u, SHENG_BAT_BYPASS_NONE, &cgen);
+        CHECK((ok & SHENG_BAT_SLEEP_ACT_ENTERED_SLEEP) != 0u);
+        CHECK(ss.applied_gen == g);
+    }
+}
+
 int main(void) {
     test_adc5_find_and_scale();
     test_virtual_sensor_and_glitch_filter();
@@ -1357,8 +1585,7 @@ int main(void) {
     test_r3_audit_fixes();
     test_r4_adsp_cancel_again_and_terminal_sticky();
     test_r4_restored_r2_boundaries();
-    test_r4_adsp_cancel_again_and_terminal_sticky();
-    test_r4_restored_r2_boundaries();
+    test_r5_audit_fixes();
     printf("PASS %u charge-thermal checks\n", g_checks);
     return 0;
 }

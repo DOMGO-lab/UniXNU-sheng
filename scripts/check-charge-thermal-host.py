@@ -71,6 +71,7 @@ with tempfile.TemporaryDirectory() as tmp:
         '#include "ShengBattmgr.h"\n'
         '#include "ShengBatterySleep.h"\n'
         '#include "ThermalPolicy.h"\n'
+        '#include "ShengAdspQueue.h"\n'
         'int main() {\n'
         '    ShengChargeThermal st{}; sheng_ct_init(&st);\n'
         '    int32_t mc = 0; return sheng_adc5_code_to_temp_mc(8192u, &mc) == 0 && mc == 25600 ? 0 : 1;\n'

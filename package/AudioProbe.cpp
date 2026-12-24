@@ -344,8 +344,11 @@ void setMicActive(bool active) {
 uint32_t nextToken() {return gAudio.token == UINT32_MAX ? 0 : ++gAudio.token;}
 bool send(const uint8_t *packet, uint32_t length) {
     GprPacket request;
+    if (!__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE)) return false;
+    const uint64_t ep = sheng_adsp_channel_epoch(gAudio.channel);
+    if (ep == 0u) return false;
     return gpr_decode(packet, length, &request) == GprOk && request.token &&
-        sheng_adsp_send(gAudio.channel, packet, length) == 0;
+        sheng_adsp_send_epoch(gAudio.channel, packet, length, ep) == 0;
 }
 // Sends an APM command and waits for its basic result (or, for the map, the handle).
 // Buffer answers that arrive while a command waits for its result belong to the running streams: once the service runs they go to handle()

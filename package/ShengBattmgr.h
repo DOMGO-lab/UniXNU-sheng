@@ -161,8 +161,11 @@ void sheng_battmgr_force_thermal_release_budget(ShengBattmgr *b, uint8_t prior_t
 void sheng_battmgr_force_thermal_release(ShengBattmgr *b);
 /* Clear historical bypass-limit fault before starting a fresh sleep bypass-clear attempt. */
 void sheng_battmgr_clear_charge_limit_fault(ShengBattmgr *b);
-/* I4-8: rebuild smart_chg disable SET after reconnect without wiping hardware-unknown fault. */
-void sheng_battmgr_force_clear_smart_chg(ShengBattmgr *b);
+/* I5-6D: rebuild smart_chg disable SET after reconnect preserving saved_mode (1=NAV, 2=GLOBAL),
+ * without overriding an active manual user charge_limit_pct or wiping hardware-unknown fault. */
+void sheng_battmgr_force_clear_smart_chg(ShengBattmgr *b, uint8_t saved_mode);
+/* B5-3: mark an in-flight MsgSending SET/GET conservatively ambiguous when cancel hit MsgSending. */
+void sheng_battmgr_mark_in_flight_ambiguous(ShengBattmgr *b);
 /* Cancel any queued (unsent) thermal-level/FCC writes and pending verifications. */
 void sheng_battmgr_cancel_thermal_writes(ShengBattmgr *b);
 /* Clear the currently in-flight request immediately when synchronous transport send fails.

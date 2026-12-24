@@ -70,6 +70,7 @@ struct DmaBuf {
 
 struct RxSlot {
     uint32_t len;
+    uint32_t seq;
     uint8_t data[kFrpcRxMax];
 };
 
@@ -92,9 +93,12 @@ struct FastRpcState {
     uint32_t rxCount = 0;
 
     uint8_t stage = 0;
-    uint8_t txStage = 0;
-    uint64_t txEpoch = 0;
-    uint32_t linkSeq = 0;
+    uint8_t txInFlight = 0;
+    uint64_t txCtx = 0;
+    uint64_t activeEpoch = 0;
+    volatile uint32_t stateSeq = 0;
+    uint32_t appliedStateSeq = 0;
+    uint32_t rxRejected = 0;
     uint8_t txPending = 0;
     uint32_t out0Off = 0;
     uint32_t defHandle = 0;
@@ -190,6 +194,17 @@ uint32_t waitWorker(uint32_t timeoutMs)
 void onState(void *ctx, int up)
 {
     (void)ctx;
+    if (gFrpc.rxLock) {
+        IOLockLock(gFrpc.rxLock);
+        __atomic_add_fetch(&gFrpc.stateSeq, 1u, __ATOMIC_ACQ_REL);
+        if (!up) {
+            gFrpc.rxCount = 0u;
+            gFrpc.rxHead = 0u;
+        }
+        IOLockUnlock(gFrpc.rxLock);
+    } else {
+        __atomic_add_fetch(&gFrpc.stateSeq, 1u, __ATOMIC_ACQ_REL);
+    }
     __atomic_store_n(&gFrpc.chUp, up ? 1u : 0u, __ATOMIC_RELEASE);
     native_fastrpc_stats[10] = up ? 1 : 0;
     wakeWorker(kEvState);
@@ -204,6 +219,7 @@ void onRx(void *ctx, const uint8_t *data, uint32_t length)
         RxSlot &slot = gFrpc.rxQ[(gFrpc.rxHead + gFrpc.rxCount) % kFrpcRxQueue];
         memcpy(slot.data, data, length);
         slot.len = length;
+        slot.seq = __atomic_load_n(&gFrpc.stateSeq, __ATOMIC_ACQUIRE);
         gFrpc.rxCount++;
     }
     IOLockUnlock(gFrpc.rxLock);
@@ -211,17 +227,21 @@ void onRx(void *ctx, const uint8_t *data, uint32_t length)
     wakeWorker(kEvRx);
 }
 
-int popRx(uint8_t *out, uint32_t cap)
+int popRx(uint8_t *out, uint32_t cap, uint32_t expectedSeq)
 {
     if (!gFrpc.rxLock) return 0;
     int len = 0;
     IOLockLock(gFrpc.rxLock);
-    if (gFrpc.rxCount > 0 && gFrpc.rxQ[gFrpc.rxHead].len <= cap) {
+    while (gFrpc.rxCount > 0) {
         RxSlot &slot = gFrpc.rxQ[gFrpc.rxHead];
-        memcpy(out, slot.data, slot.len);
-        len = static_cast<int>(slot.len);
         gFrpc.rxHead = (gFrpc.rxHead + 1u) % kFrpcRxQueue;
         gFrpc.rxCount--;
+        if (slot.seq != expectedSeq) continue;
+        if (slot.len <= cap) {
+            memcpy(out, slot.data, slot.len);
+            len = static_cast<int>(slot.len);
+            break;
+        }
     }
     IOLockUnlock(gFrpc.rxLock);
     return len;
@@ -493,13 +513,12 @@ void queueStage(uint8_t stage)
 void pumpTx()
 {
     if (!gFrpc.txPending || !gFrpc.ch || !__atomic_load_n(&gFrpc.chUp, __ATOMIC_ACQUIRE)) return;
-    const uint64_t ep = sheng_adsp_channel_epoch(gFrpc.ch);
-    if (ep == 0u) return;
-    const int rc = sheng_adsp_send_epoch(gFrpc.ch, &gFrpc.msg, static_cast<uint32_t>(sizeof(gFrpc.msg)), ep);
+    if (gFrpc.activeEpoch == 0u) return;
+    const int rc = sheng_adsp_send_epoch(gFrpc.ch, &gFrpc.msg, static_cast<uint32_t>(sizeof(gFrpc.msg)), gFrpc.activeEpoch);
     if (rc == 0) {
         gFrpc.txPending = 0u;
-        gFrpc.txEpoch = ep;
-        gFrpc.txStage = gFrpc.stage;
+        gFrpc.txCtx = gFrpc.msg.ctx;
+        gFrpc.txInFlight = 1u;
         native_fastrpc_stats[12] = native_fastrpc_stats[12] + 1;
     }
 }
@@ -512,11 +531,14 @@ void handleRx(const uint8_t *rx, uint32_t len)
     native_fastrpc_stats[1] = rv;
 
     const uint8_t st = gFrpc.stage;
-    /* I4-5: ignore replies that do not match the outstanding stage request id. */
-    if (st != 9u && st != 0u && gFrpc.txStage != 0u && rctx != (uint64_t)gFrpc.txStage) {
-        native_fastrpc_stats[15] = native_fastrpc_stats[15] + 1;
+    /* B5-1 / M5-2: verify exact wire rctx against in-flight msg.ctx across ALL stages (including stage 9);
+     * clear txInFlight before advancing so duplicate replies are rejected without touching stats[15] (ro). */
+    if (st == 0u || !gFrpc.txInFlight || rctx != gFrpc.txCtx) {
+        gFrpc.rxRejected++;
         return;
     }
+    gFrpc.txInFlight = 0u;
+    gFrpc.txCtx = 0u;
     if (st == 9u) {
         if (rv != 0) {
             gFrpc.stage = 10u;
@@ -602,37 +624,34 @@ void fastrpcThread(void *, wait_result_t)
     for (;;) {
         const uint32_t waitMs = (gFrpc.stage == 2u || gFrpc.txPending) ? 200u : 5000u;
         (void)waitWorker(waitMs);
-        const bool up = __atomic_load_n(&gFrpc.chUp, __ATOMIC_ACQUIRE) != 0u;
-        if (!up) {
-            if (gFrpc.ch) sheng_adsp_cancel_all(gFrpc.ch);
-            /* I4-5: drop any RX that belonged to the previous link. */
-            if (gFrpc.rxLock) {
-                IOLockLock(gFrpc.rxLock);
-                gFrpc.rxCount = 0u;
-                gFrpc.rxHead = 0u;
-                IOLockUnlock(gFrpc.rxLock);
-            }
-            if (gFrpc.stage != 0u) {
+        int linkUp = 0;
+        uint64_t curEpoch = 0u;
+        sheng_adsp_channel_snapshot(gFrpc.ch, &linkUp, &curEpoch);
+        const uint32_t curSeq = __atomic_load_n(&gFrpc.stateSeq, __ATOMIC_ACQUIRE);
+        if (!linkUp || curEpoch == 0u || curSeq != gFrpc.appliedStateSeq || curEpoch != gFrpc.activeEpoch) {
+            if (gFrpc.ch && (!linkUp || curEpoch != gFrpc.activeEpoch)) sheng_adsp_cancel_all(gFrpc.ch);
+            if (gFrpc.stage != 0u || gFrpc.txPending || gFrpc.txInFlight) {
                 qcom_flis_shutdown(&gFrpc.flis);
                 gFrpc.stage = 0u;
                 gFrpc.txPending = 0u;
-                gFrpc.txStage = 0u;
-                gFrpc.txEpoch = 0u;
+                gFrpc.txInFlight = 0u;
+                gFrpc.txCtx = 0u;
                 native_fastrpc_stats[0] = 0;
             }
-            gFrpc.linkSeq++;
-            continue;
+            gFrpc.appliedStateSeq = curSeq;
+            gFrpc.activeEpoch = (linkUp && curEpoch != 0u) ? curEpoch : 0u;
+            if (!linkUp || curEpoch == 0u) continue;
         }
         if (gFrpc.stage == 0u) {
             queueStage(1u);
-        } else if (gFrpc.stage == 2u && !gFrpc.txPending &&
+        } else if (gFrpc.stage == 2u && !gFrpc.txPending && !gFrpc.txInFlight &&
                    &sheng_qrtr_servloc_answered && sheng_qrtr_servloc_answered() >= 7u) {
             queueStage(4u);
         }
         pumpTx();
         uint8_t rx[kFrpcRxMax];
         for (unsigned n = 0; n < 128u; ++n) {
-            const int len = popRx(rx, sizeof(rx));
+            const int len = popRx(rx, sizeof(rx), gFrpc.appliedStateSeq);
             if (len <= 0) break;
             handleRx(rx, static_cast<uint32_t>(len));
         }

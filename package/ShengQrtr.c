@@ -44,7 +44,10 @@ static volatile uint32_t gServlocAns;
 static int send(void *context, const uint8_t *packet, uint32_t length)
 {
     (void)context;
-    return sheng_adsp_send(gChannel, packet, length) ? -1 : 0;
+    if (!gChannel) return -1;
+    const uint64_t ep = sheng_adsp_channel_epoch(gChannel);
+    if (ep == 0u) return -1;
+    return sheng_adsp_send_epoch(gChannel, packet, length, ep) ? -1 : 0;
 }
 
 static void hex(char *out, unsigned *at, unsigned cap, uint32_t value)
@@ -112,6 +115,17 @@ static void linkState(void *context, int up)
         native_qrtr_stats[0] = 2;
         qcom_qrtr_start(&gQrtr);
     } else {
+        /* I5-9B: notify consumers (e.g. ALS) that all remote services went away and reset servloc count. */
+        if (gQrtr.service_hook) {
+            for (unsigned i = 0; i < gQrtr.remote_count; ++i) {
+                gQrtr.service_hook(gQrtr.service_hook_context, &gQrtr,
+                                   gQrtr.remote[i].service, gQrtr.remote[i].instance,
+                                   gQrtr.remote[i].node, gQrtr.remote[i].port, 0);
+            }
+        }
+        gQrtr.remote_count = 0;
+        gQrtr.remote_node = QCOM_QRTR_NODE_BROADCAST;
+        __atomic_store_n(&gServlocAns, 0u, __ATOMIC_RELEASE);
         native_qrtr_stats[11]++;
         native_qrtr_stats[0] = 1;
     }

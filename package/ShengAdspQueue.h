@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Pure C helpers for ADSP TX queue message lifecycle. Shared by AdspProbe.cpp and host tests so
- * MsgSending/cancel/Again/deadline races are exercised against the same state machine as production. */
+ * MsgSending/cancel/Again/Fail/deadline races are exercised against the same state machine as production. */
 #ifndef SHENG_ADSP_QUEUE_H
 #define SHENG_ADSP_QUEUE_H
 #include <stdint.h>
@@ -18,9 +18,16 @@ enum {
 };
 
 enum {
-    SHENG_ADSP_AFTER_KEEP = 0,
-    SHENG_ADSP_AFTER_DROP = 1,
-    SHENG_ADSP_AFTER_DEQUEUE = 2
+    SHENG_ADSP_AFTER_KEEP = 0,      /* re-queue (MsgQueued) ONLY for recoverable AGAIN */
+    SHENG_ADSP_AFTER_DROP = 1,      /* cancelled / stale / unrecoverable FAIL: drop without re-queue */
+    SHENG_ADSP_AFTER_DEQUEUE = 2    /* successfully submitted */
+};
+
+/* B5-3: distinguish confirmed pre-submit removal from in-flight MsgSending cancellation. */
+enum {
+    SHENG_ADSP_CANCEL_NONE = 0,      /* current_req_id not found in queue */
+    SHENG_ADSP_CANCEL_REMOVED = 1,   /* confirmed MsgQueued -> removed before GLINK submit */
+    SHENG_ADSP_CANCEL_IN_FLIGHT = 2  /* was MsgSending -> cancel_pending set; outcome unknown on wire */
 };
 
 typedef struct {
@@ -44,6 +51,9 @@ static inline int sheng_adsp_msg_is_stale(const ShengAdspMsgMeta *m, int link_up
     return 0;
 }
 
+/* B5-3: MsgQueued sets *current_cancelled_out = SHENG_ADSP_CANCEL_REMOVED;
+ * MsgSending sets cancel_pending = 1 and *current_cancelled_out = SHENG_ADSP_CANCEL_IN_FLIGHT
+ * so callers NEVER treat an in-flight TX as cleanly unsent before wire outcome is known. */
 static inline int sheng_adsp_msg_request_cancel(ShengAdspMsgMeta *m, uint64_t tag, uint64_t keep_tag,
                                                 int cancel_other, uint64_t current_req_id,
                                                 int *current_cancelled_out)
@@ -56,12 +66,13 @@ static inline int sheng_adsp_msg_request_cancel(ShengAdspMsgMeta *m, uint64_t ta
     } else {
         if (m->tag != tag) return 0;
     }
-    if (current_cancelled_out && current_req_id != 0u && m->req_id == current_req_id)
-        *current_cancelled_out = 1;
+    const int is_cur = (current_cancelled_out && current_req_id != 0u && m->req_id == current_req_id);
     if (m->state == SHENG_ADSP_MSG_SENDING) {
         m->cancel_pending = 1u;
+        if (is_cur) *current_cancelled_out = SHENG_ADSP_CANCEL_IN_FLIGHT;
         return 1;
     }
+    if (is_cur) *current_cancelled_out = SHENG_ADSP_CANCEL_REMOVED;
     m->state = SHENG_ADSP_MSG_CANCELLED;
     m->length = 0u;
     m->tag = 0u;
@@ -71,6 +82,7 @@ static inline int sheng_adsp_msg_request_cancel(ShengAdspMsgMeta *m, uint64_t ta
     return 1;
 }
 
+/* I5-10: ONLY SHENG_ADSP_SEND_AGAIN may re-queue; SHENG_ADSP_SEND_FAIL always drops. */
 static inline int sheng_adsp_msg_after_send(ShengAdspMsgMeta *m, int send_rc, int link_up,
                                             uint64_t link_epoch, uint64_t now_ms)
 {
@@ -81,7 +93,8 @@ static inline int sheng_adsp_msg_after_send(ShengAdspMsgMeta *m, int send_rc, in
         m->cancel_pending = 0u;
         return SHENG_ADSP_AFTER_DEQUEUE;
     }
-    if (m->cancel_pending || sheng_adsp_msg_is_stale(m, link_up, link_epoch, now_ms)) {
+    if (send_rc != SHENG_ADSP_SEND_AGAIN || m->cancel_pending ||
+        sheng_adsp_msg_is_stale(m, link_up, link_epoch, now_ms)) {
         m->state = SHENG_ADSP_MSG_CANCELLED;
         m->length = 0u;
         m->tag = 0u;
