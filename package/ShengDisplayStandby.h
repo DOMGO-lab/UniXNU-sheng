@@ -327,8 +327,9 @@ static inline struct sheng_disp_standby_decision sheng_disp_standby_plan(
         return d;
     }
     if (mode < SHENG_DISP_MODE_SOFT) {
-        // Runtime downgrade from mode 2/3 -> 0/1 while asleep must cleanly wake the display.
-        if (state == SHENG_DISP_STATE_ASLEEP || state == SHENG_DISP_STATE_SLEEPING) {
+        // Runtime downgrade from mode 2/3 -> 0/1 while asleep must cleanly wake the display,
+        // EXCEPT during platform system sleep (defer exit/fault-recovery until explicit wake_async()).
+        if (!in_system_sleep && (state == SHENG_DISP_STATE_ASLEEP || state == SHENG_DISP_STATE_SLEEPING)) {
             d.action = SHENG_DISP_ACTION_EXIT_CLKGATE;
             d.next_state = SHENG_DISP_STATE_WAKING;
         }
@@ -381,15 +382,11 @@ static inline struct sheng_disp_exit_result sheng_disp_standby_after_exit(
         r.next_state = SHENG_DISP_STATE_FAULTED;
         return r;
     }
-    /* Any failed wake (panel cold-init, clock ungate, or DCS/INTF failure) stays ASLEEP for bounded retry
-     * rather than jumping straight to AWAKE with a failed exit or stranding mmio_ready=0. */
-    if (panel_needs_init || !ok) {
-        r.next_state = SHENG_DISP_STATE_ASLEEP;
-        r.need_retry = 1;
-        r.clear_wait_needed = 0;
-        return r;
-    }
-    r.next_state = SHENG_DISP_STATE_AWAKE;
+    /* Any failed wake (panel cold-init, clock ungate, or quiesced DCS/INTF failure) stays ASLEEP for
+     * bounded retry rather than jumping straight to AWAKE or stranding mmio_ready=0. */
+    r.next_state = SHENG_DISP_STATE_ASLEEP;
+    r.need_retry = 1;
+    r.clear_wait_needed = 0;
     return r;
 }
 
@@ -458,7 +455,7 @@ struct sheng_disp_standby_audit {
     uint32_t requested_mode;
     uint32_t active_mode;
     int32_t  stage;          // 0=off, 1=mapped, 2=sampled, 3=active-ready, <0=init error
-    uint32_t mmio_ready;     // 1 if MDSS_GDSC PWR_ON && AHB !CLK_OFF
+    uint32_t mmio_ready;     // hw audit: 1 if MDSS_GDSC PWR_ON && AHB running && MDP CBCR running (published gMmioReady also gates on state/sleep/clocksGated)
     uint32_t samples;
     // DISP_CC
     uint32_t mdss_gdsc;

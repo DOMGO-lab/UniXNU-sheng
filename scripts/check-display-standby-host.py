@@ -92,7 +92,7 @@ if '__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)' not in standby_sr
 exit_start = standby_src.index('bool executeExitStandby(')
 exit_end = standby_src.index('void standbyWorkerThread(', exit_start)
 exit_body = standby_src[exit_start:exit_end]
-for marker in ('sheng_panel_power_needs_init()', 'if (!panelInitFailed) {', 'else if (!finalRestore)'):
+for marker in ('sheng_panel_power_needs_init()', 'if (!panelInitFailed) {', 'if ((panelInitFailed || !ok) && !finalRestore)'):
     if marker not in exit_body:
         raise SystemExit(f'FAIL: executeExitStandby() missing panel-init failure guard {marker!r}')
 if 'sheng_disp_standby_after_exit_ex(' not in standby_src:
@@ -159,15 +159,22 @@ mmio_fn = standby_src[standby_src.index('extern "C" bool sheng_display_standby_m
 require('IOLockLock' not in mmio_fn and 'IOSleep' not in mmio_fn and 'wantOff' not in mmio_fn, 'mmio_ready must be lock-free and side-effect-free')
 require('sheng_disp_dpu_mmio_hw_ready(' in standby_src, 'sampleAuditLocked must include MDP CBCR in mmio_ready')
 require('if (!ungateDispCcClocks(st)) {\n        return false;' in standby_src, 'executeExitStandby must stop on ungate failure')
-require('sheng_disp_standby_after_exit_ex(' in standby_src, 'workerMain must use sheng_disp_standby_after_exit_ex with clocksGated')
-require('sheng_disp_publish_mmio_ready_after_exit(' in standby_src, 'workerMain must use sheng_disp_publish_mmio_ready_after_exit')
+worker_fn = standby_src[standby_src.index('void standbyWorkerThread('):standby_src.index('bool standbyWaitAwakeSlow()')]
+exit_fn = standby_src[standby_src.index('bool executeExitStandby('):standby_src.index('void standbyWorkerThread(')]
+require('sheng_disp_standby_after_exit_ex(' in worker_fn and 'isClocksGated(st) ? 1 : 0' in worker_fn, 'standbyWorkerThread must pass isClocksGated(st) to sheng_disp_standby_after_exit_ex')
+require('sheng_disp_publish_mmio_ready_after_exit(' in worker_fn and 'st->audit.mmio_ready' in worker_fn, 'standbyWorkerThread must publish via sheng_disp_publish_mmio_ready_after_exit')
+require('sysSleeping ? 1 : 0' in worker_fn, 'standbyWorkerThread must pass sysSleeping to sheng_disp_standby_plan')
+require('sheng_disp_dpu_mmio_hw_ready(gdsc, ahb, mdp)' in exit_fn, 'executeExitStandby must re-verify DISP_CC hardware readiness before DSI/MDP')
+require('if ((panelInitFailed || !ok) && !finalRestore)' in exit_fn and 'setScanoutActive(st, false);' in exit_fn, 'executeExitStandby must quiesce pipeline before returning false on partial wake failure')
+require('!isScanoutActive(st)' in quiesce_body and 'st->inSystemSleep = true;' in quiesce_body, 'sleep_quiesce must guard bias-cut/clock-gate on !isScanoutActive(st) and always clear gMmioReady')
 require('sheng_disp_cbcr_is_running(rd32(cc, rreg))' in standby_src, 'gateDispCcClocks rollback must check sheng_disp_cbcr_is_running')
 require('sheng_disp_cbcr_is_running(rd32(cc, reg))' in standby_src, 'ungateDispCcClocks must check sheng_disp_cbcr_is_running')
-require('__atomic_load_n(&st->clocksGated, __ATOMIC_ACQUIRE)' in standby_src, 'clocksGated must be accessed atomically')
+require('__atomic_load_n(&st->clocksGated, __ATOMIC_ACQUIRE)' in standby_src and 'st->clocksGated =' not in standby_src, 'clocksGated must only be accessed atomically')
 ctrl_fn = standby_src[standby_src.index('extern "C" int sheng_display_standby_control('):standby_src.index('extern "C" void sheng_display_standby_notify(')]
 require('if (isClocksGated(st)) {' in ctrl_fn and 'st->state = SHENG_DISP_STATE_ASLEEP;' in ctrl_fn, 'control() FAULTED reset with gated clocks must route through ASLEEP ungate recovery')
 require('!isClocksGated(st) && st->audit.mmio_ready != 0u' in notify_body, 'notify(false) must require !clocksGated && audit.mmio_ready')
 wake_fn = standby_src[standby_src.index('extern "C" void sheng_display_standby_wake_async('):standby_src.index('extern "C" int sheng_dpu_vblank_register(')]
-require('!st->active' in wake_fn and '!st->workerStarted) return;' not in wake_fn, 'wake_async() must resync gMmioReady even on no-worker audited instances')
+require('!st->active' in wake_fn and '!st->workerStarted) return;' not in wake_fn and 'syncMmioReadyLocked(st, st->audit.mmio_ready != 0u);' in wake_fn, 'wake_async() must resync gMmioReady even on no-worker audited instances')
+require('syncMmioReadyLocked(st, st->audit.mmio_ready != 0u);' in wait_body, 'standbyWaitAwakeSlow() must resync gMmioReady before returning true')
 
-print('PASS: display standby, KTZ8866 BL_EN, and R6/R7 mmio_ready wiring invariants')
+print('PASS: display standby, KTZ8866 BL_EN, and R6/R7/R8 mmio_ready wiring invariants')

@@ -363,6 +363,23 @@ static void test_mmio_ready_and_ungate_failure_contract(void)
     /* If clocks are STILL gated or audit fails, FAULTED publishes mmio_ready=0 */
     CHECK(sheng_disp_publish_mmio_ready_after_exit(0, 0, SHENG_DISP_STATE_FAULTED, 0, 1, 1u) == 0);
     CHECK(sheng_disp_publish_mmio_ready_after_exit(0, 0, SHENG_DISP_STATE_FAULTED, 0, 0, 0u) == 0);
+
+    /* R8 Important 5: gated FAULTED reset routed to ASLEEP during system sleep (mode=OFF/AUDIT) MUST defer wake until wake_async */
+    d = sheng_disp_standby_plan(SHENG_DISP_MODE_OFF, SHENG_DISP_STATE_ASLEEP, 0, 1, 0u);
+    CHECK(d.action == SHENG_DISP_ACTION_NONE && d.next_state == SHENG_DISP_STATE_ASLEEP);
+    d = sheng_disp_standby_plan(SHENG_DISP_MODE_AUDIT, SHENG_DISP_STATE_ASLEEP, 0, 1, 0u);
+    CHECK(d.action == SHENG_DISP_ACTION_NONE && d.next_state == SHENG_DISP_STATE_ASLEEP);
+    /* Once wake_async() clears in_system_sleep=0, mode=OFF/AUDIT cleanly triggers EXIT_CLKGATE recovery */
+    d = sheng_disp_standby_plan(SHENG_DISP_MODE_OFF, SHENG_DISP_STATE_ASLEEP, 0, 0, 0u);
+    CHECK(d.action == SHENG_DISP_ACTION_EXIT_CLKGATE && d.next_state == SHENG_DISP_STATE_WAKING);
+
+    /* R8 Important 6: SLEEPING -> downgrade OFF -> completes to ASLEEP -> ungate fails -> stays protected */
+    CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_OFF, SHENG_DISP_STATE_SLEEPING, 0) == SHENG_DISP_WAIT_WAKE);
+    d = sheng_disp_standby_plan(SHENG_DISP_MODE_OFF, SHENG_DISP_STATE_ASLEEP, 0, 0, 0u);
+    CHECK(d.action == SHENG_DISP_ACTION_EXIT_CLKGATE && d.next_state == SHENG_DISP_STATE_WAKING);
+    er = sheng_disp_standby_after_exit_ex(d.action, 0, 0, 1, 0u);
+    CHECK(er.next_state == SHENG_DISP_STATE_ASLEEP && er.need_retry == 1 && er.clear_wait_needed == 0);
+    CHECK(sheng_disp_publish_mmio_ready_after_exit(0, er.need_retry, er.next_state, 0, 1, 0u) == 0);
 }
 
 int main(void)
