@@ -380,6 +380,72 @@ static void test_mmio_ready_and_ungate_failure_contract(void)
     er = sheng_disp_standby_after_exit_ex(d.action, 0, 0, 1, 0u);
     CHECK(er.next_state == SHENG_DISP_STATE_ASLEEP && er.need_retry == 1 && er.clear_wait_needed == 0);
     CHECK(sheng_disp_publish_mmio_ready_after_exit(0, er.need_retry, er.next_state, 0, 1, 0u) == 0);
+
+    /* ---- Round 9 sequential-event tests tracking state, clocksGated, scanout/panel confirmation, waitNeeded, mmioReady ---- */
+
+    /* R9.1 (Blocker 1): INTF partial start + rollback INTF stop timeout -> rollback_confirmed=0:
+     * MUST NOT publish ASLEEP, keeps scanoutActive=1, blocks bias-cut/clock-gate in sleep_quiesce,
+     * and allows a subsequent notify(true) to plan ENTER_CLKGATE to retry the real stop. */
+    {
+        uint32_t state = SHENG_DISP_STATE_WAKING;
+        int clocks_gated = 0, scanout_active = 1, panel_quiesced = 0;
+        int rb_ok = sheng_disp_exit_rollback_confirmed(0, 0);
+        CHECK(rb_ok == 0);
+        struct sheng_disp_exit_result er9 = sheng_disp_standby_after_exit_r9(
+            SHENG_DISP_ACTION_EXIT_CLKGATE, 0, 0, clocks_gated, rb_ok, 0u);
+        state = er9.next_state;
+        CHECK(state == SHENG_DISP_STATE_AWAKE && er9.next_consec_timeouts == 1u && er9.clear_wait_needed == 0);
+        CHECK(sheng_disp_sleep_quiesce_can_power_off(state, scanout_active, panel_quiesced) == 0);
+        struct sheng_disp_standby_decision d9 = sheng_disp_standby_plan(SHENG_DISP_MODE_CLKGATE, state, 1, 0, er9.next_consec_timeouts);
+        CHECK(d9.action == SHENG_DISP_ACTION_ENTER_CLKGATE && d9.next_state == SHENG_DISP_STATE_SLEEPING);
+    }
+
+    /* R9.2 (Important 2): Dual SLEEP_OUT partial success + rollback DCS failure -> intf_stopped=1, panel_quiesced=0:
+     * rollback_confirmed=0 -> MUST NOT publish bias-cut-permitting ASLEEP. */
+    {
+        int rb_ok = sheng_disp_exit_rollback_confirmed(1, 0);
+        CHECK(rb_ok == 0);
+        struct sheng_disp_exit_result er9 = sheng_disp_standby_after_exit_r9(
+            SHENG_DISP_ACTION_EXIT_SOFT, 0, 0, 0, rb_ok, 0u);
+        CHECK(er9.next_state == SHENG_DISP_STATE_AWAKE && er9.clear_wait_needed == 0);
+        CHECK(sheng_disp_sleep_quiesce_can_power_off(er9.next_state, 0, 0) == 0);
+        int rb_good = sheng_disp_exit_rollback_confirmed(1, 1);
+        CHECK(rb_good == 1);
+        struct sheng_disp_exit_result er9_ok = sheng_disp_standby_after_exit_r9(
+            SHENG_DISP_ACTION_EXIT_SOFT, 0, 0, 0, rb_good, 0u);
+        CHECK(er9_ok.next_state == SHENG_DISP_STATE_ASLEEP && er9_ok.need_retry == 1 && er9_ok.clear_wait_needed == 0);
+        CHECK(sheng_disp_sleep_quiesce_can_power_off(er9_ok.next_state, 0, 1) == 1);
+    }
+
+    /* R9.3 (Important 3): First audit failure / diag row 0 fault / hardware recovery:
+     * audit failure revokes mmio_ready AND sets wait_needed=1; recovery restores both consistently. */
+    {
+        struct sheng_disp_readiness_sync rs = sheng_disp_sync_readiness(SHENG_DISP_STATE_AWAKE, 0, 0, 1u, 0);
+        CHECK(rs.mmio_ready == 1u && rs.wait_needed == 0u);
+        rs = sheng_disp_sync_readiness(SHENG_DISP_STATE_AWAKE, 0, 0, 0u, 0);
+        CHECK(rs.mmio_ready == 0u && rs.wait_needed == 1u);
+        rs = sheng_disp_sync_readiness(SHENG_DISP_STATE_AWAKE, 0, 0, 1u, 0);
+        CHECK(rs.mmio_ready == 1u && rs.wait_needed == 0u);
+        rs = sheng_disp_sync_readiness(SHENG_DISP_STATE_AWAKE, 0, 0, 1u, 1);
+        CHECK(rs.mmio_ready == 1u && rs.wait_needed == 1u);
+    }
+
+    /* R9.4 (Important 5): Ungated FAULTED after DISP_CC hw-check exhausts retries while scanout_active=0 ->
+     * sysctl fault reset MUST route through ASLEEP (need_worker_restore=1, wait_needed=1, mmio_ready_clear=1)
+     * so the worker restores DSI/INTF/VBlank before AWAKE! */
+    {
+        struct sheng_disp_fault_reset_decision fr = sheng_disp_fault_reset_plan(0, 0, 0);
+        CHECK(fr.need_worker_restore == 1 && fr.next_state == SHENG_DISP_STATE_ASLEEP &&
+              fr.clear_want_off == 1 && fr.wait_needed == 1u && fr.mmio_ready_clear == 1u);
+        struct sheng_disp_standby_decision d9 = sheng_disp_standby_plan(SHENG_DISP_MODE_SOFT, fr.next_state, 0, 0, 0u);
+        CHECK(d9.action == SHENG_DISP_ACTION_EXIT_SOFT && d9.next_state == SHENG_DISP_STATE_WAKING);
+        struct sheng_disp_exit_result er9 = sheng_disp_standby_after_exit_r9(d9.action, 1, 0, 0, 1, 0u);
+        CHECK(er9.next_state == SHENG_DISP_STATE_AWAKE && er9.clear_wait_needed == 1);
+        fr = sheng_disp_fault_reset_plan(1, 0, 0);
+        CHECK(fr.need_worker_restore == 1 && fr.next_state == SHENG_DISP_STATE_ASLEEP && fr.wait_needed == 1u && fr.mmio_ready_clear == 1u);
+        fr = sheng_disp_fault_reset_plan(0, 1, 0);
+        CHECK(fr.need_worker_restore == 0 && fr.next_state == SHENG_DISP_STATE_AWAKE);
+    }
 }
 
 int main(void)

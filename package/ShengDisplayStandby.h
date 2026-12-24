@@ -390,6 +390,11 @@ static inline struct sheng_disp_exit_result sheng_disp_standby_after_exit(
     return r;
 }
 
+static inline int sheng_disp_exit_rollback_confirmed(int intf_stopped, int panel_quiesced)
+{
+    return (intf_stopped && panel_quiesced) ? 1 : 0;
+}
+
 static inline struct sheng_disp_exit_result sheng_disp_standby_after_exit_ex(
     uint32_t action,
     int ok,
@@ -404,6 +409,64 @@ static inline struct sheng_disp_exit_result sheng_disp_standby_after_exit_ex(
         r.clear_wait_needed = 0;
     }
     return r;
+}
+
+/* Round 9 exit outcome: when rollback after a partial wake failure cannot be confirmed (INTF stop timed out
+ * or panel SLEEP_IN DCS failed), never publish ASLEEP (which would let sleep_quiesce() cut panel bias / gate
+ * clocks or skip a subsequent screen-off stop). Keep AWAKE (or FAULTED once retries exhaust) with wait_needed
+ * preserved so a subsequent notify(true) or sleep_quiesce() retries the real stop sequence. */
+static inline struct sheng_disp_exit_result sheng_disp_standby_after_exit_r9(
+    uint32_t action,
+    int ok,
+    int panel_needs_init,
+    int clocks_gated,
+    int rollback_confirmed,
+    uint32_t consec_timeouts)
+{
+    struct sheng_disp_exit_result r = sheng_disp_standby_after_exit_ex(
+        action, ok, panel_needs_init, clocks_gated, consec_timeouts);
+    if (!ok && action != SHENG_DISP_ACTION_ABORT_TO_AWAKE &&
+        r.next_state == SHENG_DISP_STATE_ASLEEP && !rollback_confirmed) {
+        r.next_state = SHENG_DISP_STATE_AWAKE;
+        r.need_retry = 0;
+        r.clear_wait_needed = 0;
+    }
+    return r;
+}
+
+/* Pure fault-reset decision shared by production control() and host tests: if clocks remain gated,
+ * scanout is still stopped (e.g. DISP_CC hw-check exhausted retries while SOFT-asleep), or panel
+ * requires cold init, route through ASLEEP with wait protection so the worker runs full restore. */
+struct sheng_disp_fault_reset_decision {
+    uint32_t next_state;
+    int clear_want_off;
+    int need_worker_restore;
+    uint32_t wait_needed;
+    uint32_t mmio_ready_clear;
+};
+
+static inline struct sheng_disp_fault_reset_decision sheng_disp_fault_reset_plan(
+    int clocks_gated,
+    int scanout_active,
+    int panel_needs_init)
+{
+    struct sheng_disp_fault_reset_decision d = {SHENG_DISP_STATE_AWAKE, 0, 0, 0u, 0u};
+    if (clocks_gated || !scanout_active || panel_needs_init) {
+        d.next_state = SHENG_DISP_STATE_ASLEEP;
+        d.clear_want_off = 1;
+        d.need_worker_restore = 1;
+        d.wait_needed = 1u;
+        d.mmio_ready_clear = 1u;
+    }
+    return d;
+}
+
+static inline int sheng_disp_sleep_quiesce_can_power_off(
+    uint32_t state,
+    int scanout_active,
+    int panel_quiesced)
+{
+    return (state == SHENG_DISP_STATE_ASLEEP && !scanout_active && panel_quiesced) ? 1 : 0;
 }
 
 // Decision for a display flip calling sheng_display_standby_wait_awake(): a late lockscreen frame arriving during
@@ -455,7 +518,7 @@ struct sheng_disp_standby_audit {
     uint32_t requested_mode;
     uint32_t active_mode;
     int32_t  stage;          // 0=off, 1=mapped, 2=sampled, 3=active-ready, <0=init error
-    uint32_t mmio_ready;     // hw audit: 1 if MDSS_GDSC PWR_ON && AHB running && MDP CBCR running (published gMmioReady also gates on state/sleep/clocksGated)
+    uint32_t mmio_ready;     // hw audit: 1 if MDSS_GDSC PWR_ON && AHB !CLK_OFF && MDP ENABLE && !CLK_OFF (published gMmioReady also gates on state/sleep/clocksGated)
     uint32_t samples;
     // DISP_CC
     uint32_t mdss_gdsc;
@@ -594,6 +657,28 @@ static inline int sheng_disp_mmio_ready_state(uint32_t state, int in_system_slee
                                               int clocks_gated, uint32_t audit_mmio_ready) {
     if (in_system_sleep || clocks_gated || !audit_mmio_ready) return 0;
     return (state == SHENG_DISP_STATE_AWAKE || state == SHENG_DISP_STATE_FAULTED) ? 1 : 0;
+}
+
+/* Unified readiness + wait-protection decision shared by production audit/diag/control/wake paths and host tests.
+ * Whenever published mmio_ready is 0 (audit failed, clocks gated, system sleep, or non-AWAKE) or want_off is set,
+ * wait_needed MUST be 1 so wait_awake() never fast-paths past !mmio_ready and re-audits on recovery. */
+struct sheng_disp_readiness_sync {
+    uint32_t mmio_ready;
+    uint32_t wait_needed;
+};
+
+static inline struct sheng_disp_readiness_sync sheng_disp_sync_readiness(
+    uint32_t state,
+    int in_system_sleep,
+    int clocks_gated,
+    uint32_t audit_mmio_ready,
+    int want_off)
+{
+    struct sheng_disp_readiness_sync r;
+    const int ready = sheng_disp_mmio_ready_state(state, in_system_sleep, clocks_gated, audit_mmio_ready);
+    r.mmio_ready = ready ? 1u : 0u;
+    r.wait_needed = (ready && !want_off && state == SHENG_DISP_STATE_AWAKE) ? 0u : 1u;
+    return r;
 }
 
 static inline int sheng_disp_publish_mmio_ready_after_exit(int ok, int need_retry, uint32_t next_state,
