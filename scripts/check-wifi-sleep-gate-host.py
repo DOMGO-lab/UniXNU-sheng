@@ -27,7 +27,7 @@ def fail(message):
 
 
 net = (PACKAGE / 'WifiNet.cpp').read_text()
-for marker in ('ShengWifiSleepGate.h', 'sheng_wifi_sleep_gate_request(&gSleepGate, sleeping)', 'sheng_wifi_sleep_gate_next(&gSleepGate, want)',
+for marker in ('ShengWifiSleepGate.h', 'sheng_wifi_sleep_gate_request(&gSleepGate, sleeping)', 'sheng_wifi_sleep_gate_next_seq(&gSleepGate, want, seq)',
                'extern "C" void sheng_wifi_sleep_radio(int sleeping) { sleep_radio_request(sleeping ? 1 : 0); }'):
     if marker not in net:
         fail(f'WifiNet.cpp missing {marker!r}')
@@ -77,4 +77,12 @@ if not (enter.index('nw_wifi_m3_request(1);') < enter.rindex('power_unlock();'))
 aspm_blk = probe[probe.index('if (gAspmLock) {'):probe.index('for (unsigned i = 0; i < s.count; ++i) s.saved[i]')]
 if not (aspm_blk.index('IOLockLock(gAspmLock);') < aspm_blk.index('s.aspmWasOn =') < aspm_blk.index('IOLockUnlock(gAspmLock);')):
     fail('WifiProbe.cpp must snapshot s.aspmWasOn while holding gAspmLock')
+if not (enter.index('nw_wifi_m3_request(1);') < enter.index('gSleepLink = ShengWifiLinkM3;') < enter.rindex('power_unlock();')):
+    fail('sleep_radio_enter must set gSleepLink = ShengWifiLinkM3 under power_lock() immediately upon submitting M3')
+if 'if (!gSleepRadioOff)' not in enter or 'gSleepLink == ShengWifiLinkL2' not in enter:
+    fail('sleep_radio_enter must support re-entering M3/L2 when gSleepRadioOff is already true after mid-wake abort')
+if not (scan.index('power_lock();') < scan.index('nw_wifi_scan_frequencies(') < scan.rindex('power_unlock();')):
+    fail('kScanReq must re-validate state and submit nw_wifi_scan_frequencies() under power_lock()')
+if 'gAssocEpoch' not in net:
+    fail('WifiNet.cpp must order disconnect/connect link notifications with gAssocEpoch')
 print('wifi sleep gate wiring: PASS')

@@ -49,7 +49,7 @@ int main(void)
 
     // A wake that arrives while the sleep transition runs is recorded and applied by the owner.
     {
-        struct sheng_wifi_sleep_gate g = {0, 0};
+        struct sheng_wifi_sleep_gate g = {0, 0, 0};
         assert(sheng_wifi_sleep_gate_request(&g, 1) == 1);
         uint32_t want = sheng_wifi_sleep_gate_target(&g);
         assert(want == 1);
@@ -79,13 +79,34 @@ int main(void)
 
     // 4. Stale ioctl recovery (try_recover) must NEVER overwrite a platform WillSleep (desired == 1).
     {
-        struct sheng_wifi_sleep_gate g = { 1u, 0u };
+        struct sheng_wifi_sleep_gate g = { 1u, 0u, 0u };
         assert(sheng_wifi_sleep_gate_try_recover(&g) == 0);
         assert(sheng_wifi_sleep_gate_target(&g) == 1u);
         g.desired = 0u;
         assert(sheng_wifi_sleep_gate_try_recover(&g) == 1);
         assert(sheng_wifi_sleep_gate_next(&g, 0u) == 0);
         puts("ok try_recover never overwrites platform sleep request");
+    }
+
+    // 5. Rapid 0->1->0 gate reversal during wake: next_seq() MUST detect seq change and replay deferred power-on.
+    {
+        struct sheng_wifi_sleep_gate g = { 0u, 0u, 0u };
+        assert(sheng_wifi_sleep_gate_request(&g, 0) == 1);
+        uint32_t seq0 = sheng_wifi_sleep_gate_seq(&g);
+        uint32_t want0 = sheng_wifi_sleep_gate_target(&g);
+        assert(want0 == 0u);
+        // While owner is in sleep_radio_leave(), rapid WillSleep (1) then WillNotSleep (0) arrive.
+        assert(sheng_wifi_sleep_gate_request(&g, 1) == 0);
+        assert(sheng_wifi_sleep_gate_request(&g, 0) == 0);
+        // Even though desired == 0 == want0, seq changed so owner MUST loop and apply deferred power-on.
+        assert(sheng_wifi_sleep_gate_next_seq(&g, want0, seq0) == 1);
+        uint32_t seq1 = sheng_wifi_sleep_gate_seq(&g);
+        uint32_t want1 = sheng_wifi_sleep_gate_target(&g);
+        assert(want1 == 0u && seq1 != seq0);
+        // With no further requests, owner releases cleanly (no spin on genuine L2/M3 failure).
+        assert(sheng_wifi_sleep_gate_next_seq(&g, want1, seq1) == 0);
+        assert(g.owner == 0u);
+        puts("ok rapid 0->1->0 reversal replayed by next_seq");
     }
     return 0;
 }

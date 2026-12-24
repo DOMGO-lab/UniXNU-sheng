@@ -565,6 +565,52 @@ int main() {
         on_connect_done(0); // join 2 completes
         assert(!gJoinPending);
     }
+    // Regression 11 (R4 Important 5a): A delayed disconnect_user_notify() from an older epoch MUST NOT
+    // tear down a newer association's link, while still delivering the cancelled join's kEvAssocDone.
+    gPower = true; gHwPowerOn = true; disconnect_queued = false; hold_disconnect = false;
+    gJoinPending = true; gAssocModern = false;
+    {
+        const uint8_t oldBssid[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01};
+        const uint8_t newBssid[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+        memcpy(physical.bssid, oldBssid, 6);
+        power_lock();
+        const DisconnectPlan stalePlan = disconnect_user_locked();
+        power_unlock();
+        assert(stalePlan.active && stalePlan.pendingJoin);
+        assert(memcmp(stalePlan.bssid, oldBssid, 6) == 0);
+        // Newer association supersedes stalePlan's epoch and brings the link UP:
+        disconnect_queued = false; physical.state = NW_STA_IDLE;
+        apple80211req arqNew = fixture(656, 0, 0);
+        assert(associate(arqNew) == 0 && gJoinPending);
+        memcpy(physical.bssid, newBssid, 6);
+        physical.state = NW_STA_UP;
+        on_connect_done(0);
+        assert((if_flags & IFF_RUNNING) != 0);
+        const size_t evBefore = sent.size();
+        // Now delayed stalePlan notification finally runs:
+        disconnect_user_notify(stalePlan);
+        assert((if_flags & IFF_RUNNING) != 0); // MUST NOT overwrite newer association's UP link!
+        int staleAssocDone = 0;
+        for (size_t i = evBefore; i < sent.size(); ++i) {
+            if (sent[i].code == kEvAssocDone) ++staleAssocDone;
+        }
+        assert(staleAssocDone == 1); // old cancelled join still got its completion event
+    }
+    // Regression 12 (R4 Important 5b): on_connect_done() after disconnect_user_locked() MUST NOT post link UP.
+    gPower = true; gHwPowerOn = true; if_flags = 0; disconnect_queued = false; hold_disconnect = false;
+    {
+        physical.state = NW_STA_IDLE;
+        apple80211req arqPre = fixture(656, 0, 0);
+        assert(associate(arqPre) == 0 && gJoinPending);
+        physical.state = NW_STA_UP;
+        power_lock();
+        const DisconnectPlan dplan = disconnect_user_locked();
+        power_unlock();
+        on_connect_done(0);
+        assert((if_flags & IFF_RUNNING) == 0);
+        disconnect_user_notify(dplan);
+        assert((if_flags & IFF_RUNNING) == 0);
+    }
         puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise and Apple80211 status IOCTLs");
 }
 '''
