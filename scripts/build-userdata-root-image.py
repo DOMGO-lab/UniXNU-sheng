@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Build the raw image flashed to the sheng `userdata` partition: the unchanged iPadOS OS and
-SystemOS disk images, byte for byte, behind a small manifest.
+"""Build the raw image flashed to the target sheng UFS root partition (`macos` for dual-boot or
+`userdata` for single-OS): the unchanged iPadOS/macOS OS and SystemOS disk images, byte for byte,
+behind a small manifest.
 
-Layout (all offsets from the first byte of the image, which is the first byte of `userdata`):
+Layout (all offsets from the first byte of the image, which is the first byte of the target partition):
 
     0x000000  manifest block (4096 bytes, see below), then zero padding to 1 MiB
     0x100000  window "OS"        the whole attached OS disk image (GPT + APFS), 1 MiB aligned

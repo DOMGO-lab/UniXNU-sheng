@@ -212,13 +212,18 @@ def parse_shngroot_block0(block0, total_bytes):
 
 def sha256_file_with_stat(path):
     h = hashlib.sha256()
-    with path.open('rb') as f:
-        st = os.fstat(f.fileno())
-        while True:
-            b = f.read(1024 * 1024)
-            if not b:
-                break
-            h.update(b)
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        with os.fdopen(fd, 'rb', closefd=False) as f:
+            while True:
+                b = f.read(1024 * 1024)
+                if not b:
+                    break
+                h.update(b)
+    finally:
+        os.close(fd)
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), h.hexdigest()
 
 
@@ -397,6 +402,10 @@ def snapshot_userdata_private(src_path):
     finally:
         os.close(src_fd)
     os.chmod(snap_path, 0o400)
+    # Lock down the private snapshot directory to 0500 (read+traverse only) to prevent
+    # directory-entry unlink/rename swaps while flashing; restored to 0700 only during cleanup.
+    # Note: host security model assumes no hostile root or same-UID process modifying permissions.
+    os.chmod(snap_dir.name, 0o500)
     return snap_dir, snap_path, h.hexdigest()
 
 
@@ -409,7 +418,7 @@ userdata_snap_dir = None
 userdata_snap_path = None
 if userdata is not None:
     manifest_path, userdata_manifest = load_userdata_manifest(userdata)
-    check_no_output_collision([userdata, manifest_path, image, reader, addon], output)
+    check_no_output_collision([userdata, manifest_path, image, reader, addon, camera], output)
     userdata_snap_dir, userdata_snap_path, _snap_copy_sha = snapshot_userdata_private(userdata)
     manifest_part = userdata_manifest.get('partition')
     if manifest_part not in VALID_PARTITIONS:
@@ -436,6 +445,8 @@ if userdata is not None:
             sys.exit(f'USERDATA manifest {manifest_path} has invalid image_sha256')
     (sparse_total_bytes, shngroot_image_bytes, block0_sha, expanded_image_sha,
      shngroot_entries, userdata_stat_id, userdata_file_sha) = inspect_sparse_root_image(userdata_snap_path)
+    if _snap_copy_sha != userdata_file_sha:
+        sys.exit('USERDATA private snapshot SHA-256 changed between copy and inspection; aborting fail-closed')
     if sparse_total_bytes != manifest_part_bytes:
         sys.exit(f'size conflict: sparse image covers {sparse_total_bytes} bytes but manifest partition_bytes is {manifest_part_bytes}')
     if shngroot_image_bytes != manifest_image_bytes:
@@ -459,13 +470,20 @@ if userdata is not None:
                 sys.exit(f'USERDATA manifest {manifest_path} {key} has duplicate entry name {nm!r}')
             seen_names.add(nm)
             b_off, b_sz, b_sha_hex = bin_map[nm]
-            if ('offset' in item and item['offset'] != b_off) or ('size' in item and item['size'] != b_sz):
+            if 'offset' not in item or 'size' not in item:
+                sys.exit(f'USERDATA manifest {manifest_path} {key} entry {nm!r} missing required offset/size')
+            j_off, j_sz = item['offset'], item['size']
+            if isinstance(j_off, bool) or not isinstance(j_off, int) or isinstance(j_sz, bool) or not isinstance(j_sz, int):
+                sys.exit(f'USERDATA manifest {manifest_path} {key} entry {nm!r} offset/size must be integers')
+            if j_off != b_off or j_sz != b_sz:
                 sys.exit(f'USERDATA manifest {manifest_path} {key} entry {nm!r} geometry disagrees with SHNGROOT')
-            for sha_key in ('sha256', 'payload_sha256'):
-                if sha_key in item:
-                    j_sha = item[sha_key]
-                    if not isinstance(j_sha, str) or not SHA256_HEX_RE.match(j_sha.lower()) or j_sha.lower() != b_sha_hex:
-                        sys.exit(f'USERDATA manifest {manifest_path} {key} entry {nm!r} {sha_key} disagrees with SHNGROOT')
+            sha_keys_present = [k for k in ('sha256', 'payload_sha256') if k in item]
+            if not sha_keys_present:
+                sys.exit(f'USERDATA manifest {manifest_path} {key} entry {nm!r} missing required sha256/payload_sha256')
+            for sha_key in sha_keys_present:
+                j_sha = item[sha_key]
+                if not isinstance(j_sha, str) or not SHA256_HEX_RE.match(j_sha.lower()) or j_sha.lower() != b_sha_hex:
+                    sys.exit(f'USERDATA manifest {manifest_path} {key} entry {nm!r} {sha_key} disagrees with SHNGROOT')
         if seen_names != set(bin_map.keys()):
             sys.exit(f'USERDATA manifest {manifest_path} {key} set {sorted(seen_names)} disagrees with SHNGROOT {sorted(bin_map.keys())}')
 
@@ -474,10 +492,10 @@ if userdata is not None:
     check_manifest_entries('windows', bin_wins)
     check_manifest_entries('objects', bin_objs)
 else:
-    check_no_output_collision([image, reader, addon], output)
+    check_no_output_collision([image, reader, addon, camera], output)
 
 maximum = tomllib.loads((root / 'board.toml').read_text())['bootimg']['image']['ramdisk_max_bytes']
-for candidate in (image, reader):
+def validate_boot_image(candidate, max_ramdisk):
     c_size = candidate.stat().st_size
     with candidate.open('rb') as source:
         header = source.read(1584)
@@ -510,8 +528,12 @@ for candidate in (image, reader):
             sys.exit(f'{candidate}: truncated v0 boot image ({c_size} < {min_len})')
     else:
         sys.exit(f'{candidate}: sheng unattended tests require boot header v0 or v4 (got v{hdr_ver})')
-    if ramdisk_size > maximum:
-        sys.exit(f'{candidate}: encoded ramdisk exceeds the {maximum}-byte sheng limit')
+    if ramdisk_size > max_ramdisk:
+        sys.exit(f'{candidate}: encoded ramdisk exceeds the {max_ramdisk}-byte sheng limit')
+
+
+for candidate in (image, reader):
+    validate_boot_image(candidate, maximum)
 if sys.platform == 'darwin':
     subprocess.Popen(['/usr/bin/caffeinate', '-is', '-w', str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -537,10 +559,11 @@ def getvar_status(name):
         r'^(?:\(bootloader\)[ \t]+)?' + re.escape(name) + r':[ \t]*(?:not[ \t]+found|does[ \t]+not[ \t]+exist)[ \t]*$',
         re.I,
     )
+    # Require explicit partition-not-found bound to the queried variable name (never accept generic
+    # 'Variable not found' or unbound FAILED lines as proof that a GPT partition does not exist).
     remote_absent_re = re.compile(
-        r'^(?:\(bootloader\)[ \t]+)?(?:getvar:' + re.escape(name) + r'[ \t]+)?FAILED[ \t]*\(remote:[ \t]*'
-        r'(?:GetVar[ \t]+Variable[ \t]+Not[ \t]+found|Variable[ \t]+not[ \t]+found|'
-        r'Partition[ \t]+not[ \t]+found|No[ \t]+such[ \t]+partition)[ \t]*\)$',
+        r'^(?:\(bootloader\)[ \t]+)?getvar:' + re.escape(name) + r'[ \t]+FAILED[ \t]*\(remote:[ \t]*'
+        r'(?:Partition[ \t]+not[ \t]+found|No[ \t]+such[ \t]+partition)[ \t]*\)$',
         re.I,
     )
     failed_any_re = re.compile(r'\bFAILED\b', re.I)
@@ -574,7 +597,7 @@ def getvar_status(name):
         if not val or any(ch.isspace() for ch in val):
             return ('error', f'invalid/empty/whitespace value for {name}: {val!r}')
         return ('ok', val)
-    if saw_remote_absent and len(matches) == 0:
+    if saw_remote_absent and len(matches) == 0 and result.returncode in (0, 1):
         return ('absent', None)
     return ('error', f'rc={result.returncode} output={lines!r}')
 
@@ -605,6 +628,12 @@ def check_getvar_all_uniqueness(target_part, target_size, macos_expected_size):
     all_sz = parse_strict_uint(seen[target_part][0], f'getvar all partition-size:{target_part}')
     if all_sz != target_size:
         sys.exit(f'{serial}: inconsistent partition-size:{target_part} ({target_size} vs getvar all {all_sz})')
+    pt_re = re.compile(r'^(?:\(bootloader\)[ \t]+)?partition-type:([^:\s]+):[ \t]*([^\r\n]*?)[ \t]*$')
+    seen_types = {m.group(1) for raw_line in lines if (m := pt_re.match(raw_line.rstrip('\r').strip()))}
+    if macos_expected_size is not None and 'macos' not in seen:
+        sys.exit(f'{serial}: getvar all omitted confirmed partition-size:macos; refusing fail-closed')
+    if macos_expected_size is None and 'macos' in seen_types:
+        sys.exit(f'{serial}: partition-size:macos reported absent on direct query but partition-type:macos present in getvar all')
     if 'macos' in seen:
         if len(seen['macos']) != 1:
             sys.exit(f'{serial}: duplicate GPT partition-size:macos in getvar all: {seen["macos"]!r}')
@@ -709,7 +738,8 @@ tag = 's' + secrets.token_hex(3)[:5]
 while tag in previous_tags:
     tag = 's' + secrets.token_hex(3)[:5]
 tagged_directory = tempfile.TemporaryDirectory(prefix='sheng-timed-boot-')
-tagged = Path(tagged_directory.name) / image.name
+# Use fixed, mutually distinct temp filenames so an input named 'effective-ufs-part.txt' cannot collide.
+tagged = Path(tagged_directory.name) / 'boot-tagged.img'
 if addon is not None:
     with addon.open('rb') as source:
         if source.read(8) != b'NGPUADD2':
@@ -731,14 +761,18 @@ for value in extra_args:
 if userdata_part is not None and explicit_ufs_part is None:
     repack += ['--kernel-arg', 'ufs-part=' + userdata_part]
 subprocess.run(repack, check=True)
-if effective_part_file.is_file():
-    repacked_part = effective_part_file.read_text().strip()
-    if repacked_part:
-        if repacked_part not in VALID_PARTITIONS:
-            sys.exit(f'repacked boot image reported invalid ufs-part={repacked_part!r}')
-        if effective_part is not None and repacked_part != effective_part:
-            sys.exit(f'repacked boot image ufs-part={repacked_part} disagrees with target {effective_part}')
-        effective_part = repacked_part
+if not effective_part_file.is_file():
+    sys.exit('repack did not write required effective-ufs-part.txt; aborting fail-closed')
+repacked_part = effective_part_file.read_text().strip()
+if repacked_part:
+    if repacked_part not in VALID_PARTITIONS:
+        sys.exit(f'repacked boot image reported invalid ufs-part={repacked_part!r}')
+    if effective_part is not None and repacked_part != effective_part:
+        sys.exit(f'repacked boot image ufs-part={repacked_part} disagrees with target {effective_part}')
+    effective_part = repacked_part
+elif effective_part is not None:
+    sys.exit(f'repacked boot image omitted ufs-part despite required target {effective_part}; aborting fail-closed')
+validate_boot_image(tagged, maximum)
 (output / 'boot-attempt.json').write_text(json.dumps(dict(
     image=image.name, reader=reader.name, expected_tag=tag, partition=effective_part), indent=2) + '\n')
 
@@ -800,6 +834,10 @@ if result == 0 and not fresh:
 print(f'{serial}: returned to fastboot; log reader exit={result}', flush=True)
 tagged_directory.cleanup()
 if userdata_snap_dir is not None:
+    try:
+        os.chmod(userdata_snap_dir.name, 0o700)
+    except OSError:
+        pass
     userdata_snap_dir.cleanup()
 sys.exit(result)
 PY

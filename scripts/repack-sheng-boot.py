@@ -45,12 +45,16 @@ def verify_xnu_toml(text, added=(), removed=()):
             if any(t.split('=', 1)[0] == rem for t in tokens):
                 raise ValueError(f'repacked XNU entry still contains removed arg {rem!r}')
         entry_parts = []
-        for t in tokens:
-            k, sep, v = t.partition('=')
-            if k == 'ufs-part':
-                if not sep or v not in VALID_UFS_PARTS:
-                    raise ValueError(f'XNU entry has invalid ufs-part={v!r}')
-                entry_parts.append(v)
+        for field_name in ('args', 'confirm_args'):
+            field_val = entry.get(field_name, '')
+            if not isinstance(field_val, str):
+                continue
+            for t in field_val.split():
+                k, sep, v = t.partition('=')
+                if k == 'ufs-part':
+                    if not sep or v not in VALID_UFS_PARTS:
+                        raise ValueError(f'XNU entry {field_name} has invalid ufs-part={v!r}')
+                    entry_parts.append(v)
         if len(set(entry_parts)) > 1:
             raise ValueError(f'XNU entry has conflicting ufs-part values: {entry_parts}')
         seen_parts.add(entry_parts[0] if entry_parts else None)
@@ -87,6 +91,37 @@ def change_arguments(text, added, removed):
     return updated
 
 
+UNXNFAT_HEADER = struct.Struct('<8sQII')
+UNXNFAT_ENTRY = struct.Struct('<II')
+
+
+def parse_unxnfat1_bounds(blob, start):
+    """Validate a UNXNFAT1 packed payload starting at blob[start:] and return its exact unpadded length, or None."""
+    rem = len(blob) - start
+    if rem < UNXNFAT_HEADER.size:
+        return None
+    magic, raw_size, chunk_size, count = UNXNFAT_HEADER.unpack_from(blob, start)
+    if magic != b'UNXNFAT1':
+        return None
+    if raw_size == 0 or (raw_size % 512) != 0 or raw_size > (1024 ** 3):
+        return None
+    if chunk_size == 0 or (chunk_size % 512) != 0 or count == 0:
+        return None
+    if count != (raw_size + chunk_size - 1) // chunk_size:
+        return None
+    table_end = UNXNFAT_HEADER.size + count * UNXNFAT_ENTRY.size
+    if table_end > rem:
+        return None
+    payload_end = table_end
+    for i in range(count):
+        off, clen = UNXNFAT_ENTRY.unpack_from(blob, start + UNXNFAT_HEADER.size + i * UNXNFAT_ENTRY.size)
+        if off < table_end or clen == 0 or off + clen > rem:
+            return None
+        if off + clen > payload_end:
+            payload_end = off + clen
+    return payload_end
+
+
 def unpack_v4_embedded(kernel_blob):
     """Split a v4 kernel blob into (gzipped, base_combined, embedded_ramdisk, trailing_dtb)."""
     if kernel_blob[:2] == b'\x1f\x8b':
@@ -95,13 +130,37 @@ def unpack_v4_embedded(kernel_blob):
         dtb = decomp.unused_data
         gzipped = True
     else:
-        combined = kernel_blob
-        dtb = b''
         gzipped = False
-    idx = combined.rfind(b'UNXNFAT1')
-    if idx <= 0 or (idx & 0xfff) != 0:
-        raise ValueError('v4 boot image with empty ramdisk does not contain an aligned embedded UNXNFAT1 payload')
-    return gzipped, combined[:idx], combined[idx:], dtb
+        if len(kernel_blob) >= 64 and kernel_blob[56:60] == b'ARM\x64':
+            img_size = struct.unpack_from('<Q', kernel_blob, 0x10)[0]
+            if 64 <= img_size <= len(kernel_blob):
+                combined = kernel_blob[:img_size]
+                dtb = kernel_blob[img_size:]
+            else:
+                combined = kernel_blob
+                dtb = b''
+        else:
+            combined = kernel_blob
+            dtb = b''
+    # Locate the unique structurally valid UNXNFAT1 payload (do NOT require 4 KiB offset alignment:
+    # real BootShim(0x150)+FD(0x300000) places the payload at 0x300150; BootShim itself also contains
+    # the UNXNFAT1 magic constant, which fails structural validation).
+    matches = []
+    pos = 1
+    while True:
+        idx = combined.find(b'UNXNFAT1', pos)
+        if idx < 0:
+            break
+        plen = parse_unxnfat1_bounds(combined, idx)
+        if plen is not None:
+            tail = combined[idx + plen:]
+            if len(tail) < V4_PAGE and not any(tail):
+                matches.append((idx, plen))
+        pos = idx + 1
+    if len(matches) != 1:
+        raise ValueError(f'v4 boot image with empty ramdisk must contain one valid embedded UNXNFAT1 payload (found {len(matches)})')
+    idx, plen = matches[0]
+    return gzipped, combined[:idx], combined[idx:idx + plen], dtb
 
 
 def pack_v4_embedded(gzipped, base_combined, ramdisk_bytes, dtb):
@@ -137,6 +196,10 @@ def main():
     from unixnu import ramdisk as codec
     if args.output.exists() or args.input.resolve() == args.output.resolve():
         parser.error('choose a new output file')
+    if args.write_effective_part is not None:
+        wep_res = args.write_effective_part.resolve()
+        if wep_res in (args.input.resolve(), args.output.resolve()) or args.write_effective_part.exists():
+            parser.error('choose a new, non-colliding --write-effective-part file')
     blob = args.input.read_bytes()
     if len(blob) < 4096 or blob[:8] != b'ANDROID!':
         parser.error('require an Android boot image')
@@ -160,8 +223,10 @@ def main():
         end = sig_at + align(signature_size)
         if end > len(blob) or any(blob[end:]):
             parser.error('v4 boot image has truncated sections or unknown trailing data')
+        if signature_size > 0:
+            parser.error(f'refusing to repack signed v4 boot image (signature_size={signature_size}) without re-signing')
         kernel = blob[page:page + kernel_size]
-        sig_blob = blob[sig_at:sig_at + signature_size]
+        sig_blob = b''
         if ramdisk_size == 0:
             try:
                 gzipped, base_combined, raw_ramdisk, dtb = unpack_v4_embedded(kernel)
@@ -324,8 +389,55 @@ def main():
         for section in sections:
             output.write(section)
             output.write(bytes(align(len(section)) - len(section)))
+
+    # Post-write verification: re-parse the written Android boot image, extract & decode its final ramdisk,
+    # and re-verify EFI/UniXNU/unixnu.toml before emitting --write-effective-part.
+    final_blob = args.output.read_bytes()
+    if len(final_blob) < page or final_blob[:8] != b'ANDROID!':
+        parser.error('post-write verification failed: output is not a valid Android boot image')
+    if hdr_ver == 4:
+        fk_sz, fr_sz, _, fhdr_sz = struct.unpack_from('<4I', final_blob, 8)
+        if fhdr_sz != V4_HEADER_SIZE or fk_sz == 0:
+            parser.error('post-write verification failed: invalid v4 header')
+        if embedded_v4:
+            if fr_sz != 0:
+                parser.error('post-write verification failed: expected empty standalone ramdisk for embedded v4')
+            _, _, final_raw_rd, _ = unpack_v4_embedded(final_blob[page:page + fk_sz])
+        else:
+            fr_at = page + align(fk_sz)
+            final_raw_rd = final_blob[fr_at:fr_at + fr_sz]
+    else:
+        fk_sz, _, fr_sz = struct.unpack_from('<3I', final_blob, 8)
+        fr_at = page + align(fk_sz)
+        final_raw_rd = final_blob[fr_at:fr_at + fr_sz]
+    with tempfile.TemporaryDirectory(prefix='sheng-repack-verify-') as vdir:
+        vwork = Path(vdir)
+        v_raw = vwork / 'final-raw.img'
+        v_raw.write_bytes(final_raw_rd)
+        if compressed:
+            if not codec.packed(v_raw):
+                parser.error('post-write verification failed: encoded ramdisk is not a valid UNXNFAT1 image')
+            v_fat = vwork / 'final-fat.img'
+            codec.decode(v_raw, v_fat, core)
+        else:
+            v_fat = v_raw
+        v_toml = vwork / 'final-unixnu.toml'
+        run('mcopy', '-i', v_fat, '::/EFI/UniXNU/unixnu.toml', v_toml)
+        final_part = verify_xnu_toml(v_toml.read_text(), added=args.kernel_arg, removed=args.remove_arg)
+        if final_part != effective_part:
+            parser.error(f'post-write verification failed: effective ufs-part changed ({effective_part!r} -> {final_part!r})')
+
     if args.write_effective_part:
-        args.write_effective_part.write_text((effective_part or '') + '\n')
+        fd = os.open(str(args.write_effective_part), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write((final_part or '') + '\n')
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
     print(f'{args.output}: {args.output.stat().st_size} bytes, FAT {payload_bytes // MIB} MiB, encoded ramdisk {len(ramdisk)} bytes')
 
 
