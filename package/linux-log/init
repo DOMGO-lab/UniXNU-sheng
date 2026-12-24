@@ -67,6 +67,10 @@ PNAME=
 PERR=
 for i in $(seq 1 30); do
     if [ -n "$REQ" ]; then
+        case "$REQ" in
+            userdata|macos) ;;
+            *) P=; PERR="unsupported ufs-part=$REQ"; break ;;
+        esac
         P=$(find_unique_part "$REQ")
         rc=$?
         if [ "$rc" -eq 0 ]; then PNAME=$REQ; break; fi

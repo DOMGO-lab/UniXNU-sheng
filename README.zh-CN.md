@@ -67,8 +67,11 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)。务必从�
 ### 6. 刷入 (按内存 SKU 匹配 Boot)
 
 ```sh
-# 首次安装：刷入根镜像
-fastboot flash userdata out/sheng/macos-27.3-26C5035r/sheng_macos/userdata/userdata-root.img
+# 首次安装：刷入与分区方案匹配的 GPT 目标分区
+# 双系统（专用 macos 分区，保留 HyperOS userdata）：
+fastboot flash macos out/sheng/macos-27.3-26C5035r/sheng_macos/userdata/userdata-root.img
+# 仅单系统独占 userdata（严禁在保留 HyperOS 的双系统设备上执行）：
+# fastboot flash userdata out/sheng/macos-27.3-26C5035r/sheng_macos/userdata/userdata-root.img
 fastboot reboot bootloader
 
 # 按内存选择 boot-8gb.img / boot-12gb.img / boot-16gb.img

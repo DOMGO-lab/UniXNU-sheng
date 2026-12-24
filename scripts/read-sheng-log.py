@@ -312,56 +312,69 @@ def fetch(port_path, out, reboot, retries=6, expected_tag=None, partition=None):
     def pull(path, timeout=120):
         return shell.pull(path, timeout, retries)
 
-    current = run('cat /run/macroot.part 2>/dev/null || true', 30).decode(errors='replace').strip()
-    effective_partition = partition
-    if effective_partition is None and current in ('userdata', 'macos'):
-        effective_partition = current
-    part_cmd = resolve_part_shell(effective_partition)
-    verified = run(part_cmd + 'if [ -z "$P" ]; then echo ERR:unresolved; else echo OK:$P; fi', 30).decode(errors='replace')
-    if 'ERR:' in verified or 'OK:' not in verified:
-        raise SystemExit(f'failed to resolve unique log partition {effective_partition!r}: {verified!r}')
-    if effective_partition is not None and current != effective_partition:
-        dumped = run(
-            part_cmd +
-            f'if [ -z "$P" ]; then echo ERR:unresolved; else B=$(( $(cat /sys/class/block/$P/size) / 8 )); '
-            f'if [ "$B" -lt {LOG_BLOCKS} ]; then echo ERR:small:$B; else '
-            f'rm -f /run/macroot.part /run/log.bin; '
-            f'if dd if=/dev/$P of=/run/log.bin bs=4096 skip=$((B - {LOG_BLOCKS})) count={LOG_BLOCKS} 2>/dev/null '
-            f'&& [ "$(wc -c < /run/log.bin)" -eq {LOG_BLOCKS * BLOCK} ]; then '
-            f'echo {effective_partition} > /run/macroot.part; wc -c < /run/log.bin; '
-            f'else rm -f /run/macroot.part /run/log.bin; echo ERR:dd; fi; fi; fi', 300
-        ).decode(errors='replace')
-        tokens = dumped.split()
-        if 'ERR:' in dumped or not tokens or not tokens[-1].isdigit() or int(tokens[-1]) != LOG_BLOCKS * BLOCK:
-            raise SystemExit(f'failed to read log window from partition {effective_partition}: {dumped!r}')
-
-    data = pull('/run/log.bin')
-    (out / 'last-raw.gz').parent.mkdir(parents=True, exist_ok=True)
-    (out / 'last-raw.gz').write_bytes(data)
-    window = gzip.decompress(data)
-    run_dir = decode(window, out, expected_tag)
-    h = header(window)
-    if expected_tag and h['tag'].split(b'\0', 1)[0].decode(errors='replace') != expected_tag:
-        h['export_bytes'] = h['diag_bytes'] = 0
-    # The export region below the window, read from the same macOS root partition as RootLayout.h and init.
-    def region(first, size, name):
-        blocks = (size + BLOCK - 1) // BLOCK
-        made = run(
-            part_cmd +
-            f'if [ -z "$P" ]; then echo SHORT:0; else B=$(( $(cat /sys/class/block/$P/size) / 8 )); '
-            f'if [ "$B" -lt $(( {LOG_BLOCKS} + {h["export_below"]} )) ]; then echo ERR:small:$B; else '
-            f'rm -f /run/{name}.bin; '
-            f'if dd if=/dev/$P of=/run/{name}.bin bs=4096 skip=$((B - {LOG_BLOCKS} - {h["export_below"]} + {first})) '
-            f'count={blocks} 2>/dev/null; then wc -c < /run/{name}.bin; else rm -f /run/{name}.bin; echo ERR:dd; fi; fi; fi', 300
-        ).decode(errors='replace')
-        tokens = made.split()
-        if 'ERR:' in made or not tokens or not tokens[-1].isdigit() or int(tokens[-1]) != blocks * BLOCK:
-            raise SystemExit(f'{name} region read short: {made!r}')
-        unpack_export(gzip.decompress(pull(f'/run/{name}.bin', 1800))[:size], run_dir, name)
-        run(f'rm -f /run/{name}.bin /run/l.gz')
-
-    # A region that fails to unpack still sends the tablet back to fastboot; the error is raised after.
     try:
+        current = run('cat /run/macroot.part 2>/dev/null || true', 30).decode(errors='replace').strip()
+        effective_partition = partition
+        if effective_partition is None and current in ('userdata', 'macos'):
+            effective_partition = current
+        part_cmd = resolve_part_shell(effective_partition)
+        verified = run(part_cmd + 'if [ -z "$P" ]; then echo ERR:unresolved; else echo OK:$P:$(sed -n "s/^PARTNAME=//p" /sys/class/block/$P/uevent | head -n1); fi', 30).decode(errors='replace')
+        if 'ERR:' in verified or 'OK:' not in verified:
+            raise SystemExit(f'failed to resolve unique log partition {effective_partition!r}: {verified!r}')
+        resolved_name = None
+        for line in verified.splitlines():
+            if line.startswith('OK:'):
+                parts = line.split(':', 2)
+                if len(parts) == 3 and parts[2].strip() in ('userdata', 'macos'):
+                    resolved_name = parts[2].strip()
+        if effective_partition is None:
+            if resolved_name not in ('userdata', 'macos'):
+                raise SystemExit(f'resolved log partition has unsupported name: {verified!r}')
+            effective_partition = resolved_name
+        # Always re-dump /run/log.bin when cache marker is missing, unrecognized, or disagrees with effective_partition.
+        if current not in ('userdata', 'macos') or current != effective_partition:
+            part_cmd = resolve_part_shell(effective_partition)
+            dumped = run(
+                part_cmd +
+                f'if [ -z "$P" ]; then echo ERR:unresolved; else B=$(( $(cat /sys/class/block/$P/size) / 8 )); '
+                f'if [ "$B" -lt {LOG_BLOCKS} ]; then echo ERR:small:$B; else '
+                f'rm -f /run/macroot.part /run/log.bin; '
+                f'if dd if=/dev/$P of=/run/log.bin bs=4096 skip=$((B - {LOG_BLOCKS})) count={LOG_BLOCKS} 2>/dev/null '
+                f'&& [ "$(wc -c < /run/log.bin)" -eq {LOG_BLOCKS * BLOCK} ]; then '
+                f'echo {effective_partition} > /run/macroot.part; wc -c < /run/log.bin; '
+                f'else rm -f /run/macroot.part /run/log.bin; echo ERR:dd; fi; fi; fi', 300
+            ).decode(errors='replace')
+            tokens = dumped.split()
+            if 'ERR:' in dumped or not tokens or not tokens[-1].isdigit() or int(tokens[-1]) != LOG_BLOCKS * BLOCK:
+                raise SystemExit(f'failed to read log window from partition {effective_partition}: {dumped!r}')
+        else:
+            part_cmd = resolve_part_shell(effective_partition)
+
+        data = pull('/run/log.bin')
+        (out / 'last-raw.gz').parent.mkdir(parents=True, exist_ok=True)
+        (out / 'last-raw.gz').write_bytes(data)
+        window = gzip.decompress(data)
+        run_dir = decode(window, out, expected_tag)
+        h = header(window)
+        if expected_tag and h['tag'].split(b'\0', 1)[0].decode(errors='replace') != expected_tag:
+            h['export_bytes'] = h['diag_bytes'] = 0
+        # The export region below the window, read from the same macOS root partition as RootLayout.h and init.
+        def region(first, size, name):
+            blocks = (size + BLOCK - 1) // BLOCK
+            made = run(
+                part_cmd +
+                f'if [ -z "$P" ]; then echo SHORT:0; else B=$(( $(cat /sys/class/block/$P/size) / 8 )); '
+                f'if [ "$B" -lt $(( {LOG_BLOCKS} + {h["export_below"]} )) ]; then echo ERR:small:$B; else '
+                f'rm -f /run/{name}.bin; '
+                f'if dd if=/dev/$P of=/run/{name}.bin bs=4096 skip=$((B - {LOG_BLOCKS} - {h["export_below"]} + {first})) '
+                f'count={blocks} 2>/dev/null; then wc -c < /run/{name}.bin; else rm -f /run/{name}.bin; echo ERR:dd; fi; fi; fi', 300
+            ).decode(errors='replace')
+            tokens = made.split()
+            if 'ERR:' in made or not tokens or not tokens[-1].isdigit() or int(tokens[-1]) != blocks * BLOCK:
+                raise SystemExit(f'{name} region read short: {made!r}')
+            unpack_export(gzip.decompress(pull(f'/run/{name}.bin', 1800))[:size], run_dir, name)
+            run(f'rm -f /run/{name}.bin /run/l.gz')
+
         if h.get('export_bytes') and h.get('export_below'):
             region(h['export_first'], h['export_bytes'], 'export')
         if h.get('diag_bytes') and h.get('export_below'):

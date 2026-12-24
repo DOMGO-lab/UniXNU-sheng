@@ -67,8 +67,11 @@ In your fork: **Actions -> `package` -> Run workflow**, pick the **Release tag/c
 ### 6. Flash (Match RAM SKU)
 
 ```sh
-# First install: flash root image
-fastboot flash userdata out/sheng/macos-27.3-26C5035r/sheng_macos/userdata/userdata-root.img
+# First install: flash root image to the matching GPT partition
+# Dual-boot (dedicated macos partition — preserves HyperOS userdata):
+fastboot flash macos out/sheng/macos-27.3-26C5035r/sheng_macos/userdata/userdata-root.img
+# Single-system ONLY (dedicates the entire userdata partition; NEVER run on a dual-boot device with HyperOS):
+# fastboot flash userdata out/sheng/macos-27.3-26C5035r/sheng_macos/userdata/userdata-root.img
 fastboot reboot bootloader
 
 # Pick boot-8gb.img / boot-12gb.img / boot-16gb.img matching your RAM SKU

@@ -26,7 +26,17 @@ CHUNK_TYPE_DONT_CARE = 0xCAC3
 CHUNK_TYPE_CRC32 = 0xCAC4
 STRICT_UINT_RE = re.compile(r'^(?:0|[1-9][0-9]*|0[xX][0-9a-fA-F]+)$')
 SHA256_HEX_RE = re.compile(r'^[0-9a-f]{64}$')
-NOT_FOUND_RE = re.compile(r'(?:variable\s+not\s+found|not\s+found|does\s+not\s+exist|unknown\s+partition)', re.I)
+REMOTE_ABSENT_RE = re.compile(
+    r'^(?:\(bootloader\)[ \t]+)?(?:getvar:[^ \t]+[ \t]+)?FAILED[ \t]*\(remote:[ \t]*'
+    r'(?:GetVar[ \t]+Variable[ \t]+Not[ \t]+found|Variable[ \t]+not[ \t]+found|'
+    r'Partition[ \t]+not[ \t]+found|No[ \t]+such[ \t]+partition|unknown[ \t]+variable)[ \t]*\)$',
+    re.I,
+)
+TRANSPORT_ERR_RE = re.compile(
+    r'(?:^fastboot:[ \t]*error:|device[ \t]+not[ \t]+found|no[ \t]+such[ \t]+device|'
+    r'status[ \t]+read[ \t]+failed|failed[ \t]+to[ \t]+write|usb|protocol[ \t]+fault)',
+    re.I,
+)
 
 root = Path(sys.argv[1])
 if len(sys.argv) not in (3, 4):
@@ -91,28 +101,58 @@ def parse_strict_uint(raw, label):
     return int(raw, 16) if raw.lower().startswith('0x') else int(raw, 10)
 
 
+def parse_json_no_dups(text, label):
+    def hook(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f'duplicate JSON key {k!r}')
+            obj[k] = v
+        return obj
+    try:
+        data = json.loads(text, object_pairs_hook=hook)
+    except ValueError as exc:
+        sys.exit(f'invalid {label}: {exc}')
+    if not isinstance(data, dict):
+        sys.exit(f'{label} must be a JSON object')
+    return data
+
+
 def load_userdata_manifest(sparse_path):
     explicit = os.environ.get('USERDATA_MANIFEST', '').strip()
     if explicit:
         candidate = Path(explicit).resolve()
         if not candidate.is_file():
             sys.exit(f'USERDATA_MANIFEST not found: {candidate}')
-        candidates = [candidate]
-    else:
-        candidates = [
-            sparse_path.with_suffix('.json'),
-            sparse_path.parent / (sparse_path.name + '.json'),
-        ]
-    for candidate in candidates:
-        if candidate.is_file():
-            try:
-                data = json.loads(candidate.read_text())
-            except (OSError, ValueError) as exc:
-                sys.exit(f'invalid USERDATA manifest {candidate}: {exc}')
-            if not isinstance(data, dict):
-                sys.exit(f'USERDATA manifest {candidate} must be a JSON object')
-            return candidate, data
-    sys.exit('USERDATA requires a matching image manifest JSON (set USERDATA_MANIFEST or place <image>.json beside USERDATA)')
+        try:
+            text = candidate.read_text()
+        except OSError as exc:
+            sys.exit(f'invalid USERDATA manifest {candidate}: {exc}')
+        return candidate, parse_json_no_dups(text, f'USERDATA manifest {candidate}')
+    raw_candidates = [
+        sparse_path.with_suffix('.json'),
+        sparse_path.parent / (sparse_path.name + '.json'),
+    ]
+    found = []
+    seen = set()
+    for candidate in raw_candidates:
+        resolved = candidate.resolve()
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            text = resolved.read_text()
+        except OSError as exc:
+            sys.exit(f'invalid USERDATA manifest {resolved}: {exc}')
+        found.append((resolved, parse_json_no_dups(text, f'USERDATA manifest {resolved}')))
+    if not found:
+        sys.exit('USERDATA requires a matching image manifest JSON (set USERDATA_MANIFEST or place <image>.json beside USERDATA)')
+    if len(found) > 1:
+        first_path, first_data = found[0]
+        for other_path, other_data in found[1:]:
+            if other_data != first_data:
+                sys.exit(f'conflicting USERDATA manifests found ({first_path.name} vs {other_path.name}); set USERDATA_MANIFEST explicitly')
+    return found[0]
 
 
 def parse_shngroot_block0(block0, total_bytes):
@@ -136,10 +176,9 @@ def parse_shngroot_block0(block0, total_bytes):
         nul = name_field.find(b'\x00')
         if nul <= 0:
             sys.exit(f'USERDATA SHNGROOT entry {index} has empty or unterminated name')
-        try:
-            name = name_field[:nul].decode('ascii')
-        except UnicodeDecodeError:
-            sys.exit(f'USERDATA SHNGROOT entry {index} has non-ASCII name')
+        if not all(0x20 <= b <= 0x7e for b in name_field[:nul]):
+            sys.exit(f'USERDATA SHNGROOT entry {index} has non-printable ASCII name')
+        name = name_field[:nul].decode('ascii')
         if name in seen_names:
             sys.exit(f'USERDATA SHNGROOT has duplicate entry name {name!r}')
         seen_names.add(name)
@@ -172,19 +211,37 @@ def parse_shngroot_block0(block0, total_bytes):
     return image_bytes, entries
 
 
+def sha256_file_with_stat(path):
+    st = path.stat()
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        while True:
+            b = f.read(1024 * 1024)
+            if not b:
+                break
+            h.update(b)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), h.hexdigest()
+
+
 def inspect_sparse_root_image(sparse_path):
-    file_size = sparse_path.stat().st_size
+    st = sparse_path.stat()
+    file_size = st.st_size
+    file_hasher = hashlib.sha256()
     with sparse_path.open('rb') as source:
         header = source.read(28)
         if len(header) != 28:
             sys.exit('USERDATA has no Android sparse header')
+        file_hasher.update(header)
         magic, major, _, file_hdr_sz, chunk_hdr_sz, block_sz, total_blocks, total_chunks, _ = struct.unpack('<I4H4I', header)
         if magic != 0xed26ff3a or major != 1 or file_hdr_sz < 28 or chunk_hdr_sz < 12 or block_sz != 4096 or total_blocks == 0 or total_chunks == 0:
             sys.exit('USERDATA has an invalid Android sparse header (expected v1, 4096-byte blocks)')
         if file_hdr_sz > file_size:
             sys.exit('USERDATA sparse header exceeds file size')
         if file_hdr_sz > 28:
-            source.seek(file_hdr_sz)
+            extra_hdr = source.read(file_hdr_sz - 28)
+            if len(extra_hdr) != file_hdr_sz - 28:
+                sys.exit('USERDATA sparse header truncated')
+            file_hasher.update(extra_hdr)
 
         total_bytes = block_sz * total_blocks
         out_pos = 0
@@ -204,21 +261,28 @@ def inspect_sparse_root_image(sparse_path):
                 block0 = bytes(data_bytes[:4096])
                 image_bytes, entries = parse_shngroot_block0(block0, total_bytes)
                 entry_hashers = [hashlib.sha256() for _ in entries]
+            mv = memoryview(data_bytes)
             if start_off < image_bytes:
                 take = min(end_off, image_bytes) - start_off
-                image_hasher.update(memoryview(data_bytes)[:take])
+                image_hasher.update(mv[:take])
+            if end_off > image_bytes:
+                tail_start = max(start_off, image_bytes) - start_off
+                tail = mv[tail_start:]
+                if any(tail):
+                    sys.exit('USERDATA sparse image has non-zero trailing RAW bytes after image_bytes')
             for idx, (_, e_off, e_size, _, _) in enumerate(entries):
                 e_end = e_off + e_size
                 ov_start = max(start_off, e_off)
                 ov_end = min(end_off, e_end)
                 if ov_start < ov_end:
-                    entry_hashers[idx].update(memoryview(data_bytes)[ov_start - start_off : ov_end - start_off])
+                    entry_hashers[idx].update(mv[ov_start - start_off : ov_end - start_off])
 
         STREAM_CHUNK = 1024 * 1024
         for chunk_idx in range(total_chunks):
             chunk_hdr = source.read(chunk_hdr_sz)
             if len(chunk_hdr) != chunk_hdr_sz:
                 sys.exit(f'USERDATA sparse image truncated at chunk {chunk_idx} header')
+            file_hasher.update(chunk_hdr)
             ctype, _, chunk_blocks, total_sz = struct.unpack_from('<2H2I', chunk_hdr, 0)
             if total_sz < chunk_hdr_sz:
                 sys.exit(f'USERDATA sparse chunk {chunk_idx} has invalid total_sz {total_sz}')
@@ -233,6 +297,7 @@ def inspect_sparse_root_image(sparse_path):
                     buf = source.read(want)
                     if len(buf) != want:
                         sys.exit(f'USERDATA sparse image truncated inside RAW chunk {chunk_idx}')
+                    file_hasher.update(buf)
                     feed_span(out_pos, buf)
                     out_pos += want
                     remaining -= want
@@ -243,9 +308,12 @@ def inspect_sparse_root_image(sparse_path):
                 fill_word = source.read(4)
                 if len(fill_word) != 4:
                     sys.exit(f'USERDATA sparse image truncated inside FILL chunk {chunk_idx}')
+                file_hasher.update(fill_word)
                 if chunk_idx == 0:
                     sys.exit('USERDATA sparse image block 0 must be a raw SHNGROOT manifest block')
                 span_bytes = chunk_blocks * block_sz
+                if out_pos + span_bytes > image_bytes and fill_word != b'\x00\x00\x00\x00':
+                    sys.exit(f'USERDATA sparse FILL chunk {chunk_idx} writes non-zero trailing data after image_bytes')
                 if out_pos < image_bytes:
                     need = min(span_bytes, image_bytes - out_pos)
                     fill_block = fill_word * 1024
@@ -267,10 +335,7 @@ def inspect_sparse_root_image(sparse_path):
             elif ctype == CHUNK_TYPE_DONT_CARE:
                 sys.exit(f'USERDATA whole-partition sparse image must not contain DONT_CARE chunk {chunk_idx}')
             elif ctype == CHUNK_TYPE_CRC32:
-                if chunk_blocks != 0 or payload_sz != 4:
-                    sys.exit(f'USERDATA sparse CRC32 chunk {chunk_idx} invalid')
-                if len(source.read(4)) != 4:
-                    sys.exit(f'USERDATA sparse image truncated inside CRC32 chunk {chunk_idx}')
+                sys.exit(f'USERDATA sparse image contains unsupported CRC32 chunk {chunk_idx}')
             else:
                 sys.exit(f'USERDATA sparse image has unsupported chunk type {ctype:#x}')
 
@@ -283,34 +348,60 @@ def inspect_sparse_root_image(sparse_path):
         if entry_hashers[idx].digest() != expected_sha:
             sys.exit(f'USERDATA SHNGROOT entry {name!r} payload SHA-256 mismatch')
 
-    return total_bytes, image_bytes, hashlib.sha256(block0).hexdigest(), image_hasher.hexdigest()
+    stat_id = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    return total_bytes, image_bytes, hashlib.sha256(block0).hexdigest(), image_hasher.hexdigest(), entries, stat_id, file_hasher.hexdigest()
+
+
+def check_no_output_collision(input_paths, out_dir):
+    out_files = [out_dir / 'boot-attempt.json', out_dir / 'cycle.json']
+    for inp in input_paths:
+        if inp is None:
+            continue
+        inp_res = inp.resolve()
+        inp_st = inp_res.stat()
+        for out_f in out_files:
+            out_res = out_f.resolve()
+            if inp_res == out_res:
+                sys.exit(f'refusing path collision between input {inp_res} and runner output {out_res}')
+            if out_res.exists():
+                out_st = out_res.stat()
+                if (inp_st.st_dev, inp_st.st_ino) == (out_st.st_dev, out_st.st_ino):
+                    sys.exit(f'refusing inode collision between input {inp_res} and runner output {out_res}')
 
 
 userdata_manifest = None
 sparse_total_bytes = None
+userdata_stat_id = None
+userdata_file_sha = None
+manifest_path = None
 if userdata is not None:
     manifest_path, userdata_manifest = load_userdata_manifest(userdata)
+    check_no_output_collision([userdata, manifest_path, image, reader], output)
     manifest_part = userdata_manifest.get('partition')
     if manifest_part not in VALID_PARTITIONS:
         sys.exit(f'USERDATA manifest {manifest_path} missing valid partition field (got {manifest_part!r})')
     if manifest_part != userdata_part:
         sys.exit(f'target conflict: USERDATA_PART={userdata_part} disagrees with image manifest partition={manifest_part}')
-    manifest_ufs_arg = userdata_manifest.get('ufs_part_arg')
-    if manifest_ufs_arg is not None and manifest_ufs_arg != f'ufs-part={userdata_part}':
-        sys.exit(f'target conflict: USERDATA manifest ufs_part_arg={manifest_ufs_arg!r} disagrees with USERDATA_PART={userdata_part}')
+    if 'ufs_part_arg' in userdata_manifest:
+        manifest_ufs_arg = userdata_manifest['ufs_part_arg']
+        if not isinstance(manifest_ufs_arg, str) or manifest_ufs_arg != f'ufs-part={userdata_part}':
+            sys.exit(f'target conflict: USERDATA manifest ufs_part_arg={manifest_ufs_arg!r} disagrees with USERDATA_PART={userdata_part}')
     manifest_part_bytes = userdata_manifest.get('partition_bytes')
     manifest_image_bytes = userdata_manifest.get('image_bytes')
-    if not isinstance(manifest_part_bytes, int) or manifest_part_bytes <= 0 or manifest_part_bytes % 4096 != 0:
+    if not isinstance(manifest_part_bytes, int) or isinstance(manifest_part_bytes, bool) or manifest_part_bytes <= 0 or manifest_part_bytes % 4096 != 0:
         sys.exit(f'USERDATA manifest {manifest_path} has invalid partition_bytes={manifest_part_bytes!r}')
-    if not isinstance(manifest_image_bytes, int) or manifest_image_bytes <= 0 or manifest_image_bytes > manifest_part_bytes:
+    if not isinstance(manifest_image_bytes, int) or isinstance(manifest_image_bytes, bool) or manifest_image_bytes <= 0 or manifest_image_bytes > manifest_part_bytes:
         sys.exit(f'USERDATA manifest {manifest_path} has invalid image_bytes={manifest_image_bytes!r}')
     expected_manifest_sha = userdata_manifest.get('manifest_sha256')
     if not isinstance(expected_manifest_sha, str) or not SHA256_HEX_RE.match(expected_manifest_sha.lower()):
         sys.exit(f'USERDATA manifest {manifest_path} missing valid manifest_sha256')
-    expected_image_sha = userdata_manifest.get('image_sha256')
-    if expected_image_sha is not None and (not isinstance(expected_image_sha, str) or not SHA256_HEX_RE.match(expected_image_sha.lower())):
-        sys.exit(f'USERDATA manifest {manifest_path} has invalid image_sha256')
-    sparse_total_bytes, shngroot_image_bytes, block0_sha, expanded_image_sha = inspect_sparse_root_image(userdata)
+    expected_image_sha = None
+    if 'image_sha256' in userdata_manifest:
+        expected_image_sha = userdata_manifest['image_sha256']
+        if not isinstance(expected_image_sha, str) or not SHA256_HEX_RE.match(expected_image_sha.lower()):
+            sys.exit(f'USERDATA manifest {manifest_path} has invalid image_sha256')
+    (sparse_total_bytes, shngroot_image_bytes, block0_sha, expanded_image_sha,
+     shngroot_entries, userdata_stat_id, userdata_file_sha) = inspect_sparse_root_image(userdata)
     if sparse_total_bytes != manifest_part_bytes:
         sys.exit(f'size conflict: sparse image covers {sparse_total_bytes} bytes but manifest partition_bytes is {manifest_part_bytes}')
     if shngroot_image_bytes != manifest_image_bytes:
@@ -319,18 +410,47 @@ if userdata is not None:
         sys.exit('manifest conflict: SHNGROOT block 0 SHA-256 disagrees with manifest_sha256')
     if expected_image_sha is not None and expected_image_sha.lower() != expanded_image_sha:
         sys.exit('manifest conflict: expanded root image SHA-256 disagrees with image_sha256')
+    if 'windows' in userdata_manifest:
+        j_wins = userdata_manifest['windows']
+        if not isinstance(j_wins, list):
+            sys.exit(f'USERDATA manifest {manifest_path} windows must be a list')
+        bin_wins = {name: (off, sz) for name, off, sz, _, is_win in shngroot_entries if is_win}
+        for w in j_wins:
+            if not isinstance(w, dict) or w.get('name') not in bin_wins:
+                sys.exit(f'USERDATA manifest {manifest_path} windows entry conflicts with SHNGROOT: {w!r}')
+            b_off, b_sz = bin_wins[w['name']]
+            if ('offset' in w and w['offset'] != b_off) or ('size' in w and w['size'] != b_sz):
+                sys.exit(f'USERDATA manifest {manifest_path} window {w["name"]!r} geometry disagrees with SHNGROOT')
+else:
+    check_no_output_collision([image, reader], output)
 
 maximum = tomllib.loads((root / 'board.toml').read_text())['bootimg']['image']['ramdisk_max_bytes']
 for candidate in (image, reader):
+    c_size = candidate.stat().st_size
     with candidate.open('rb') as source:
         header = source.read(48)
     if len(header) < 48 or header[:8] != b'ANDROID!':
         sys.exit(f'{candidate}: require an Android boot image')
     hdr_ver = struct.unpack_from('<I', header, 40)[0]
     if hdr_ver == 4:
+        kernel_size = struct.unpack_from('<I', header, 8)[0]
         ramdisk_size = struct.unpack_from('<I', header, 12)[0]
+        header_size = struct.unpack_from('<I', header, 44)[0]
+        page = 4096
+        if header_size < 1580 or header_size > page:
+            sys.exit(f'{candidate}: invalid v4 boot header_size {header_size}')
+        align = lambda sz: (sz + page - 1) // page * page
+        min_len = page + align(kernel_size) + align(ramdisk_size)
+        if c_size < min_len:
+            sys.exit(f'{candidate}: truncated v4 boot image ({c_size} < {min_len})')
     elif hdr_ver == 0:
-        ramdisk_size = struct.unpack_from('<I', header, 16)[0]
+        kernel_size, _, ramdisk_size, _, second_size, _, _, page, _, _ = struct.unpack_from('<10I', header, 8)
+        if page < 2048 or (page & (page - 1)) != 0:
+            sys.exit(f'{candidate}: invalid v0 boot page size {page}')
+        align = lambda sz: (sz + page - 1) // page * page
+        min_len = page + align(kernel_size) + align(ramdisk_size) + align(second_size)
+        if c_size < min_len:
+            sys.exit(f'{candidate}: truncated v0 boot image ({c_size} < {min_len})')
     else:
         sys.exit(f'{candidate}: sheng unattended tests require boot header v0 or v4 (got v{hdr_ver})')
     if ramdisk_size > maximum:
@@ -354,18 +474,74 @@ if not serial:
 def getvar_status(name):
     result = subprocess.run(['fastboot', '-s', serial, 'getvar', name],
                             capture_output=True, text=True, timeout=15)
-    combined = result.stdout + '\n' + result.stderr
-    matches = re.findall(r'^' + re.escape(name) + r':\s*(.+?)\s*$', combined, re.M)
+    lines = (result.stdout + '\n' + result.stderr).splitlines()
+    line_re = re.compile(r'^(?:\(bootloader\)[ \t]+)?' + re.escape(name) + r':[ \t]*([^\r\n]*?)[ \t]*$')
+    absent_var_re = re.compile(
+        r'^(?:\(bootloader\)[ \t]+)?' + re.escape(name) + r':[ \t]*(?:not[ \t]+found|does[ \t]+not[ \t]+exist)[ \t]*$',
+        re.I,
+    )
+    matches = []
+    saw_transport_err = False
+    saw_remote_absent = False
+    for raw_line in lines:
+        line = raw_line.rstrip('\r').strip()
+        if not line:
+            continue
+        if TRANSPORT_ERR_RE.search(line):
+            saw_transport_err = True
+        if REMOTE_ABSENT_RE.match(line) or absent_var_re.match(line):
+            saw_remote_absent = True
+            continue
+        m = line_re.match(line)
+        if m:
+            matches.append(m.group(1))
+    if saw_transport_err:
+        return ('error', f'transport/device error querying {name}: {lines!r}')
     if len(matches) > 1:
         return ('error', f'duplicate values for {name}: {matches!r}')
     if result.returncode == 0 and len(matches) == 1:
-        val = matches[0].strip()
-        if any(ch.isspace() for ch in val):
-            return ('error', f'unexpected whitespace in {name}: {val!r}')
+        val = matches[0]
+        if not val or any(ch.isspace() for ch in val):
+            return ('error', f'invalid/empty/whitespace value for {name}: {val!r}')
         return ('ok', val)
-    if NOT_FOUND_RE.search(combined) and len(matches) == 0:
+    if saw_remote_absent and len(matches) == 0:
         return ('absent', None)
-    return ('error', f'rc={result.returncode} output={combined.strip()!r}')
+    return ('error', f'rc={result.returncode} output={lines!r}')
+
+
+def check_getvar_all_uniqueness(target_part, target_size, macos_expected_size):
+    """Cross-check getvar all for duplicate partition-size entries or inconsistent sizes when supported."""
+    result = subprocess.run(['fastboot', '-s', serial, 'getvar', 'all'],
+                            capture_output=True, text=True, timeout=20)
+    lines = (result.stdout + '\n' + result.stderr).splitlines()
+    if any(TRANSPORT_ERR_RE.search(l) for l in lines):
+        sys.exit(f'{serial}: transport error during getvar all: {lines!r}')
+    ps_re = re.compile(r'^(?:\(bootloader\)[ \t]+)?partition-size:([^:\s]+):[ \t]*([^\r\n]*?)[ \t]*$')
+    seen = {}
+    for raw_line in lines:
+        m = ps_re.match(raw_line.rstrip('\r').strip())
+        if not m:
+            continue
+        pname, pval = m.group(1), m.group(2)
+        seen.setdefault(pname, []).append(pval)
+    if not seen:
+        return
+    if target_part in seen:
+        if len(seen[target_part]) != 1:
+            sys.exit(f'{serial}: duplicate GPT partition-size:{target_part} in getvar all: {seen[target_part]!r}')
+        all_sz = parse_strict_uint(seen[target_part][0], f'getvar all partition-size:{target_part}')
+        if all_sz != target_size:
+            sys.exit(f'{serial}: inconsistent partition-size:{target_part} ({target_size} vs getvar all {all_sz})')
+    if 'macos' in seen:
+        if len(seen['macos']) != 1:
+            sys.exit(f'{serial}: duplicate GPT partition-size:macos in getvar all: {seen["macos"]!r}')
+        all_macos_sz = parse_strict_uint(seen['macos'][0], 'getvar all partition-size:macos')
+        if all_macos_sz <= 0:
+            sys.exit(f'{serial}: invalid zero partition-size:macos in getvar all')
+        if macos_expected_size is not None and all_macos_sz != macos_expected_size:
+            sys.exit(f'{serial}: inconsistent partition-size:macos ({macos_expected_size} vs getvar all {all_macos_sz})')
+        if macos_expected_size is None:
+            sys.exit(f'{serial}: partition-size:macos absent on direct query but present in getvar all ({all_macos_sz})')
 
 
 def getvar(name, required=True):
@@ -430,12 +606,22 @@ if userdata is not None:
     partition = parse_strict_uint(part_size_raw, f'partition-size:{userdata_part}')
     if partition <= 0:
         sys.exit(f'{serial}: target GPT partition {userdata_part} reported invalid size {partition}')
-    macos_status, macos_size_raw = getvar_status('partition-size:macos')
-    if macos_status == 'error':
-        sys.exit(f'{serial}: failed to query partition-size:macos ({macos_size_raw}); refusing to flash {userdata_part} fail-closed')
-    has_macos_part = (macos_status == 'ok' and parse_strict_uint(macos_size_raw, 'partition-size:macos') > 0)
-    if userdata_part == 'userdata' and has_macos_part and explicit_ufs_part != 'userdata':
-        sys.exit(f'{serial}: refusing to flash userdata on a dual-boot device (macos partition exists) without explicit EXTRA_KERNEL_ARGS ufs-part=userdata')
+    if userdata_part == 'macos':
+        macos_expected_size = partition
+    else:
+        macos_status, macos_size_raw = getvar_status('partition-size:macos')
+        if macos_status == 'error':
+            sys.exit(f'{serial}: failed to query partition-size:macos ({macos_size_raw}); refusing to flash {userdata_part} fail-closed')
+        if macos_status == 'ok':
+            macos_sz = parse_strict_uint(macos_size_raw, 'partition-size:macos')
+            if macos_sz <= 0:
+                sys.exit(f'{serial}: partition-size:macos reported invalid zero size ({macos_size_raw}); refusing fail-closed')
+            macos_expected_size = macos_sz
+            if explicit_ufs_part != 'userdata':
+                sys.exit(f'{serial}: refusing to flash userdata on a dual-boot device (macos partition exists) without explicit EXTRA_KERNEL_ARGS ufs-part=userdata')
+        else:
+            macos_expected_size = None
+    check_getvar_all_uniqueness(userdata_part, partition, macos_expected_size)
     if partition != userdata_manifest['partition_bytes']:
         sys.exit(f'{serial}: GPT partition-size:{userdata_part} ({partition}) disagrees with manifest partition_bytes ({userdata_manifest["partition_bytes"]})')
     if sparse_total_bytes != partition:
@@ -475,6 +661,9 @@ if userdata_part is not None and explicit_ufs_part is None:
 subprocess.run(repack, check=True)
 
 if userdata is not None:
+    cur_stat_id, cur_file_sha = sha256_file_with_stat(userdata)
+    if cur_stat_id != userdata_stat_id or cur_file_sha != userdata_file_sha:
+        sys.exit('USERDATA changed or was overwritten between verification and flash; aborting with zero device writes')
     print(f'{serial}: writing the complete {partition}-byte {userdata_part} partition', flush=True)
     subprocess.run(['fastboot', '-s', serial, 'flash', userdata_part, str(userdata)], check=True, timeout=3600)
 

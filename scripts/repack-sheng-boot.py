@@ -26,7 +26,7 @@ def run(*command):
 
 def change_arguments(text, added, removed):
     names = {value.split('=', 1)[0] for value in added} | set(removed)
-    blocks = re.split(r'(?m)(?=^\[\[entry\]\]\s*$)', text)
+    blocks = re.split(r'(?m)(?=^\[\[entry\]\][ \t]*(?:#[^\n]*)?$)', text)
     changed = 0
     for index, block in enumerate(blocks):
         if not block.startswith('[[entry]]'):
@@ -39,7 +39,7 @@ def change_arguments(text, added, removed):
         line = ' '.join(values)
         if len(line.encode()) >= 1000:
             raise ValueError(f'XNU arguments use {len(line.encode())} bytes; the maximum is 999')
-        block, count = re.subn(r'(?m)^args[ \t]*=[ \t]*"(?:\\.|[^"\\])*"[ \t]*$',
+        block, count = re.subn(r'(?m)^args[ \t]*=[ \t]*"(?:\\.|[^"\\])*"[ \t]*(?:#[^\n]*)?$',
                                lambda _: 'args = ' + json.dumps(line), block)
         if count != 1:
             raise ValueError('require one quoted args value per XNU entry')
@@ -47,7 +47,21 @@ def change_arguments(text, added, removed):
         changed += 1
     if not changed:
         raise ValueError('payload has no XNU entry')
-    return ''.join(blocks)
+    updated = ''.join(blocks)
+    # Post-repack verification: parse full TOML and verify EVERY XNU entry carries the exact requested args.
+    parsed = tomllib.loads(updated)
+    xnu_entries = [e for e in parsed.get('entry', []) if isinstance(e, dict) and e.get('type') == 'xnu']
+    if len(xnu_entries) != changed:
+        raise ValueError(f'TOML XNU entry count mismatch after repack ({len(xnu_entries)} != {changed})')
+    for entry in xnu_entries:
+        tokens = entry.get('args', '').split()
+        for req in added:
+            if req not in tokens:
+                raise ValueError(f'repacked XNU entry missing required arg {req!r}')
+        for rem in removed:
+            if any(t.split('=', 1)[0] == rem for t in tokens):
+                raise ValueError(f'repacked XNU entry still contains removed arg {rem!r}')
+    return updated
 
 
 def main():

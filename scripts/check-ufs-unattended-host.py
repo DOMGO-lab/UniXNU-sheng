@@ -22,16 +22,23 @@ CHUNK_FILL = 0xCAC2
 CHUNK_DONT_CARE = 0xCAC3
 
 
-def make_boot_img(path: Path, version: int = 4, ramdisk_size: int = 4096) -> None:
+def make_boot_img(path: Path, version: int = 4, ramdisk_size: int = 4096, kernel_size: int = 4096, truncated: bool = False) -> None:
     hdr = bytearray(4096)
     hdr[0:8] = b'ANDROID!'
+    struct.pack_into('<I', hdr, 8, kernel_size)
     struct.pack_into('<I', hdr, 40, version)
     if version == 4:
         struct.pack_into('<I', hdr, 12, ramdisk_size)
+        struct.pack_into('<I', hdr, 44, 1584)  # v4 header_size
     else:
         struct.pack_into('<I', hdr, 16, ramdisk_size)
         struct.pack_into('<I', hdr, 36, 4096)  # page size
-    path.write_bytes(bytes(hdr))
+    if truncated:
+        path.write_bytes(bytes(hdr[:48]))
+        return
+    align = lambda sz: (sz + 4095) // 4096 * 4096
+    body_len = align(kernel_size) + (align(ramdisk_size) if ramdisk_size <= 1048576 else 0)
+    path.write_bytes(bytes(hdr) + (b'\x00' * body_len))
 
 
 def make_valid_root_image_bytes(os_data: bytes = None, sys_data: bytes = None):
@@ -181,7 +188,7 @@ def run_case(tree: Path, bin_dir: Path, log_path: Path, vars_file: Path, getvars
     env['SERIAL'] = 'MOCK123'
     env['READER'] = str(reader_path)
     env['OUT'] = str(out_dir)
-    for k in ('USERDATA', 'USERDATA_PART', 'USERDATA_MANIFEST', 'EXTRA_KERNEL_ARGS', 'CAMERA_FRAME', 'CAMERA_KEEP_SECONDS'):
+    for k in ('USERDATA', 'USERDATA_PART', 'USERDATA_MANIFEST', 'EXTRA_KERNEL_ARGS', 'CAMERA_FRAME', 'CAMERA_KEEP_SECONDS', 'PORT', 'AUTORESET_SECONDS', 'ADDON', 'CORE'):
         env.pop(k, None)
     env.update(env_extra)
     proc = subprocess.run(
@@ -375,12 +382,122 @@ def test_unattended():
         assert set_actives and all(s == 'a' for s in set_actives), f'unexpected set_active: {set_actives}'
         assert [c[3] for c in calls if len(c) >= 4 and c[2] == 'flash'] == ['macos']
 
-        # 16. Boot header v4 ramdisk_size checked at offset 12 (not 16)
+        # 16. Boot header v4 ramdisk_size checked at offset 12 (not 16) & truncated reader rejected (I7)
         big_v4 = tmp / 'big-v4.img'
         make_boot_img(big_v4, version=4, ramdisk_size=67108864 + 1)
         p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq, {}, tmp / 'o16', big_v4, reader_img)
-        assert p.returncode != 0 and 'ramdisk exceeds' in p.stderr
+        assert p.returncode != 0 and ('ramdisk exceeds' in p.stderr or 'truncated' in p.stderr)
         assert_zero_device_writes(calls, 'oversized v4 ramdisk')
+
+        trunc_reader = tmp / 'trunc-reader.img'
+        make_boot_img(trunc_reader, version=4, ramdisk_size=4096, kernel_size=4096, truncated=True)
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos'},
+                            tmp / 'o16b', img_v4, trunc_reader)
+        assert p.returncode != 0 and 'truncated' in p.stderr
+        assert_zero_device_writes(calls, 'truncated v4 reader')
+
+        # 17. B1: device not found, generic not found, and 0x0 on partition-size:macos MUST fail-closed (zero flash!)
+        for idx_b1, bad_macos in enumerate([
+            {'rc': 1, 'stderr': 'fastboot: error: device not found\n'},
+            {'rc': 0, 'stderr': 'not found\n'},
+            '0x0',
+        ]):
+            v_b1 = dict(dual_eq)
+            v_b1['partition-size:macos'] = bad_macos
+            p, calls = run_case(tree, bin_dir, log_path, vars_file, v_b1,
+                                {'USERDATA': str(sparse_ud), 'USERDATA_PART': 'userdata'},
+                                tmp / f'o17_{idx_b1}', img_v4, reader_img)
+            assert p.returncode != 0, f'B1 failed to reject macos={bad_macos!r}'
+            assert_zero_device_writes(calls, f'B1 macos={bad_macos!r}')
+
+        # 18. B2: getvar all reporting duplicate partition-size:macos or inconsistent size -> refused, zero writes
+        v_dup = dict(dual_eq)
+        v_dup['all'] = {'rc': 0, 'stderr': '(bootloader) partition-size:macos: 0x10000\n(bootloader) partition-size:macos: 0x10000\n'}
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, v_dup,
+                            {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos'},
+                            tmp / 'o18_dup', img_v4, reader_img)
+        assert p.returncode != 0 and 'duplicate' in p.stderr
+        assert_zero_device_writes(calls, 'B2 duplicate getvar all')
+
+        v_inc = dict(dual_eq)
+        v_inc['all'] = {'rc': 0, 'stderr': '(bootloader) partition-size:macos: 0x20000\n'}
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, v_inc,
+                            {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos'},
+                            tmp / 'o18_inc', img_v4, reader_img)
+        assert p.returncode != 0 and 'inconsistent' in p.stderr
+        assert_zero_device_writes(calls, 'B2 inconsistent getvar all')
+
+        # 19. B3: conflicting root.json vs root.sparse.json AND duplicate JSON keys -> refused, zero writes
+        c_dir = tmp / 'conflict_manifest'
+        c_dir.mkdir()
+        c_sparse = c_dir / 'root.sparse'
+        write_sparse_root(c_sparse, part_blocks, raw_root)
+        make_manifest(c_dir / 'root.json', 'macos', part_bytes, img_bytes, b0_sha, img_sha, 'ufs-part=macos')
+        make_manifest(c_dir / 'root.sparse.json', 'userdata', part_bytes, img_bytes, b0_sha, img_sha, 'ufs-part=userdata')
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(c_sparse), 'USERDATA_PART': 'macos'},
+                            tmp / 'o19_conf', img_v4, reader_img)
+        assert p.returncode != 0 and 'conflicting' in p.stderr
+        assert_zero_device_writes(calls, 'B3 conflicting manifests')
+
+        dup_man = tmp / 'dup_keys.json'
+        dup_man.write_text('{"partition":"userdata","partition":"macos","partition_bytes":65536,"image_bytes":12288,"manifest_sha256":"' + b0_sha + '"}')
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos', 'USERDATA_MANIFEST': str(dup_man)},
+                            tmp / 'o19_dupkey', img_v4, reader_img)
+        assert p.returncode != 0 and 'duplicate JSON key' in p.stderr
+        assert_zero_device_writes(calls, 'B3 duplicate JSON key')
+
+        # 20. B4: USERDATA == $OUT/boot-attempt.json collision -> refused, zero writes
+        o20 = tmp / 'o20'
+        o20.mkdir()
+        coll = o20 / 'boot-attempt.json'
+        coll.write_bytes(sparse_macos.read_bytes())
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(coll), 'USERDATA_PART': 'macos', 'USERDATA_MANIFEST': str(tmp / 'root-macos.json')},
+                            o20, img_v4, reader_img)
+        assert p.returncode != 0 and 'collision' in p.stderr
+        assert_zero_device_writes(calls, 'B4 output collision')
+
+        # 21. I3: non-zero trailing FILL after image_bytes -> refused, zero writes
+        bad_tail_sp = tmp / 'bad-tail.sparse'
+        bad_tail_m = tmp / 'bad-tail.json'
+        hdr_bt = struct.pack('<I4H4I', 0xed26ff3a, 1, 0, 28, 12, 4096, 16, 2, 0)
+        ch0 = struct.pack('<2H2I', CHUNK_RAW, 0, len(raw_root) // 4096, 12 + len(raw_root)) + raw_root
+        ch1 = struct.pack('<2H2I', CHUNK_FILL, 0, 16 - len(raw_root) // 4096, 16) + struct.pack('<I', 0xdeadbeef)
+        bad_tail_sp.write_bytes(hdr_bt + ch0 + ch1)
+        bad_tail_m.write_text(json.dumps({
+            'partition': 'macos', 'ufs_part_arg': 'ufs-part=macos',
+            'partition_bytes': 65536, 'image_bytes': len(raw_root),
+            'manifest_sha256': b0_sha, 'image_sha256': img_sha,
+        }))
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(bad_tail_sp), 'USERDATA_PART': 'macos', 'USERDATA_MANIFEST': str(bad_tail_m)},
+                            tmp / 'o21', img_v4, reader_img)
+        assert p.returncode != 0 and 'non-zero trailing' in p.stderr
+        assert_zero_device_writes(calls, 'I3 non-zero trailing FILL')
+
+        # 22. I5: cross-line getvar and mixed (bootloader) duplicate getvar -> refused, zero writes
+        for idx_i5, bad_retry in enumerate([
+            {'rc': 0, 'stderr': 'slot-retry-count:a:\n4\n'},
+            {'rc': 0, 'stderr': 'slot-retry-count:a: 4\n(bootloader) slot-retry-count:a: 7\n'},
+        ]):
+            v_i5 = dict(dual_eq)
+            v_i5['slot-retry-count:a'] = bad_retry
+            p, calls = run_case(tree, bin_dir, log_path, vars_file, v_i5,
+                                {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos'},
+                                tmp / f'o22_{idx_i5}', img_v4, reader_img)
+            assert p.returncode != 0, f'I5 failed to reject {bad_retry!r}'
+            assert_zero_device_writes(calls, f'I5 {bad_retry!r}')
+
+        # 23. I2: repack-sheng-boot.py handles [[entry]] # comment and verifies every XNU entry via TOML
+        repack_spec = importlib.util.spec_from_file_location('repack_sheng_boot', ROOT / 'scripts/repack-sheng-boot.py')
+        repack_mod = importlib.util.module_from_spec(repack_spec)
+        repack_spec.loader.exec_module(repack_mod)
+        toml_in = '[[entry]] # default\ntype = "xnu"\nargs = "ufs-part=userdata foo=1"\n\n[[entry]]\ntype = "xnu"\nargs = "ufs-part=userdata bar=2"\n'
+        toml_out = repack_mod.change_arguments(toml_in, ['ufs-part=macos'], [])
+        assert toml_out.count('ufs-part=macos') == 2 and 'ufs-part=userdata' not in toml_out
 
     print('PASS: run-sheng-unattended.sh fail-closed dual-boot, full sparse/SHNGROOT, retry precheck, and slot-a rules')
 
