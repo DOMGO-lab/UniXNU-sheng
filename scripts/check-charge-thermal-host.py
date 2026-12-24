@@ -23,11 +23,15 @@ REQUIRED_BATTERY_TOKENS = (
     'chargeThermalTimer',
     'kIOMessageSystemWillSleep',
     'kIOMessageSystemWillNotSleep',
-    'sheng_battmgr_thermal_write_pending',
     'ShengBatterySleep.h',
     'sheng_bat_sleep_sync_pm',
     'sheng_bat_sleep_allows_normal_thermal',
-    'sheng_bat_sleep_ensure_sleep',
+    'sheng_bat_sleep_request_sleep',
+    'sheng_bat_sleep_evaluate',
+    'sheng_bat_sleep_quiesce_poll',
+    'sheng_bat_sleep_backoff_active',
+    'sheng_battery_sleep_wake',
+    'sheng_adsp_cancel_tag',
     'sheng_battmgr_send_failed',
 )
 

@@ -288,7 +288,7 @@ static inline uint8_t sheng_ct_update_jeita(uint8_t cur_tier, int32_t battery_mc
 {
     static const int32_t kTrig[3] SHENG_CT_RO_CONST = { 45000, 46000, 47000 };
     static const int32_t kClr[3]  SHENG_CT_RO_CONST = { 43500, 44500, 45500 };
-    if (battery_mc == SHENG_CT_TEMP_NONE) return 0u;
+    if (battery_mc == SHENG_CT_TEMP_NONE) return cur_tier;
     uint8_t tier = 0u;
     for (unsigned i = 0; i < 3u; ++i) {
         const int32_t thr = (cur_tier > i) ? kClr[i] : kTrig[i];
@@ -334,10 +334,49 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
         return;
     }
 
+    /* Update USB NTC backstop first so it still executes even when battery_mc is unavailable. */
+    if (in->usb_valid) {
+        if (in->usb_mc >= 60000) st->usb_hot = 1u;
+        else if (in->usb_mc <= 55000) st->usb_hot = 0u;
+    }
+
     /* Update [VIRTUAL-SENSOR] with 10 C glitch filter. */
     uint8_t fallback = 0u;
     const int32_t raw_virtual = sheng_ct_virtual_raw_mc(in, &fallback);
-    if (raw_virtual == SHENG_CT_TEMP_NONE) return;
+    if (raw_virtual == SHENG_CT_TEMP_NONE) {
+        /* Battery temperature unavailable: still enforce active USB/JEITA safety backstops! */
+        uint32_t max_lvl = (in->max_level >= 1u && in->max_level <= SHENG_CT_MAX_THERMAL_LEVEL)
+                           ? in->max_level : SHENG_CT_MAX_THERMAL_LEVEL;
+        uint32_t level = 0u;
+        uint32_t eff_fcc = SHENG_CT_FCC_DEFAULT_UA;
+        const uint8_t prof = in->panel_off ? SHENG_CT_PROFILE_CHG_ONLY : SHENG_CT_PROFILE_NORMAL;
+        if (st->jeita_tier >= 3u) {
+            if (eff_fcc > 300000u) eff_fcc = 300000u;
+            if (prof == SHENG_CT_PROFILE_NORMAL && level < 15u) level = 15u;
+        } else if (st->jeita_tier == 2u) {
+            if (eff_fcc > 500000u) eff_fcc = 500000u;
+            if (prof == SHENG_CT_PROFILE_NORMAL && level < 15u) level = 15u;
+        } else if (st->jeita_tier == 1u) {
+            if (eff_fcc > 1000000u) eff_fcc = 1000000u;
+            if (prof == SHENG_CT_PROFILE_NORMAL && level < 14u) level = 14u;
+        }
+        if (st->usb_hot && eff_fcc > 1000000u) eff_fcc = 1000000u;
+        if (level > max_lvl) level = max_lvl;
+        if (st->jeita_tier != 0u || st->usb_hot != 0u) {
+            const int fcc_changed = eff_fcc != st->applied_fcc_ua;
+            const int lvl_changed = (uint8_t)level != st->applied_level;
+            if (fcc_changed) st->applied_fcc_ua = eff_fcc;
+            if (lvl_changed) st->applied_level = (uint8_t)level;
+            st->need_reset_send = 1u;
+            out->profile = prof;
+            out->jeita_tier = st->jeita_tier;
+            out->usb_hot = st->usb_hot;
+            out->thermal_level = st->applied_level;
+            out->fcc_ua = st->applied_fcc_ua;
+            out->write_due = (fcc_changed || lvl_changed) ? 1u : 0u;
+        }
+        return;
+    }
     if (st->has_virtual) {
         int32_t diff = raw_virtual - st->virtual_mc;
         if (diff < 0) diff = -diff;
@@ -423,14 +462,9 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
         }
     }
 
-    /* 3. Pack JEITA safety backstop (raw battery_mc) + USB connector NTC safety backstop. */
+    /* 3. Pack JEITA safety backstop (raw battery_mc); USB backstop already updated above
+     *    and preserves active usb_hot across transient invalid ADC reads. */
     st->jeita_tier = sheng_ct_update_jeita(st->jeita_tier, in->battery_mc);
-    if (in->usb_valid) {
-        if (in->usb_mc >= 60000) st->usb_hot = 1u;
-        else if (in->usb_mc <= 55000) st->usb_hot = 0u;
-    } else {
-        st->usb_hot = 0u;
-    }
 
     uint32_t eff_fcc = st->sic_fcc_ua;
     if (st->jeita_tier >= 3u) {

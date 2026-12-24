@@ -95,12 +95,16 @@ typedef struct {
      *   prop 12 (BATT_CONSTANT_CURRENT): 300000..22000000 uA (0 unmanaged). */
     int8_t thermal_wanted, thermal_acked, thermal_in_flight;
     uint8_t thermal_tries;
-    uint8_t thermal_late_pending, thermal_verify_needed, thermal_verify_queued, thermal_verify_in_flight;
+    uint8_t thermal_late_pending, thermal_set_ambiguous, thermal_get_late;
+    uint8_t thermal_verify_queued, thermal_verify_in_flight, thermal_verify_target, thermal_release_active;
+    uint32_t thermal_req_gen, thermal_verify_gen;
     uint32_t thermal_sets;
     int32_t thermal_result;
     uint32_t fcc_wanted, fcc_acked, fcc_in_flight;
     uint8_t fcc_tries;
-    uint8_t fcc_late_pending, fcc_verify_needed, fcc_verify_queued, fcc_verify_in_flight;
+    uint8_t fcc_late_pending, fcc_set_ambiguous, fcc_get_late;
+    uint8_t fcc_verify_queued, fcc_verify_in_flight, get_send_fails;
+    uint32_t fcc_verify_target, fcc_req_gen, fcc_verify_gen;
     uint32_t fcc_sets;
     int32_t fcc_result;
 } ShengBattmgr;

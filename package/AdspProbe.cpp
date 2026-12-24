@@ -96,7 +96,7 @@ uint32_t gRscIrqBits;
 volatile uint32_t gPending, gRscDone;
 
 // ---- clients ----
-struct Message {uint32_t length; uint8_t data[SHENG_ADSP_MAX_MESSAGE];};
+struct Message {uint32_t length; uint64_t tag; uint8_t data[SHENG_ADSP_MAX_MESSAGE];};
 }  // namespace
 extern "C" {volatile int32_t native_adsp_audio[8];}
 struct ShengAdspChannel {
@@ -435,6 +435,12 @@ template <typename F> bool waitUntil(uint32_t ms, F done) {
 // ---- client glue (DSP thread side) ----
 void clientState(void *context, QcomGlinkChannel *, int up) {
     ShengAdspChannel *c = static_cast<ShengAdspChannel *>(context);
+    if (!up && gClientLock) {
+        IOLockLock(gClientLock);
+        c->head = 0;
+        c->count = 0;
+        IOLockUnlock(gClientLock);
+    }
     if (c->client.state) c->client.state(c->context, up);
 }
 void clientReceive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
@@ -472,6 +478,10 @@ void pumpSends() {
         if (!c.glink || !c.glink->up) continue;
         for (;;) {
             IOLockLock(gClientLock);
+            while (c.count && c.queue[c.head].length == 0u) {
+                c.head = (c.head + 1) % kQueue;
+                c.count--;
+            }
             if (!c.count) {IOLockUnlock(gClientLock); break;}
             Message *m = &c.queue[c.head];
             IOLockUnlock(gClientLock);
@@ -687,7 +697,7 @@ extern "C" ShengAdspChannel *sheng_adsp_channel(const char *name, uint32_t inten
     return c;
 }
 
-extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t length) {
+extern "C" int sheng_adsp_send_tagged(ShengAdspChannel *c, const void *data, uint32_t length, uint64_t tag) {
     if (!c || !data || !length) return -2;
     if (length > SHENG_ADSP_MAX_MESSAGE) return -1;
     IOLockLock(gClientLock);
@@ -695,10 +705,31 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
     Message &m = c->queue[(c->head + c->count) % kQueue];
     memcpy(m.data, data, length);
     m.length = length;
+    m.tag = tag;
     c->count++;
     IOLockUnlock(gClientLock);
     wake(kEvSend);
     return 0;
+}
+
+extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t length) {
+    return sheng_adsp_send_tagged(c, data, length, 0u);
+}
+
+extern "C" int sheng_adsp_cancel_tag(ShengAdspChannel *c, uint64_t tag) {
+    if (!c || !tag || !gClientLock) return 0;
+    int cancelled = 0;
+    IOLockLock(gClientLock);
+    for (uint32_t i = 0; i < c->count; ++i) {
+        Message &m = c->queue[(c->head + i) % kQueue];
+        if (m.tag == tag && m.length != 0u) {
+            m.length = 0u;
+            m.tag = 0u;
+            cancelled++;
+        }
+    }
+    IOLockUnlock(gClientLock);
+    return cancelled;
 }
 
 // One AOSS QMP message from another driver, sent by the ADSP thread that owns the mailbox. Blocks up to about 3 s.

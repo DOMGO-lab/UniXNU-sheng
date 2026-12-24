@@ -55,6 +55,7 @@ extern "C" void sheng_wifi_sleep_radio(int sleeping) __attribute__((weak_import)
 extern "C" void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));   // ShengDisplayStandby.cpp
 extern "C" void sheng_display_standby_wake_async(void) __attribute__((weak_import));      // ShengDisplayStandby.cpp
 extern "C" void sheng_battery_sleep_quiesce(void) __attribute__((weak_import));             // ShengBattery.cpp
+extern "C" void sheng_battery_sleep_wake(void) __attribute__((weak_import));                // ShengBattery.cpp
 extern "C" void sheng_dp_sleep_quiesce(void) __attribute__((weak_import));                // ShengDp.cpp
 extern "C" void sheng_dp_sleep_wake(void) __attribute__((weak_import));                   // ShengDp.cpp
 extern "C" void boot_reset_watchdog_ping(void) __attribute__((weak_import));   // BootReset.c
@@ -234,6 +235,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
+        if (sheng_battery_sleep_wake) sheng_battery_sleep_wake();
         IOLog("sheng sleep: will-not-sleep (%llu ms)\n", nowMsAbs(t0));
         break;
     }
@@ -252,6 +254,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
         const uint64_t tDp = nowMsAbs(tMark); tMark = mach_absolute_time();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
+        if (sheng_battery_sleep_wake) sheng_battery_sleep_wake();
         const uint64_t tWifi = nowMsAbs(tMark);
         const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
         sheng_sleep_stats[7] = sheng_sleep_stats[7] + 1;

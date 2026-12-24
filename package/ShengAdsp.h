@@ -23,6 +23,10 @@ ShengAdspChannel *sheng_adsp_channel(const char *name, uint32_t intent_size, uin
                                      const ShengAdspClient *client, void *context);
 /* Queues one message (at most SHENG_ADSP_MAX_MESSAGE bytes): 0 queued, -1 queue full or too big, -2 bad arguments. */
 int sheng_adsp_send(ShengAdspChannel *channel, const void *data, uint32_t length);
+/* Queues one message tagged with a caller-defined non-zero tag so unsent messages can be cancelled. */
+int sheng_adsp_send_tagged(ShengAdspChannel *channel, const void *data, uint32_t length, uint64_t tag);
+/* Cancels any queued (not yet transmitted to GLINK) messages with the given non-zero tag. */
+int sheng_adsp_cancel_tag(ShengAdspChannel *channel, uint64_t tag);
 
 #ifdef __cplusplus
 }
