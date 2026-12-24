@@ -92,6 +92,9 @@ struct FastRpcState {
     uint32_t rxCount = 0;
 
     uint8_t stage = 0;
+    uint8_t txStage = 0;
+    uint64_t txEpoch = 0;
+    uint32_t linkSeq = 0;
     uint8_t txPending = 0;
     uint32_t out0Off = 0;
     uint32_t defHandle = 0;
@@ -490,8 +493,13 @@ void queueStage(uint8_t stage)
 void pumpTx()
 {
     if (!gFrpc.txPending || !gFrpc.ch || !__atomic_load_n(&gFrpc.chUp, __ATOMIC_ACQUIRE)) return;
-    if (sheng_adsp_send(gFrpc.ch, &gFrpc.msg, static_cast<uint32_t>(sizeof(gFrpc.msg))) == 0) {
+    const uint64_t ep = sheng_adsp_channel_epoch(gFrpc.ch);
+    if (ep == 0u) return;
+    const int rc = sheng_adsp_send_epoch(gFrpc.ch, &gFrpc.msg, static_cast<uint32_t>(sizeof(gFrpc.msg)), ep);
+    if (rc == 0) {
         gFrpc.txPending = 0u;
+        gFrpc.txEpoch = ep;
+        gFrpc.txStage = gFrpc.stage;
         native_fastrpc_stats[12] = native_fastrpc_stats[12] + 1;
     }
 }
@@ -504,6 +512,11 @@ void handleRx(const uint8_t *rx, uint32_t len)
     native_fastrpc_stats[1] = rv;
 
     const uint8_t st = gFrpc.stage;
+    /* I4-5: ignore replies that do not match the outstanding stage request id. */
+    if (st != 9u && st != 0u && gFrpc.txStage != 0u && rctx != (uint64_t)gFrpc.txStage) {
+        native_fastrpc_stats[15] = native_fastrpc_stats[15] + 1;
+        return;
+    }
     if (st == 9u) {
         if (rv != 0) {
             gFrpc.stage = 10u;
@@ -591,12 +604,23 @@ void fastrpcThread(void *, wait_result_t)
         (void)waitWorker(waitMs);
         const bool up = __atomic_load_n(&gFrpc.chUp, __ATOMIC_ACQUIRE) != 0u;
         if (!up) {
+            if (gFrpc.ch) sheng_adsp_cancel_all(gFrpc.ch);
+            /* I4-5: drop any RX that belonged to the previous link. */
+            if (gFrpc.rxLock) {
+                IOLockLock(gFrpc.rxLock);
+                gFrpc.rxCount = 0u;
+                gFrpc.rxHead = 0u;
+                IOLockUnlock(gFrpc.rxLock);
+            }
             if (gFrpc.stage != 0u) {
                 qcom_flis_shutdown(&gFrpc.flis);
                 gFrpc.stage = 0u;
                 gFrpc.txPending = 0u;
+                gFrpc.txStage = 0u;
+                gFrpc.txEpoch = 0u;
                 native_fastrpc_stats[0] = 0;
             }
+            gFrpc.linkSeq++;
             continue;
         }
         if (gFrpc.stage == 0u) {

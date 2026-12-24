@@ -375,8 +375,9 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
     static const char f_bat[] BDE_DC =
       "battery: st=%d pct=%d mv=%d ma=%d temp=%d fl=%x cyc=%d ans=%d to=%x ntf=%d usb=%d full=%d design=%d cycles=%d drop=%x refuse=%d\n";
     const volatile int32_t *b = native_battery_stats;
+    const int32_t drop_word = __atomic_load_n(&native_battery_stats[14], __ATOMIC_ACQUIRE);
     int n = snprintf(text + at, sizeof text - at, f_bat,
-                     b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+                     b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], drop_word, b[15]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_battery_raw) {

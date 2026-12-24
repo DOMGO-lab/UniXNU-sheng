@@ -1,0 +1,97 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Pure C helpers for ADSP TX queue message lifecycle. Shared by AdspProbe.cpp and host tests so
+ * MsgSending/cancel/Again/deadline races are exercised against the same state machine as production. */
+#ifndef SHENG_ADSP_QUEUE_H
+#define SHENG_ADSP_QUEUE_H
+#include <stdint.h>
+
+enum {
+    SHENG_ADSP_MSG_QUEUED = 0,
+    SHENG_ADSP_MSG_SENDING = 1,
+    SHENG_ADSP_MSG_CANCELLED = 2
+};
+
+enum {
+    SHENG_ADSP_SEND_OK = 0,
+    SHENG_ADSP_SEND_AGAIN = 1,
+    SHENG_ADSP_SEND_FAIL = 2
+};
+
+enum {
+    SHENG_ADSP_AFTER_KEEP = 0,
+    SHENG_ADSP_AFTER_DROP = 1,
+    SHENG_ADSP_AFTER_DEQUEUE = 2
+};
+
+typedef struct {
+    uint32_t length;
+    uint8_t  state;
+    uint8_t  cancel_pending;
+    uint64_t epoch;
+    uint64_t tag;
+    uint64_t req_id;
+    uint64_t deadline_ms;
+} ShengAdspMsgMeta;
+
+static inline int sheng_adsp_msg_is_stale(const ShengAdspMsgMeta *m, int link_up, uint64_t link_epoch,
+                                          uint64_t now_ms)
+{
+    if (!m) return 1;
+    if (m->state == SHENG_ADSP_MSG_CANCELLED || m->length == 0u) return 1;
+    if (m->cancel_pending) return 1;
+    if (m->epoch != 0u && (!link_up || m->epoch != link_epoch)) return 1;
+    if (m->deadline_ms != 0u && now_ms != 0u && now_ms >= m->deadline_ms) return 1;
+    return 0;
+}
+
+static inline int sheng_adsp_msg_request_cancel(ShengAdspMsgMeta *m, uint64_t tag, uint64_t keep_tag,
+                                                int cancel_other, uint64_t current_req_id,
+                                                int *current_cancelled_out)
+{
+    if (!m || m->length == 0u) return 0;
+    if (m->state != SHENG_ADSP_MSG_QUEUED && m->state != SHENG_ADSP_MSG_SENDING) return 0;
+    if (m->tag == 0u) return 0;
+    if (cancel_other) {
+        if (m->tag == keep_tag) return 0;
+    } else {
+        if (m->tag != tag) return 0;
+    }
+    if (current_cancelled_out && current_req_id != 0u && m->req_id == current_req_id)
+        *current_cancelled_out = 1;
+    if (m->state == SHENG_ADSP_MSG_SENDING) {
+        m->cancel_pending = 1u;
+        return 1;
+    }
+    m->state = SHENG_ADSP_MSG_CANCELLED;
+    m->length = 0u;
+    m->tag = 0u;
+    m->req_id = 0u;
+    m->cancel_pending = 0u;
+    m->deadline_ms = 0u;
+    return 1;
+}
+
+static inline int sheng_adsp_msg_after_send(ShengAdspMsgMeta *m, int send_rc, int link_up,
+                                            uint64_t link_epoch, uint64_t now_ms)
+{
+    if (!m) return SHENG_ADSP_AFTER_DROP;
+    if (send_rc == SHENG_ADSP_SEND_OK) {
+        m->state = SHENG_ADSP_MSG_CANCELLED;
+        m->length = 0u;
+        m->cancel_pending = 0u;
+        return SHENG_ADSP_AFTER_DEQUEUE;
+    }
+    if (m->cancel_pending || sheng_adsp_msg_is_stale(m, link_up, link_epoch, now_ms)) {
+        m->state = SHENG_ADSP_MSG_CANCELLED;
+        m->length = 0u;
+        m->tag = 0u;
+        m->req_id = 0u;
+        m->cancel_pending = 0u;
+        m->deadline_ms = 0u;
+        return SHENG_ADSP_AFTER_DROP;
+    }
+    m->state = SHENG_ADSP_MSG_QUEUED;
+    return SHENG_ADSP_AFTER_KEEP;
+}
+
+#endif

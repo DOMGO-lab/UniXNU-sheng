@@ -98,16 +98,17 @@ typedef struct {
     uint8_t thermal_tries;
     uint8_t thermal_late_pending, thermal_set_ambiguous, thermal_get_late, thermal_verify_drained;
     uint8_t thermal_verify_queued, thermal_verify_in_flight, thermal_verify_target, thermal_release_active;
-    uint32_t thermal_req_gen, thermal_verify_gen;
+    uint32_t thermal_req_gen, thermal_verify_gen, thermal_in_flight_gen;
     uint32_t thermal_sets;
     int32_t thermal_result;
     uint32_t fcc_wanted, fcc_acked, fcc_in_flight;
     uint8_t fcc_tries;
     uint8_t fcc_late_pending, fcc_set_ambiguous, fcc_get_late, fcc_verify_drained;
     uint8_t fcc_verify_queued, fcc_verify_in_flight, get_send_fails;
-    uint32_t fcc_verify_target, fcc_req_gen, fcc_verify_gen;
+    uint32_t fcc_verify_target, fcc_req_gen, fcc_verify_gen, fcc_in_flight_gen;
     uint32_t fcc_sets;
     int32_t fcc_result;
+    uint8_t temp_get_late;
 } ShengBattmgr;
 
 /* What a power source shows. Temperatures are hundredths of a degree Celsius, as the firmware reports them. The charge comes from the
@@ -160,6 +161,8 @@ void sheng_battmgr_force_thermal_release_budget(ShengBattmgr *b, uint8_t prior_t
 void sheng_battmgr_force_thermal_release(ShengBattmgr *b);
 /* Clear historical bypass-limit fault before starting a fresh sleep bypass-clear attempt. */
 void sheng_battmgr_clear_charge_limit_fault(ShengBattmgr *b);
+/* I4-8: rebuild smart_chg disable SET after reconnect without wiping hardware-unknown fault. */
+void sheng_battmgr_force_clear_smart_chg(ShengBattmgr *b);
 /* Cancel any queued (unsent) thermal-level/FCC writes and pending verifications. */
 void sheng_battmgr_cancel_thermal_writes(ShengBattmgr *b);
 /* Clear the currently in-flight request immediately when synchronous transport send fails.

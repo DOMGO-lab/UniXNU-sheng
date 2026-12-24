@@ -2317,7 +2317,8 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     snprintf(row, sizeof row, boot_log_battery_format,
              native_battery_stats[0], native_battery_stats[1], native_battery_stats[2], native_battery_stats[3], native_battery_stats[4],
              native_battery_stats[5], native_battery_stats[6], native_battery_stats[7], native_battery_stats[8], native_battery_stats[9],
-             native_battery_stats[10], native_battery_stats[11], native_battery_stats[12], native_battery_stats[13], native_battery_stats[14],
+             native_battery_stats[10], native_battery_stats[11], native_battery_stats[12], native_battery_stats[13],
+             __atomic_load_n(&native_battery_stats[14], __ATOMIC_ACQUIRE),
              native_battery_stats[15]);
     at = put(out, at, cap, row, sizeof row);
     // the raw readings (ShengBattery.cpp native_battery_raw): capacity property, both fuel gauges, temperature, current, valid bits,

@@ -31,6 +31,7 @@ extern "C" {
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "ShengAdsp.h"
+#include "ShengAdspQueue.h"
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 void sheng_qrtr_start(void);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
@@ -96,13 +97,19 @@ uint32_t gRscIrqBits;
 volatile uint32_t gPending, gRscDone;
 
 // ---- clients ----
-enum MsgState : uint8_t { MsgQueued = 0, MsgSending = 1, MsgCancelled = 2 };
+enum MsgState : uint8_t {
+    MsgQueued = SHENG_ADSP_MSG_QUEUED,
+    MsgSending = SHENG_ADSP_MSG_SENDING,
+    MsgCancelled = SHENG_ADSP_MSG_CANCELLED
+};
 struct Message {
     uint32_t length;
     uint8_t state;
+    uint8_t cancel_pending;
     uint64_t epoch;
     uint64_t tag;
     uint64_t req_id;
+    uint64_t deadline_ms;
     uint8_t data[SHENG_ADSP_MAX_MESSAGE];
 };
 }  // namespace
@@ -453,16 +460,19 @@ void clientState(void *context, QcomGlinkChannel *, int up) {
             c->link_epoch++;
             if (c->link_epoch == 0u) c->link_epoch = 1u;
         } else {
-            /* Cancel only epoch/tag-managed messages on disconnect so legacy callers (e.g. FastRPC) keep their queue. */
+            /* I4-5 / M4-1: retire every in-flight TX on disconnect (including FastRPC/Audio/QRTR) and
+             * reclaim cancelled slots immediately so the DSP thread does not spin on a dead queue. */
             for (uint32_t i = 0; i < c->count; ++i) {
                 Message &m = c->queue[(c->head + i) % kQueue];
-                if ((m.epoch != 0u || m.tag != 0u) && m.state == MsgQueued) {
-                    m.state = MsgCancelled;
-                    m.length = 0u;
-                    m.tag = 0u;
-                    m.req_id = 0u;
-                }
+                m.state = MsgCancelled;
+                m.length = 0u;
+                m.tag = 0u;
+                m.req_id = 0u;
+                m.cancel_pending = 0u;
+                m.deadline_ms = 0u;
             }
+            c->head = 0u;
+            __atomic_store_n(&c->count, 0u, __ATOMIC_RELEASE);
         }
         IOLockUnlock(gClientLock);
     }
@@ -497,40 +507,75 @@ void noteChannel(const ShengAdspChannel &c, int rc, uint32_t length, uint32_t qu
     native_adsp_audio[5] = valid;
     native_adsp_audio[6] = largest;
 }
+static inline uint64_t adspNowMs() {
+    uint64_t abs = 0, ns = 0;
+    clock_get_uptime(&abs);
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000000ull;
+}
+
 void pumpSends() {
     const unsigned nClients = __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);
+    const uint64_t now_ms = adspNowMs();
     for (unsigned i = 0; i < nClients; ++i) {
         ShengAdspChannel &c = gClients[i];
+        /* M4-1: reclaim cancelled slots even while the channel is down. */
+        IOLockLock(gClientLock);
+        while (c.count) {
+            Message &h = c.queue[c.head];
+            if (h.state != MsgCancelled && h.length != 0u) break;
+            c.head = (c.head + 1) % kQueue;
+            __atomic_store_n(&c.count, c.count - 1u, __ATOMIC_RELEASE);
+        }
+        IOLockUnlock(gClientLock);
         if (!c.glink || !c.glink->up) continue;
         for (;;) {
             IOLockLock(gClientLock);
             while (c.count) {
                 Message &h = c.queue[c.head];
-                const bool stale = (h.state == MsgCancelled || h.length == 0u ||
-                                    (h.epoch != 0u && (!c.link_up || h.epoch != c.link_epoch)));
-                if (!stale) break;
+                ShengAdspMsgMeta meta = {
+                    h.length, h.state, h.cancel_pending, h.epoch, h.tag, h.req_id, h.deadline_ms
+                };
+                if (!sheng_adsp_msg_is_stale(&meta, c.link_up ? 1 : 0, c.link_epoch, now_ms)) break;
+                h.state = MsgCancelled;
+                h.length = 0u;
+                h.cancel_pending = 0u;
                 c.head = (c.head + 1) % kQueue;
                 __atomic_store_n(&c.count, c.count - 1u, __ATOMIC_RELEASE);
             }
             if (!c.count) {IOLockUnlock(gClientLock); break;}
             Message &m = c.queue[c.head];
             m.state = MsgSending;
+            m.cancel_pending = 0u;
             const uint32_t sendLen = m.length;
             const uint8_t *sendData = m.data;
             const uint32_t queuedCount = c.count;
             IOLockUnlock(gClientLock);
-            /* MsgSending prevents cancel from mutating m.length/m.data while qcom_glink_send() runs. */
             const int rc = qcom_glink_send(&gGlink, c.glink, sendData, sendLen);
             noteChannel(c, rc, sendLen, queuedCount);
             IOLockLock(gClientLock);
-            if (rc == QcomGlinkOk) {
+            if (!c.count) {IOLockUnlock(gClientLock); break;}
+            Message &cur = c.queue[c.head];
+            ShengAdspMsgMeta meta = {
+                cur.length, cur.state, cur.cancel_pending, cur.epoch, cur.tag, cur.req_id, cur.deadline_ms
+            };
+            const int send_kind = (rc == QcomGlinkOk) ? SHENG_ADSP_SEND_OK
+                                 : (rc == QcomGlinkAgain) ? SHENG_ADSP_SEND_AGAIN : SHENG_ADSP_SEND_FAIL;
+            const int after = sheng_adsp_msg_after_send(&meta, send_kind, c.link_up ? 1 : 0,
+                                                        c.link_epoch, now_ms);
+            cur.state = meta.state;
+            cur.length = meta.length;
+            cur.cancel_pending = meta.cancel_pending;
+            cur.tag = meta.tag;
+            cur.req_id = meta.req_id;
+            cur.deadline_ms = meta.deadline_ms;
+            if (after == SHENG_ADSP_AFTER_DEQUEUE || after == SHENG_ADSP_AFTER_DROP) {
                 c.head = (c.head + 1) % kQueue;
                 __atomic_store_n(&c.count, c.count - 1u, __ATOMIC_RELEASE);
                 IOLockUnlock(gClientLock);
-                continue;
+                if (after == SHENG_ADSP_AFTER_DEQUEUE) continue;
+                break;
             }
-            if (c.count && c.queue[c.head].state == MsgSending)
-                c.queue[c.head].state = MsgQueued;
             IOLockUnlock(gClientLock);
             break;
         }
@@ -747,12 +792,29 @@ extern "C" uint64_t sheng_adsp_channel_epoch(ShengAdspChannel *c) {
     return ep;
 }
 
-extern "C" int sheng_adsp_send_tagged(ShengAdspChannel *c, const void *data, uint32_t length,
-                                      uint64_t epoch, uint64_t tag, uint64_t req_id) {
+extern "C" void sheng_adsp_channel_snapshot(ShengAdspChannel *c, int *link_up_out, uint64_t *epoch_out) {
+    if (link_up_out) *link_up_out = 0;
+    if (epoch_out) *epoch_out = 0u;
+    if (!c || !gClientLock) return;
+    IOLockLock(gClientLock);
+    if (link_up_out) *link_up_out = c->link_up ? 1 : 0;
+    if (epoch_out) *epoch_out = c->link_up ? c->link_epoch : 0u;
+    IOLockUnlock(gClientLock);
+}
+
+static int adspEnqueue(ShengAdspChannel *c, const void *data, uint32_t length,
+                       uint64_t epoch, uint64_t tag, uint64_t req_id, uint64_t deadline_ms,
+                       int require_epoch)
+{
     if (!c || !data || !length || !gClientLock) return -2;
     if (length > SHENG_ADSP_MAX_MESSAGE) return -1;
     IOLockLock(gClientLock);
-    if (epoch != 0u && (!c->link_up || c->link_epoch != epoch)) {
+    if (require_epoch) {
+        if (epoch == 0u || !c->link_up || c->link_epoch != epoch) {
+            IOLockUnlock(gClientLock);
+            return -3;
+        }
+    } else if (epoch != 0u && (!c->link_up || c->link_epoch != epoch)) {
         IOLockUnlock(gClientLock);
         return -3;
     }
@@ -761,61 +823,106 @@ extern "C" int sheng_adsp_send_tagged(ShengAdspChannel *c, const void *data, uin
     memcpy(m.data, data, length);
     m.length = length;
     m.state = MsgQueued;
+    m.cancel_pending = 0u;
     m.epoch = epoch;
     m.tag = tag;
     m.req_id = req_id;
+    m.deadline_ms = deadline_ms;
     __atomic_store_n(&c->count, c->count + 1u, __ATOMIC_RELEASE);
     IOLockUnlock(gClientLock);
     wake(kEvSend);
     return 0;
 }
 
+extern "C" int sheng_adsp_send_tagged_deadline(ShengAdspChannel *c, const void *data, uint32_t length,
+                                               uint64_t epoch, uint64_t tag, uint64_t req_id,
+                                               uint64_t deadline_ms) {
+    return adspEnqueue(c, data, length, epoch, tag, req_id, deadline_ms, 1);
+}
+
+extern "C" int sheng_adsp_send_tagged(ShengAdspChannel *c, const void *data, uint32_t length,
+                                      uint64_t epoch, uint64_t tag, uint64_t req_id) {
+    return adspEnqueue(c, data, length, epoch, tag, req_id, 0u, 1);
+}
+
+extern "C" int sheng_adsp_send_epoch(ShengAdspChannel *c, const void *data, uint32_t length, uint64_t epoch) {
+    return adspEnqueue(c, data, length, epoch, 0u, 0u, 0u, 1);
+}
+
 extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t length) {
-    return sheng_adsp_send_tagged(c, data, length, 0u, 0u, 0u);
+    return adspEnqueue(c, data, length, 0u, 0u, 0u, 0u, 0);
 }
 
-extern "C" int sheng_adsp_cancel_tag(ShengAdspChannel *c, uint64_t tag,
-                                     uint64_t current_req_id, int *current_cancelled_out) {
-    if (current_cancelled_out) *current_cancelled_out = 0;
-    if (!c || !tag || !gClientLock) return 0;
-    int cancelled = 0;
-    IOLockLock(gClientLock);
-    for (uint32_t i = 0; i < c->count; ++i) {
-        Message &m = c->queue[(c->head + i) % kQueue];
-        if (m.state == MsgQueued && m.tag == tag && m.length != 0u) {
-            if (current_cancelled_out && current_req_id != 0u && m.req_id == current_req_id)
-                *current_cancelled_out = 1;
-            m.state = MsgCancelled;
-            m.length = 0u;
-            m.tag = 0u;
-            m.req_id = 0u;
-            cancelled++;
-        }
-    }
-    IOLockUnlock(gClientLock);
-    return cancelled;
-}
-
-extern "C" int sheng_adsp_cancel_other_tags(ShengAdspChannel *c, uint64_t keep_tag,
-                                            uint64_t current_req_id, int *current_cancelled_out) {
+static int adspCancelLoop(ShengAdspChannel *c, uint64_t tag, uint64_t keep_tag, int cancel_other,
+                          int cancel_all, uint64_t current_req_id, int *current_cancelled_out)
+{
     if (current_cancelled_out) *current_cancelled_out = 0;
     if (!c || !gClientLock) return 0;
     int cancelled = 0;
     IOLockLock(gClientLock);
     for (uint32_t i = 0; i < c->count; ++i) {
         Message &m = c->queue[(c->head + i) % kQueue];
-        if (m.state == MsgQueued && m.tag != 0u && m.tag != keep_tag && m.length != 0u) {
-            if (current_cancelled_out && current_req_id != 0u && m.req_id == current_req_id)
-                *current_cancelled_out = 1;
-            m.state = MsgCancelled;
-            m.length = 0u;
-            m.tag = 0u;
-            m.req_id = 0u;
-            cancelled++;
+        ShengAdspMsgMeta meta = {
+            m.length, m.state, m.cancel_pending, m.epoch, m.tag, m.req_id, m.deadline_ms
+        };
+        int hit = 0;
+        if (cancel_all) {
+            if (m.state == MsgQueued || m.state == MsgSending) {
+                if (m.state == MsgSending) {
+                    m.cancel_pending = 1u;
+                    if (current_cancelled_out && current_req_id != 0u && m.req_id == current_req_id)
+                        *current_cancelled_out = 1;
+                    hit = 1;
+                } else {
+                    hit = 1;
+                    if (current_cancelled_out && current_req_id != 0u && m.req_id == current_req_id)
+                        *current_cancelled_out = 1;
+                    m.state = MsgCancelled;
+                    m.length = 0u;
+                    m.tag = 0u;
+                    m.req_id = 0u;
+                    m.cancel_pending = 0u;
+                    m.deadline_ms = 0u;
+                }
+            }
+        } else {
+            hit = sheng_adsp_msg_request_cancel(&meta, tag, keep_tag, cancel_other,
+                                                current_req_id, current_cancelled_out);
+            if (hit) {
+                m.state = meta.state;
+                m.length = meta.length;
+                m.cancel_pending = meta.cancel_pending;
+                m.tag = meta.tag;
+                m.req_id = meta.req_id;
+                m.deadline_ms = meta.deadline_ms;
+            }
         }
+        if (hit) cancelled++;
+    }
+    /* M4-1: reclaim leading cancelled slots under the same lock. */
+    while (c->count) {
+        Message &h = c->queue[c->head];
+        if (h.state != MsgCancelled && h.length != 0u) break;
+        c->head = (c->head + 1) % kQueue;
+        __atomic_store_n(&c->count, c->count - 1u, __ATOMIC_RELEASE);
     }
     IOLockUnlock(gClientLock);
     return cancelled;
+}
+
+extern "C" int sheng_adsp_cancel_tag(ShengAdspChannel *c, uint64_t tag,
+                                     uint64_t current_req_id, int *current_cancelled_out) {
+    if (!tag) return 0;
+    return adspCancelLoop(c, tag, 0u, 0, 0, current_req_id, current_cancelled_out);
+}
+
+extern "C" int sheng_adsp_cancel_other_tags(ShengAdspChannel *c, uint64_t keep_tag,
+                                            uint64_t current_req_id, int *current_cancelled_out) {
+    return adspCancelLoop(c, 0u, keep_tag, 1, 0, current_req_id, current_cancelled_out);
+}
+
+extern "C" int sheng_adsp_cancel_all(ShengAdspChannel *c) {
+    return adspCancelLoop(c, 0u, 0u, 0, 1, 0u, nullptr);
 }
 
 // One AOSS QMP message from another driver, sent by the ADSP thread that owns the mailbox. Blocks up to about 3 s.
