@@ -76,15 +76,20 @@ void     mWrMdp(void *c, uint32_t o, uint32_t v) {
 }
 uint32_t mRdDsi(void *c, unsigned i, uint32_t o) { return static_cast<MockRegs *>(c)->dsi[i][o]; }
 void     mWrDsi(void *c, unsigned i, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->dsi[i][o] = v; }
-uint64_t mNow(void *c) { return static_cast<MockRegs *>(c)->nowNs; }
+// Non-identity 24 MHz Mach timebase (24 ticks per microsecond) so missing nsToAbs conversion fails tests.
+constexpr uint64_t kMockTicksPerNsNum = 24ull;
+constexpr uint64_t kMockTicksPerNsDen = 1000ull;
+uint64_t mNsToAbs(void *, uint64_t ns) {
+    return (ns * kMockTicksPerNsNum + (kMockTicksPerNsDen - 1ull)) / kMockTicksPerNsDen;
+}
+uint64_t mNow(void *c) { return mNsToAbs(c, static_cast<MockRegs *>(c)->nowNs); }
 uint32_t mHbb(void *c) { return static_cast<MockRegs *>(c)->hbb; }
 void     mBar(void *c) { ++static_cast<MockRegs *>(c)->barriers; }
-uint64_t mNsToAbs(void *, uint64_t ns) { return ns; }
 void     mSleepMs(void *c, uint32_t ms) {
     auto *m = static_cast<MockRegs *>(c);
     ++m->sleepCalls;
     m->nowNs += uint64_t(ms) * m->sleepStepNs;
-    m->fireDueEvents();
+    // Do NOT fire events in sleepMs; fireDueEvents runs on mRdMdp so post-sleep and final-poll reads are exercised.
 }
 
 } // namespace
@@ -467,6 +472,68 @@ int main() {
     assert(ops->pollLatched(ops->context, &confirm));
     assert(!ops->scanoutBusy(ops->context, oldLiveKey));
     assert(ops->start(ops->context, 3048u, 2032u, 120u));
+
+    // 5e. Non-identity 24 MHz clock + dedicated final pre-exit poll test:
+    // Clear CTL_FLUSH only on the final poll after deadline is reached (not during sleep).
+    assert(ops->present(ops->context, layers, 1u, false, &hint));
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
+    assert(ops->pollLatched(ops->context, &confirm));
+    mock.sleepStepNs = 20000000ull; // 20 ms per sleep -> 3 sleeps = 60 ms >= 50 ms
+    mock.sleepCalls = 0u;
+    const uint64_t t2 = mock.nowNs;
+    mock.events[0] = {t2 + 60000000ull, 0xffffffffu, false};
+    mock.eventCount = 1u;
+    ops->stop(ops->context);
+    assert(mock.sleepCalls == 3u);
+    assert(!gDpu9.stopPendingClear);
+    assert(!ops->scanoutBusy(ops->context, oldLiveKey));
+    mock.eventCount = 0u;
+    mock.sleepStepNs = 1000000ull;
+
+    // 5f. Seqlock unstable-reader wakeup & zero duplicate callbacks (Sm8550Dpu9Sync.h c6291501):
+    // Trigger real unstableReaders via scanoutBusy() observing an odd seq, then complete write.
+    // (i) Empty-slot stop with unstable reader must emit 1 external release callback.
+    assert(ops->start(ops->context, 3048u, 2032u, 120u));
+    __atomic_fetch_add(&gDpu9.waitCoord.seq, 1u, __ATOMIC_SEQ_CST);
+    assert(ops->scanoutBusy(ops->context, 0x99990001ull)); // conservative busy sets unstableReaders
+    __atomic_fetch_add(&gDpu9.waitCoord.seq, 1u, __ATOMIC_SEQ_CST);
+    const uint32_t relEmptyBefore = gReleaseCallbacks;
+    ops->stop(ops->context);
+    assert(gReleaseCallbacks == relEmptyBefore + 1u);
+
+    // (ii) Staging (dpu9Present) with unstable reader must emit 1 external release callback immediately.
+    assert(ops->start(ops->context, 3048u, 2032u, 120u));
+    __atomic_fetch_add(&gDpu9.waitCoord.seq, 1u, __ATOMIC_SEQ_CST);
+    assert(ops->scanoutBusy(ops->context, 0x99990002ull)); // conservative busy sets unstableReaders
+    __atomic_fetch_add(&gDpu9.waitCoord.seq, 1u, __ATOMIC_SEQ_CST);
+    const uint32_t relStageBefore = gReleaseCallbacks;
+    assert(ops->present(ops->context, layers, 1u, false, &hint));
+    assert(gReleaseCallbacks == relStageBefore + 1u);
+
+    // (iii) Normal first promotion, replacing old live key, and blank clear must each fire EXACTLY 1 callback (no duplicates!).
+    const uint32_t relFirstProm = gReleaseCallbacks;
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(gReleaseCallbacks == relFirstProm + 1u);
+
+    const uint32_t relReplace = gReleaseCallbacks;
+    assert(ops->present(ops->context, &stagedLayer, 1u, false, &hint));
+    assert(gReleaseCallbacks == relReplace); // no unstable reader, no retired key
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(gReleaseCallbacks == relReplace + 1u); // exactly 1 (not 2!)
+
+    const uint32_t relBlank = gReleaseCallbacks;
+    assert(ops->blank(ops->context, true));
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(gReleaseCallbacks == relBlank + 1u); // exactly 1 (not 2!)
+    assert(!ops->pollLatched(ops->context, &confirm));
+    assert(gReleaseCallbacks == relBlank + 1u); // idle poll: 0
 
     // Repeat blank(true) is idempotent.
     assert(ops->blank(ops->context, false));

@@ -243,6 +243,7 @@ struct Dpu9State {
     bool blanked = false;
     bool blankPendingClear = false;
     bool stopPendingClear = false;
+    bool pendingReleaseNotify = false;
     bool hasLayout = false;
     bool ubwcReady = false;
     uint32_t ubwcPipeMask = 0u;
@@ -517,12 +518,31 @@ static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan, 
     st.pendingFlushMask |= flushMask;
 }
 
+static void onWaitCoordRelease(void *ctx) {
+    auto *st = static_cast<Dpu9State *>(ctx);
+    if (st) st->pendingReleaseNotify = true;
+}
+
+static void ensureWaitCoordCallback(Dpu9State &st) {
+    st.waitCoord.setReleaseCallback(onWaitCoordRelease, &st);
+}
+
+static void flushExternalRelease(Dpu9State &st, bool forceNotify) {
+    const bool need = st.pendingReleaseNotify || forceNotify;
+    st.pendingReleaseNotify = false;
+    if (need) {
+        (void)st.waitCoord.scanoutReleased(true);
+        if (&native_dpu_scanout_released) native_dpu_scanout_released();
+    }
+}
+
 static bool flushLatched(const Dpu9State &st);
 static void completeLatchedCommit(Dpu9State &st);
 
 static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st) return false;
+    ensureWaitCoordCallback(*st);
     if (!width) width = kShengPanelWidth;
     if (!height) height = kShengPanelHeight;
     const uint8_t mixers = (width >= 2048u && (width % 2u) == 0u) ? 2u : 1u;
@@ -617,6 +637,7 @@ static bool flushLatched(const Dpu9State &st) {
 }
 
 static void retireClearedSlots(Dpu9State &st) {
+    ensureWaitCoordCallback(st);
     const bool hadLive = st.waitCoord.clearAllSlots();
     st.liveKeyCount = 0u;
     st.stagedKeyCount = 0u;
@@ -624,10 +645,7 @@ static void retireClearedSlots(Dpu9State &st) {
     st.blankPendingClear = false;
     st.stopPendingClear = false;
     st.pendingFlushMask = 0u;
-    if (hadLive) {
-        (void)st.waitCoord.scanoutReleased(true);
-        if (&native_dpu_scanout_released) native_dpu_scanout_released();
-    }
+    flushExternalRelease(st, hadLive);
 }
 
 static void completeLatchedCommit(Dpu9State &st) {
@@ -637,12 +655,12 @@ static void completeLatchedCommit(Dpu9State &st) {
     }
     st.pendingFlushMask = 0u;
     if (st.hasStagedKeys) {
+        ensureWaitCoordCallback(st);
         for (uint32_t i = 0; i < st.stagedKeyCount; ++i) st.liveKeys[i] = st.stagedKeys[i];
         st.liveKeyCount = st.stagedKeyCount;
         (void)st.waitCoord.promoteStagedToLive();
         st.hasStagedKeys = false;
-        (void)st.waitCoord.scanoutReleased(true);
-        if (&native_dpu_scanout_released) native_dpu_scanout_released();
+        flushExternalRelease(st, true);
     }
 }
 
@@ -757,15 +775,17 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
 
     // Publish incoming staged surface keys BEFORE writing CTL_FLUSH / programCtl0Mixers() so
     // concurrent GPU producers observe the new buffer as busy before hardware can latch or read it.
+    ensureWaitCoordCallback(*st);
+    uint64_t stagedVals[native_dpu::kMaxLayers]{};
     st->stagedKeyCount = 0u;
     for (uint32_t i = 0; i < layerCount && st->stagedKeyCount < native_dpu::kMaxLayers; ++i) {
         if (!layers[i].active) continue;
-        st->stagedKeys[st->stagedKeyCount++] = layers[i].surface;
-        const uint64_t key = layers[i].surface.first ? layers[i].surface.first : layers[i].iova;
-        st->waitCoord.setStagedSlot(st->stagedKeyCount - 1u, key);
+        st->stagedKeys[st->stagedKeyCount] = layers[i].surface;
+        stagedVals[st->stagedKeyCount] = layers[i].surface.first ? layers[i].surface.first : layers[i].iova;
+        ++st->stagedKeyCount;
     }
-    for (uint32_t i = st->stagedKeyCount; i < native_dpu::kMaxLayers; ++i)
-        st->waitCoord.setStagedSlot(i, 0u);
+    (void)st->waitCoord.setStagedFrame(stagedVals, st->stagedKeyCount);
+    flushExternalRelease(*st, false);
     st->hasStagedKeys = true;
     st->blankPendingClear = false;
     st->io.barrier(st->io.cookie);
