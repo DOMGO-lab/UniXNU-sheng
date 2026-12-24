@@ -130,6 +130,8 @@ struct MmioOps {
     uint64_t (*nowAbs)(void *cookie);
     uint32_t (*fdtHbb)(void *cookie);
     void     (*barrier)(void *cookie);
+    uint64_t (*nsToAbs)(void *cookie, uint64_t ns) = nullptr;
+    void     (*sleepMs)(void *cookie, uint32_t ms) = nullptr;
 };
 
 #ifndef SHENG_DPU9_HOST_TEST
@@ -193,6 +195,12 @@ uint32_t kRdDsi(void *c, unsigned i, uint32_t off) { return i < 2u ? static_cast
 void     kWrDsi(void *c, unsigned i, uint32_t off, uint32_t v) { if (i < 2u) static_cast<KernelMmio *>(c)->dsi[i].wr32(off, v); }
 uint64_t kNowAbs(void *) { return mach_absolute_time(); }
 void     kBarrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
+uint64_t kNsToAbs(void *, uint64_t ns) {
+    uint64_t absTicks = 0u;
+    nanoseconds_to_absolutetime(ns, &absTicks);
+    return absTicks;
+}
+void     kSleepMs(void *, uint32_t ms) { IOSleep(ms); }
 
 uint32_t kFdtHbb(void *) {
     static const char *const kPaths[] = {
@@ -509,6 +517,9 @@ static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan, 
     st.pendingFlushMask |= flushMask;
 }
 
+static bool flushLatched(const Dpu9State &st);
+static void completeLatchedCommit(Dpu9State &st);
+
 static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st) return false;
@@ -521,7 +532,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
 #ifndef SHENG_DPU9_HOST_TEST
     if (!st->io.rdMdp) {
         if (!gKernelMmio.mapAll()) return false;
-        st->io = {&gKernelMmio, kRdMdss, kWrMdss, kRdMdp, kWrMdp, kRdDsi, kWrDsi, kNowAbs, kFdtHbb, kBarrier};
+        st->io = {&gKernelMmio, kRdMdss, kWrMdss, kRdMdp, kWrMdp, kRdDsi, kWrDsi, kNowAbs, kFdtHbb, kBarrier, kNsToAbs, kSleepMs};
     }
 #else
     if (!st->io.rdMdp) return false;
@@ -590,33 +601,8 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     st->started = true;
     st->hasLayout = false;
     if (st->stopPendingClear || st->pendingFlushMask != 0u || st->blankPendingClear) {
-        if (st->io.rdMdp) {
-            const uint32_t pending = st->io.rdMdp(st->io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush);
-            if ((pending & st->pendingFlushMask) == 0u) {
-                if (st->blankPendingClear || st->stopPendingClear) {
-                    const bool hadLive = st->waitCoord.clearAllSlots();
-                    st->liveKeyCount = 0u;
-                    st->stagedKeyCount = 0u;
-                    st->hasStagedKeys = false;
-                    st->blankPendingClear = false;
-                    st->stopPendingClear = false;
-                    st->pendingFlushMask = 0u;
-                    if (hadLive) {
-                        (void)st->waitCoord.scanoutReleased(true);
-                        if (&native_dpu_scanout_released) native_dpu_scanout_released();
-                    }
-                } else {
-                    if (st->hasStagedKeys) {
-                        for (uint32_t i = 0; i < st->stagedKeyCount; ++i) st->liveKeys[i] = st->stagedKeys[i];
-                        st->liveKeyCount = st->stagedKeyCount;
-                        (void)st->waitCoord.promoteStagedToLive();
-                        st->hasStagedKeys = false;
-                        (void)st->waitCoord.scanoutReleased(true);
-                        if (&native_dpu_scanout_released) native_dpu_scanout_released();
-                    }
-                    st->pendingFlushMask = 0u;
-                }
-            }
+        if (st->io.rdMdp && flushLatched(*st)) {
+            completeLatchedCommit(*st);
         }
     }
     st->blanked = st->blankPendingClear || st->stopPendingClear;
@@ -660,16 +646,44 @@ static void completeLatchedCommit(Dpu9State &st) {
     }
 }
 
-static bool waitForFlushLatched(const Dpu9State &st, unsigned &remainingSleeps) {
-    if (flushLatched(st)) return true;
-    while (remainingSleeps > 0u) {
+constexpr uint64_t kStopFlushTimeoutNs = 50ull * 1000000ull;
+
+static uint64_t stopBudgetAbs(const Dpu9State &st, uint64_t budgetNs) {
+    if (st.io.nsToAbs) return st.io.nsToAbs(st.io.cookie, budgetNs);
+#ifndef SHENG_DPU9_HOST_TEST
+    uint64_t absTicks = 0u;
+    nanoseconds_to_absolutetime(budgetNs, &absTicks);
+    return absTicks;
+#else
+    return budgetNs;
+#endif
+}
+
+static void stopSleep1ms(const Dpu9State &st) {
+    if (st.io.sleepMs) {
+        st.io.sleepMs(st.io.cookie, 1u);
+    } else {
 #ifndef SHENG_DPU9_HOST_TEST
         IOSleep(1);
 #endif
-        --remainingSleeps;
-        if (flushLatched(st)) return true;
     }
-    return false;
+}
+
+static bool waitForFlushLatched(const Dpu9State &st, uint64_t startAbs, uint64_t budgetAbs) {
+    if (flushLatched(st)) return true;
+    if (!st.io.nowAbs || budgetAbs == 0u) return false;
+    for (;;) {
+        const uint64_t now = st.io.nowAbs(st.io.cookie);
+        if ((now - startAbs) >= budgetAbs) {
+            return flushLatched(st);
+        }
+        stopSleep1ms(st);
+        if (flushLatched(st)) return true;
+        const uint64_t after = st.io.nowAbs(st.io.cookie);
+        if (after == now) {
+            return flushLatched(st);
+        }
+    }
 }
 
 static void dpu9Stop(void *ctx) {
@@ -678,11 +692,12 @@ static void dpu9Stop(void *ctx) {
     bool stoppedReading = (st->liveKeyCount == 0u && !st->hasStagedKeys && st->pendingFlushMask == 0u &&
                            !st->blankPendingClear && !st->stopPendingClear);
     if (!stoppedReading && (st->started || st->stopPendingClear) && st->io.wrMdp && st->io.rdMdp) {
-        unsigned remainingSleeps = 50u;
-        // Phase 1: if an earlier present is still unlatched, wait within the unified 50 ms budget
-        // so its SSPP flush bits can complete before detaching mixers.
+        const uint64_t startAbs = st->io.nowAbs ? st->io.nowAbs(st->io.cookie) : 0u;
+        const uint64_t budgetAbs = stopBudgetAbs(*st, kStopFlushTimeoutNs);
+        // Phase 1: if an earlier present is still unlatched, wait within the unified 50 ms
+        // monotonic deadline so its SSPP flush bits can complete before detaching mixers.
         if (st->pendingFlushMask != 0u && !st->blankPendingClear && !st->stopPendingClear) {
-            if (waitForFlushLatched(*st, remainingSleeps)) {
+            if (waitForFlushLatched(*st, startAbs, budgetAbs)) {
                 completeLatchedCommit(*st);
             }
         }
@@ -693,7 +708,7 @@ static void dpu9Stop(void *ctx) {
             st->blanked = true;
             st->blankPendingClear = true;
         }
-        if (waitForFlushLatched(*st, remainingSleeps)) {
+        if (waitForFlushLatched(*st, startAbs, budgetAbs)) {
             stoppedReading = true;
         }
     }
@@ -732,19 +747,7 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
     // previously staged buffer stays protected until hardware latches.
     if (st->pendingFlushMask != 0u) {
         if (!flushLatched(*st)) return false;
-        if (st->blankPendingClear) {
-            retireClearedSlots(*st);
-        } else if (st->hasStagedKeys) {
-            for (uint32_t i = 0; i < st->stagedKeyCount; ++i) st->liveKeys[i] = st->stagedKeys[i];
-            st->liveKeyCount = st->stagedKeyCount;
-            (void)st->waitCoord.promoteStagedToLive();
-            st->hasStagedKeys = false;
-            st->pendingFlushMask = 0u;
-            (void)st->waitCoord.scanoutReleased(true);
-            if (&native_dpu_scanout_released) native_dpu_scanout_released();
-        } else {
-            st->pendingFlushMask = 0u;
-        }
+        completeLatchedCommit(*st);
     }
 
     const native_dpu::FetchLayout nextLayout = native_dpu::FetchLayout::fromLayers(layers, layerCount);

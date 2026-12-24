@@ -14,33 +14,78 @@ extern "C" void native_dpu_scanout_released(void) { ++gReleaseCallbacks; }
 
 namespace {
 
+constexpr uint32_t kCtlFlushOff = sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush;
+
+struct LatchEvent {
+    uint64_t atNs = 0u;
+    uint32_t clearMask = 0u;
+    bool fired = false;
+};
+
 struct MockRegs {
     std::unordered_map<uint32_t, uint32_t> mdss;
     std::unordered_map<uint32_t, uint32_t> mdp;
     std::unordered_map<uint32_t, uint32_t> dsi[2];
-    uint64_t ticks = 1000u;
+    uint64_t nowNs = 1000000000ull;
+    uint64_t sleepStepNs = 1000000ull;
+    uint32_t sleepCalls = 0u;
     uint32_t hbb = 15u;
     uint32_t barriers = 0u;
     uint64_t expectBusyOnFlush = 0u;
     bool flushSawBusy = false;
+    LatchEvent events[4]{};
+    unsigned eventCount = 0u;
+
+    void hwLatchClear(uint32_t mask) {
+        mdp[kCtlFlushOff] &= ~mask;
+    }
+
+    void hwLatchClearAll() {
+        mdp[kCtlFlushOff] = 0u;
+    }
+
+    void fireDueEvents() {
+        for (unsigned i = 0u; i < eventCount; ++i) {
+            if (!events[i].fired && nowNs >= events[i].atNs) {
+                events[i].fired = true;
+                hwLatchClear(events[i].clearMask);
+            }
+        }
+    }
 };
 
 uint32_t mRdMdss(void *c, uint32_t o) { auto *m = static_cast<MockRegs *>(c); return m->mdss[o]; }
 void     mWrMdss(void *c, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->mdss[o] = v; }
-uint32_t mRdMdp(void *c, uint32_t o) { auto *m = static_cast<MockRegs *>(c); return m->mdp[o]; }
+uint32_t mRdMdp(void *c, uint32_t o) {
+    auto *m = static_cast<MockRegs *>(c);
+    if (o == kCtlFlushOff) m->fireDueEvents();
+    return m->mdp[o];
+}
 void     mWrMdp(void *c, uint32_t o, uint32_t v) {
     auto *m = static_cast<MockRegs *>(c);
-    if (o == sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush && v != 0u && m->expectBusyOnFlush != 0u) {
-        assert(gDpu9.waitCoord.scanoutBusy(m->expectBusyOnFlush));
-        m->flushSawBusy = true;
+    if (o == kCtlFlushOff) {
+        if (v != 0u && m->expectBusyOnFlush != 0u) {
+            assert(gDpu9.waitCoord.scanoutBusy(m->expectBusyOnFlush));
+            m->flushSawBusy = true;
+        }
+        // Hardware CTL_FLUSH is write-1-to-set; bits clear only via simulated hardware latch.
+        m->mdp[o] |= v;
+        return;
     }
     m->mdp[o] = v;
 }
 uint32_t mRdDsi(void *c, unsigned i, uint32_t o) { return static_cast<MockRegs *>(c)->dsi[i][o]; }
 void     mWrDsi(void *c, unsigned i, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->dsi[i][o] = v; }
-uint64_t mNow(void *c) { return ++static_cast<MockRegs *>(c)->ticks; }
+uint64_t mNow(void *c) { return static_cast<MockRegs *>(c)->nowNs; }
 uint32_t mHbb(void *c) { return static_cast<MockRegs *>(c)->hbb; }
 void     mBar(void *c) { ++static_cast<MockRegs *>(c)->barriers; }
+uint64_t mNsToAbs(void *, uint64_t ns) { return ns; }
+void     mSleepMs(void *c, uint32_t ms) {
+    auto *m = static_cast<MockRegs *>(c);
+    ++m->sleepCalls;
+    m->nowNs += uint64_t(ms) * m->sleepStepNs;
+    m->fireDueEvents();
+}
 
 } // namespace
 
@@ -54,7 +99,7 @@ int main() {
     mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcFormat] = 0x237ffu;
     mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcUnpackPat] = 0x03020001u;
 
-    gDpu9.io = {&mock, mRdMdss, mWrMdss, mRdMdp, mWrMdp, mRdDsi, mWrDsi, mNow, mHbb, mBar};
+    gDpu9.io = {&mock, mRdMdss, mWrMdss, mRdMdp, mWrMdp, mRdDsi, mWrDsi, mNow, mHbb, mBar, mNsToAbs, mSleepMs};
     const NativeDpuBackendOps *ops = sheng_dpu9_backend_ops();
     assert(nativeDpuBackendOpsValid(ops));
     assert(ops->start(ops->context, 3048u, 2032u, 120u));
@@ -99,7 +144,8 @@ int main() {
     uint64_t confirm = 0u;
     assert(!ops->pollLatched(ops->context, &confirm));
     assert(gReleaseCallbacks == 0u);
-    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
     assert(ops->pollLatched(ops->context, &confirm));
     assert(confirm > hint && gDpu9.latches == 1u);
     assert(gReleaseCallbacks == 1u);
@@ -128,7 +174,8 @@ int main() {
     layers[0].surface.first = newKey0;
     assert(ops->scanoutBusy(ops->context, oldKey0));
     assert(ops->scanoutBusy(ops->context, newKey0));
-    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
     assert(ops->pollLatched(ops->context, &confirm));
     assert(!ops->scanoutBusy(ops->context, oldKey0));
     assert(ops->scanoutBusy(ops->context, newKey0));
@@ -175,7 +222,8 @@ int main() {
     ubwcLayer.ubwc = {true, 98304u, 12288u, 192u, 25067520u};
     ubwcLayer.surface = {0x920000000ull, 0x920800000ull, 0x921000000ull, 0x30000000u, 6120u, 4u};
     assert(ops->canScanout(ops->context, &ubwcLayer, 1u));
-    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
     assert(ops->present(ops->context, &ubwcLayer, 1u, false, &hint));
     const uint32_t v0 = sm8550_dpu9::vigBase(0u);
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc0Addr] == 0x30000000u + 98304u);
@@ -196,14 +244,16 @@ int main() {
 
     // UBWC fast flip updates addresses only.
     ubwcLayer.iova = 0x32000000u;
-    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
     assert(ops->present(ops->context, &ubwcLayer, 1u, true, &hint));
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc0Addr] == 0x32000000u + 98304u);
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc2Addr] == 0x32000000u);
     assert(native_dpu9_ubwc_diag[5] == 2u);
 
     // Switching back to linear clears UBWC pipe state.
-    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
     assert(ops->present(ops->context, &layers[0], 1u, false, &hint));
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppUbwcStaticCtrl] == 0u);
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppFetchConfig] == 0x87u);
@@ -242,18 +292,21 @@ int main() {
     assert(!native_adreno_is_dpu_scanout_surface(0x950000000ull));
     assert(!native_adreno_is_dpu_scanout_surface(0x960000000ull));
 
-    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
     // Blank must keep live key busy until hardware confirms blank CTL_FLUSH latch!
     assert(ops->blank(ops->context, true));
     assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
     assert(!ops->pollLatched(ops->context, &confirm));
-    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
     assert(ops->pollLatched(ops->context, &confirm));
     assert(!ops->scanoutBusy(ops->context, layers[0].surface.first));
     // Stop while blank CTL_FLUSH stays pending must NOT prematurely clear slots.
     assert(ops->blank(ops->context, false));
     assert(ops->present(ops->context, layers, 2u, false, &hint));
-    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
     assert(ops->pollLatched(ops->context, &confirm));
     assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
     ops->stop(ops->context);
@@ -263,7 +316,8 @@ int main() {
     assert(!gDpu9.started && !native_dpu_ubwc_ready());
 
     // 5b. Unlatched present -> blank(true) must be refused without overwriting pendingFlushMask.
-    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
     assert(ops->pollLatched(ops->context, &confirm)); // complete late latch from prior stop timeout!
     assert(!ops->scanoutBusy(ops->context, layers[0].surface.first));
     assert(!ops->scanoutBusy(ops->context, layers[1].surface.first));
@@ -272,49 +326,158 @@ int main() {
     assert(!ops->pollLatched(ops->context, &confirm));
     assert(gDpu9.latches == latchesBeforeIdle);
 
-    // 5c. Restart while prior stop timed out and CTL_FLUSH still non-zero must preserve mask & slot protection.
+    // 5c. Separate CTL_FLUSH write-1-to-set vs hardware latch: verify BOTH clear orders
+    // (LM clears first leaving residual SSPP-only bit, AND SSPP clears first leaving LM-only)
+    // with both an old live key and a new staged key, plus release callback accounting.
     assert(ops->start(ops->context, 3048u, 2032u, 120u));
-    assert(ops->present(ops->context, layers, 2u, false, &hint));
+    // Establish live key = layers[0] (0x900000000ull).
+    assert(ops->present(ops->context, layers, 1u, false, &hint));
+    mock.hwLatchClearAll();
+    assert(ops->pollLatched(ops->context, &confirm));
+    const uint64_t oldLiveKey = layers[0].surface.first;
+    assert(ops->scanoutBusy(ops->context, oldLiveKey));
+
+    // Stage a distinct new key (0x940000000ull) so both live and staged keys are active.
+    native_dpu::LayerDesc stagedLayer = layers[0];
+    stagedLayer.surface.first = 0x940000000ull;
+    stagedLayer.surface.last = 0x940800000ull;
+    stagedLayer.iova = 0x14000000u;
+    const uint64_t newStagedKey = stagedLayer.surface.first;
+    assert(ops->present(ops->context, &stagedLayer, 1u, false, &hint));
     const uint32_t unlatchedMask = gDpu9.pendingFlushMask;
-    assert((unlatchedMask & ~(kCtlFlushLm0 | kCtlFlushLm1)) != 0u);
+    const uint32_t lmBits = kCtlFlushLm0 | kCtlFlushLm1;
+    const uint32_t ssppOnlyBits = unlatchedMask & ~lmBits;
+    assert(ssppOnlyBits != 0u);
+    assert((mock.mdp[kCtlFlushOff] & unlatchedMask) == unlatchedMask);
+
     // Blank refused while SSPP flush is still pending.
     assert(!ops->blank(ops->context, true));
     assert(gDpu9.pendingFlushMask == unlatchedMask);
-    assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
-    assert(ops->scanoutBusy(ops->context, layers[1].surface.first));
+    assert(ops->scanoutBusy(ops->context, oldLiveKey));
+    assert(ops->scanoutBusy(ops->context, newStagedKey));
 
-    // Stop while SSPP bit stays set (even if LM bits clear) must accumulate mask and NOT retire slots.
-    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = unlatchedMask & ~(kCtlFlushLm0 | kCtlFlushLm1);
+    // Stop while CTL_FLUSH stays set: ORs LM bits without clearing residual SSPP bits.
+    const uint32_t relBeforeStop = gReleaseCallbacks;
     ops->stop(ops->context);
     assert(gDpu9.stopPendingClear);
-    assert((gDpu9.pendingFlushMask & unlatchedMask) == unlatchedMask);
-    assert((gDpu9.pendingFlushMask & (kCtlFlushLm0 | kCtlFlushLm1)) == (kCtlFlushLm0 | kCtlFlushLm1));
-    assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
-    assert(ops->scanoutBusy(ops->context, layers[1].surface.first));
+    assert((gDpu9.pendingFlushMask & ssppOnlyBits) == ssppOnlyBits);
+    assert((gDpu9.pendingFlushMask & lmBits) == lmBits);
+    assert((mock.mdp[kCtlFlushOff] & (ssppOnlyBits | lmBits)) == (ssppOnlyBits | lmBits));
+    assert(gReleaseCallbacks == relBeforeStop);
+    assert(ops->scanoutBusy(ops->context, oldLiveKey));
+    assert(ops->scanoutBusy(ops->context, newStagedKey));
 
-    // Restart while residual SSPP bit is still set: mask & protection must survive restart!
+    // Order A: Hardware clears LM bits first, leaving ONLY residual SSPP bit(s) set.
+    mock.hwLatchClear(lmBits);
+    assert((mock.mdp[kCtlFlushOff] & lmBits) == 0u);
+    assert((mock.mdp[kCtlFlushOff] & ssppOnlyBits) == ssppOnlyBits);
+    assert(!ops->pollLatched(ops->context, &confirm));
+    assert(gReleaseCallbacks == relBeforeStop);
+    assert(ops->scanoutBusy(ops->context, oldLiveKey));
+    assert(ops->scanoutBusy(ops->context, newStagedKey));
+
+    // Restart while ONLY residual SSPP bit is set: mask & both keys must survive restart.
     assert(ops->start(ops->context, 3048u, 2032u, 120u));
-    assert((gDpu9.pendingFlushMask & unlatchedMask) == unlatchedMask);
+    assert((gDpu9.pendingFlushMask & ssppOnlyBits) == ssppOnlyBits);
     assert(!ops->pollLatched(ops->context, &confirm));
     assert(!ops->present(ops->context, layers, 1u, false, &hint));
-    assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
-    assert(ops->scanoutBusy(ops->context, layers[1].surface.first));
+    assert(gReleaseCallbacks == relBeforeStop);
+    assert(ops->scanoutBusy(ops->context, oldLiveKey));
+    assert(ops->scanoutBusy(ops->context, newStagedKey));
 
-    // Once hardware clears CTL_FLUSH, poll retires old slots and new present succeeds.
-    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    // Now clear the residual SSPP bit: poll retires both keys and fires release callback once.
+    mock.hwLatchClear(ssppOnlyBits);
+    assert(mock.mdp[kCtlFlushOff] == 0u);
     assert(ops->pollLatched(ops->context, &confirm));
-    assert(!ops->scanoutBusy(ops->context, layers[0].surface.first));
-    assert(!ops->scanoutBusy(ops->context, layers[1].surface.first));
+    assert(gReleaseCallbacks == relBeforeStop + 1u);
+    assert(!ops->scanoutBusy(ops->context, oldLiveKey));
+    assert(!ops->scanoutBusy(ops->context, newStagedKey));
     assert(!gDpu9.stopPendingClear && gDpu9.pendingFlushMask == 0u);
+
+    // Order B (reverse clear order): SSPP clears first while LM bits remain set.
+    assert(ops->blank(ops->context, false));
+    assert(ops->present(ops->context, layers, 1u, false, &hint));
+    mock.hwLatchClearAll();
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(ops->present(ops->context, &stagedLayer, 1u, false, &hint));
+    const uint32_t relBeforeOrderB = gReleaseCallbacks;
+    ops->stop(ops->context);
+    assert(gDpu9.stopPendingClear);
+    mock.hwLatchClear(ssppOnlyBits);
+    assert((mock.mdp[kCtlFlushOff] & ssppOnlyBits) == 0u);
+    assert((mock.mdp[kCtlFlushOff] & lmBits) == lmBits);
+    assert(!ops->pollLatched(ops->context, &confirm));
+    assert(gReleaseCallbacks == relBeforeOrderB);
+    assert(ops->scanoutBusy(ops->context, oldLiveKey));
+    assert(ops->scanoutBusy(ops->context, newStagedKey));
+    // Now clear LM bits -> poll completes and releases both keys once.
+    mock.hwLatchClear(lmBits);
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(gReleaseCallbacks == relBeforeOrderB + 1u);
+    assert(!ops->scanoutBusy(ops->context, oldLiveKey));
+    assert(!ops->scanoutBusy(ops->context, newStagedKey));
+    assert(!gDpu9.stopPendingClear && gDpu9.pendingFlushMask == 0u);
+
+    // 5d. Monotonic 50 ms deadline in dpu9Stop():
+    // (i) Scheduling delay: 15 ms per IOSleep(1) must exit after 4 sleeps (60 ms >= 50 ms), not 50 sleeps.
+    assert(ops->start(ops->context, 3048u, 2032u, 120u));
+    assert(ops->present(ops->context, layers, 1u, false, &hint));
+    mock.hwLatchClearAll();
+    assert(ops->pollLatched(ops->context, &confirm));
+    mock.sleepStepNs = 15000000ull; // 15 ms per sleep
+    mock.sleepCalls = 0u;
+    mock.eventCount = 0u;
+    ops->stop(ops->context);
+    assert(mock.sleepCalls == 4u);
+    assert(gDpu9.stopPendingClear);
+    assert(ops->scanoutBusy(ops->context, oldLiveKey));
+    mock.hwLatchClearAll();
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(!ops->scanoutBusy(ops->context, oldLiveKey));
+
+    // (ii) Shared Phase 1 + Phase 2 50 ms deadline: Phase 1 clears at 30 ms, Phase 2 clears at exact 50 ms.
+    mock.sleepStepNs = 1000000ull; // 1 ms per sleep
+    assert(ops->start(ops->context, 3048u, 2032u, 120u));
+    assert(ops->present(ops->context, layers, 1u, false, &hint));
+    const uint64_t t0 = mock.nowNs;
+    mock.sleepCalls = 0u;
+    mock.events[0] = {t0 + 30000000ull, 0xffffffffu, false};
+    mock.events[1] = {t0 + 50000000ull, 0xffffffffu, false};
+    mock.eventCount = 2u;
+    ops->stop(ops->context);
+    assert(!gDpu9.stopPendingClear);
+    assert(!ops->scanoutBusy(ops->context, oldLiveKey));
+    assert(mock.sleepCalls == 50u);
+
+    // (iii) Phase 2 clearing at 51 ms (past 50 ms deadline) times out and preserves slot protection.
+    mock.eventCount = 0u;
+    assert(ops->start(ops->context, 3048u, 2032u, 120u));
+    assert(ops->present(ops->context, layers, 1u, false, &hint));
+    const uint64_t t1 = mock.nowNs;
+    mock.sleepCalls = 0u;
+    mock.events[0] = {t1 + 30000000ull, 0xffffffffu, false};
+    mock.events[1] = {t1 + 51000000ull, 0xffffffffu, false};
+    mock.eventCount = 2u;
+    ops->stop(ops->context);
+    assert(gDpu9.stopPendingClear);
+    assert(ops->scanoutBusy(ops->context, oldLiveKey));
+    assert(mock.sleepCalls == 50u);
+    mock.eventCount = 0u;
+    mock.hwLatchClearAll();
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(!ops->scanoutBusy(ops->context, oldLiveKey));
+    assert(ops->start(ops->context, 3048u, 2032u, 120u));
 
     // Repeat blank(true) is idempotent.
     assert(ops->blank(ops->context, false));
     assert(ops->present(ops->context, layers, 1u, false, &hint));
-    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
     assert(ops->pollLatched(ops->context, &confirm));
     assert(ops->blank(ops->context, true));
     assert(ops->blank(ops->context, true));
-    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    mock.nowNs += 1000u;
+    mock.hwLatchClearAll();
     assert(ops->blank(ops->context, true));
     assert(!ops->scanoutBusy(ops->context, layers[0].surface.first));
     ops->stop(ops->context);
