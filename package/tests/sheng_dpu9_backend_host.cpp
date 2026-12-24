@@ -35,6 +35,9 @@ struct MockRegs {
     bool flushSawBusy = false;
     LatchEvent events[4]{};
     unsigned eventCount = 0u;
+    uint32_t ctlFlushReads = 0u;
+    uint32_t clearOnCtlFlushRead = 0u;
+    uint64_t clearOnReadMinNs = 0ull;
 
     void hwLatchClear(uint32_t mask) {
         mdp[kCtlFlushOff] &= ~mask;
@@ -58,7 +61,15 @@ uint32_t mRdMdss(void *c, uint32_t o) { auto *m = static_cast<MockRegs *>(c); re
 void     mWrMdss(void *c, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->mdss[o] = v; }
 uint32_t mRdMdp(void *c, uint32_t o) {
     auto *m = static_cast<MockRegs *>(c);
-    if (o == kCtlFlushOff) m->fireDueEvents();
+    if (o == kCtlFlushOff) {
+        ++m->ctlFlushReads;
+        m->fireDueEvents();
+        if (m->clearOnCtlFlushRead != 0u && m->ctlFlushReads >= m->clearOnCtlFlushRead &&
+            m->nowNs >= m->clearOnReadMinNs) {
+            m->hwLatchClearAll();
+            m->clearOnCtlFlushRead = 0u;
+        }
+    }
     return m->mdp[o];
 }
 void     mWrMdp(void *c, uint32_t o, uint32_t v) {
@@ -474,21 +485,27 @@ int main() {
     assert(ops->start(ops->context, 3048u, 2032u, 120u));
 
     // 5e. Non-identity 24 MHz clock + dedicated final pre-exit poll test:
-    // Clear CTL_FLUSH only on the final poll after deadline is reached (not during sleep).
+    // Read #1 (initial), #2 (after sleep 1 @ 20ms), #3 (after sleep 2 @ 40ms),
+    // #4 (post-sleep read after sleep 3 @ 60ms) MUST all remain pending;
+    // only read #5 (the deadline-reached final pre-exit poll with no extra sleep) clears CTL_FLUSH.
     assert(ops->present(ops->context, layers, 1u, false, &hint));
     mock.nowNs += 1000u;
     mock.hwLatchClearAll();
     assert(ops->pollLatched(ops->context, &confirm));
-    mock.sleepStepNs = 20000000ull; // 20 ms per sleep -> 3 sleeps = 60 ms >= 50 ms
+    mock.sleepStepNs = 20000000ull; // 20 ms per sleep -> 3 sleeps = 60 ms >= 50 ms (1,200,000 ticks @ 24 MHz)
     mock.sleepCalls = 0u;
+    mock.ctlFlushReads = 0u;
+    mock.eventCount = 0u;
     const uint64_t t2 = mock.nowNs;
-    mock.events[0] = {t2 + 60000000ull, 0xffffffffu, false};
-    mock.eventCount = 1u;
+    mock.clearOnCtlFlushRead = 5u;
+    mock.clearOnReadMinNs = t2 + 60000000ull;
     ops->stop(ops->context);
     assert(mock.sleepCalls == 3u);
+    assert(mock.ctlFlushReads == 5u);
+    assert(mock.clearOnCtlFlushRead == 0u);
     assert(!gDpu9.stopPendingClear);
     assert(!ops->scanoutBusy(ops->context, oldLiveKey));
-    mock.eventCount = 0u;
+    mock.clearOnReadMinNs = 0ull;
     mock.sleepStepNs = 1000000ull;
 
     // 5f. Seqlock unstable-reader wakeup & zero duplicate callbacks (Sm8550Dpu9Sync.h c6291501):
