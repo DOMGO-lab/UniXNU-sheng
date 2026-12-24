@@ -125,9 +125,12 @@ static int scan_error;
 static void *gCachedScan;
 static constexpr int kMillisecondScale = 1;
 static void cached_scan_done(void *, void *) {}
+using thread_call_t = void *;
+using thread_call_param_t = void *;
 static void *thread_call_allocate(void (*)(void *, void *), void *) { return reinterpret_cast<void *>(1); }
 static void clock_interval_to_deadline(unsigned, int, uint64_t *value) { *value = 1; }
 static void thread_call_enter_delayed(void *, uint64_t) {}
+static void thread_call_enter(void *) {}
 static int nw_wifi_bss_count_mock() { return mock_bss_count; }
 static int nw_wifi_scan_mock(const uint8_t *, size_t length) { assert(length <= 32); scan_calls++; return scan_error; }
 #define nw_wifi_bss_count nw_wifi_bss_count_mock
@@ -617,7 +620,49 @@ int main() {
         disconnect_user_notify(dplan);
         assert((if_flags & IFF_RUNNING) == 0);
     }
-        puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise and Apple80211 status IOCTLs");
+    // Regression 13 (R7 Important 2): owned kEvAssocDone MUST NEVER be dropped when a newer link state overwrites gDesiredLink before drain.
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; if_flags = 0; disconnect_queued = false;
+    {
+        const uint8_t bssidA[6] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60};
+        const size_t evBefore = sent.size();
+        supp_lock();
+        const uint64_t ep0 = ++gAssocEpoch;
+        schedule_link_state_locked(ep0, true, false, false, 0, true, -55, true, true, kAssocOk, bssidA);
+        // Immediately overwrite desired link state with a newer DOWN BEFORE drain runs:
+        const uint64_t ep1 = ++gAssocEpoch;
+        schedule_link_state_locked(ep1, false, true, true, 3);
+        supp_unlock();
+        drain_link_notifications();
+        int assocDoneCount = 0;
+        for (size_t i = evBefore; i < sent.size(); ++i) {
+            if (sent[i].code == kEvAssocDone) ++assocDoneCount;
+        }
+        assert(assocDoneCount == 1);
+        assert((if_flags & IFF_RUNNING) == 0);
+    }
+    // Regression 14 (R7 Important 6): driver-initiated on_link_lost() sets gLastDisconnectMs so tdPending blocks ACK-only scans until recovery.
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = true;
+    {
+        __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
+        on_link_lost(7);
+        assert(__atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE) != 0ull);
+        uint8_t scanBuf[1600]{};
+        apple80211req srq{};
+        srq.req_len = sizeof scanBuf;
+        srq.req_data = reinterpret_cast<test_user_addr_t>(scanBuf);
+        assert(scan(srq) == EBUSY);
+        disconnect_queued = false;
+    }
+    // Regression 15 (R7 Important 7): failed connect rolls back gAssocResult/gExternalEap/gAuthUpper under supp_lock() with attempt ownership.
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false; physical.state = NW_STA_IDLE;
+    {
+        apple80211req arqFail = fixture(656, 0, 0);
+        connect_error = -1;
+        assert(associate(arqFail) == EINVAL);
+        assert(!gJoinPending && gAssocResult == kAssocFailed && !gExternalEap && gAuthUpper == 0);
+        connect_error = 0;
+    }
+        puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise, R7 assoc-done/disconnect/attempt regressions, and Apple80211 status IOCTLs");
 }
 '''
 unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + ps_helper + notifications + callbacks + power + power_get + scan + auth + ps_set + cipher_key_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures

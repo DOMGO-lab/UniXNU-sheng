@@ -32,7 +32,7 @@ for marker in ('ShengWifiSleepGate.h', 'sheng_wifi_sleep_gate_request(&gSleepGat
     if marker not in net:
         fail(f'WifiNet.cpp missing {marker!r}')
 leave = net[net.rindex('void sleep_radio_leave() {'):net.rindex('void sleep_radio_request(')]
-for marker in ('clear_suppression_gen(gSleepSuppressedGen)', 'post_event(kEvPowerChanged, nullptr, 0);', 'schedule_link_state_fresh(false, false, false, 0);',
+for marker in ('clear_suppression_gen(gSleepSuppressedGen)', 'post_event(kEvPowerChanged, nullptr, 0);', 'wakeEpoch = ++gAssocEpoch;', 'schedule_link_state(wakeEpoch, false, false, false, 0);',
                'applying deferred user power-on after wake'):
     if marker not in leave:
         fail(f'the wake must clear the disconnect suppression and post the state again: missing {marker!r}')

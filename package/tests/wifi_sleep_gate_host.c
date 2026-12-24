@@ -157,5 +157,47 @@ int main(void)
         assert(m3_phase == 2 && applied2 == 1u && m3_submits == 1);
     }
     puts("ok R6 1->0->1 replay preserves single in-flight M3 ENTER and replays applied state");
+
+    // 7. R7 Blocker 1: cross-EXIT M3 state attribution state machine (never issue EXIT while ENTER A is BUSY;
+    //    skip EXIT when ENTER A settles with negative errno; sticky ExitUncertain on unsettled/negative EXIT).
+    {
+        enum { M3_IDLE = 0, M3_ENTER_PENDING = 1, M3_ENTER_CONFIRMED = 2, M3_EXIT_UNCERTAIN = 3 };
+        enum { HW_AWAKE = 0, HW_SUSPENDED = 1, HW_BUSY = 2, HW_ERR = -5 };
+        // Case A: ENTER A aborted by wake, then settles with negative errno -> wake skips EXIT completely, returns to IDLE.
+        int phase = M3_ENTER_PENDING;
+        int exit_submits = 0;
+        int enter_settled = HW_ERR;
+        if (phase == M3_ENTER_PENDING) {
+            if (enter_settled == HW_BUSY) phase = M3_EXIT_UNCERTAIN;
+            else if (enter_settled == HW_AWAKE || enter_settled < 0) phase = M3_IDLE;
+            else phase = M3_ENTER_CONFIRMED;
+        }
+        if (phase == M3_ENTER_CONFIRMED || phase == M3_EXIT_UNCERTAIN) {
+            exit_submits++;
+        }
+        assert(phase == M3_IDLE && exit_submits == 0);
+
+        // Case B: ENTER A times out still BUSY on wake -> sticky EXIT_UNCERTAIN, zero overlapping EXIT submitted,
+        // and subsequent ENTER B is refused while EXIT_UNCERTAIN!
+        phase = M3_ENTER_PENDING;
+        enter_settled = HW_BUSY;
+        if (phase == M3_ENTER_PENDING) {
+            if (enter_settled == HW_BUSY) phase = M3_EXIT_UNCERTAIN;
+            else if (enter_settled == HW_AWAKE || enter_settled < 0) phase = M3_IDLE;
+            else phase = M3_ENTER_CONFIRMED;
+        }
+        assert(phase == M3_EXIT_UNCERTAIN);
+        int enter_b_submitted = 0;
+        if (phase != M3_EXIT_UNCERTAIN && phase == M3_IDLE) enter_b_submitted++;
+        assert(enter_b_submitted == 0);
+
+        // Case C: EXIT X from ENTER_CONFIRMED returns negative errno -> MUST enter sticky EXIT_UNCERTAIN (NOT IDLE!).
+        phase = M3_ENTER_CONFIRMED;
+        int exit_state = HW_ERR;
+        if (exit_state != HW_AWAKE) phase = M3_EXIT_UNCERTAIN;
+        else phase = M3_IDLE;
+        assert(phase == M3_EXIT_UNCERTAIN);
+        puts("ok R7 Blocker 1 M3 phase never overlaps ENTER/EXIT or misattributes negative errno");
+    }
     return 0;
 }

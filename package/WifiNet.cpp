@@ -277,25 +277,48 @@ int gDesiredLinkReason = 0;
 bool gDesiredLinkFullDown = false;
 bool gDesiredLinkUpEvents = false;
 int gDesiredLinkSignalDbm = 0;
-bool gDesiredLinkPostAssoc = false;
-bool gDesiredLinkAssocModern = false;
-int gDesiredLinkAssocResult = 0;
-uint8_t gDesiredLinkAssocBssid[6]{};
 bool gDesiredLinkDirty = false;
+// Dedicated non-overwritable FIFO for must-deliver-once kEvAssocDone events (never clobbered by link updates).
+struct PendingAssocDone {
+  bool modern;
+  int result;
+  uint8_t bssid[6];
+};
+constexpr unsigned kPendingAssocCap = 8;
+PendingAssocDone gPendingAssocQueue[kPendingAssocCap]{};
+unsigned gPendingAssocHead = 0;
+unsigned gPendingAssocTail = 0;
 void post_association_result_with(bool modern, int result, const uint8_t *bssid = nullptr);
 volatile uint32_t gLinkDrainOwner = 0;
+thread_call_t gLinkDrainAsync = nullptr;
+void drain_link_notifications();
+void link_drain_async_cb(thread_call_param_t, thread_call_param_t) { drain_link_notifications(); }
+
+void enqueue_assoc_done_locked(bool modern, int result, const uint8_t *bssid) {
+  if (gPendingAssocTail - gPendingAssocHead >= kPendingAssocCap) {
+    // Queue full: drop oldest only if saturated (never occurs in normal single-join flow).
+    ++gPendingAssocHead;
+  }
+  PendingAssocDone &slot = gPendingAssocQueue[gPendingAssocTail++ % kPendingAssocCap];
+  slot.modern = modern;
+  slot.result = result;
+  if (bssid) memcpy(slot.bssid, bssid, 6);
+  else memset(slot.bssid, 0, 6);
+}
 
 void drain_link_notifications() {
   uint32_t expected = 0;
   if (!__atomic_compare_exchange_n(&gLinkDrainOwner, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
   for (unsigned iter = 0; iter < 64; ++iter) {
     supp_lock();
-    if (!gDesiredLinkDirty) {
+    const bool hasLink = gDesiredLinkDirty;
+    const bool hasAssoc = gPendingAssocHead != gPendingAssocTail;
+    if (!hasLink && !hasAssoc) {
       __atomic_store_n(&gLinkDrainOwner, 0u, __ATOMIC_RELEASE);
       supp_unlock();
       // Re-check in case a producer dirtied state concurrently before owner cleared.
       supp_lock();
-      const bool again = gDesiredLinkDirty;
+      const bool again = gDesiredLinkDirty || (gPendingAssocHead != gPendingAssocTail);
       supp_unlock();
       if (!again) return;
       expected = 0;
@@ -308,38 +331,53 @@ void drain_link_notifications() {
     const int reason = gDesiredLinkReason;
     const bool upEvents = gDesiredLinkUpEvents;
     const int signalDbm = gDesiredLinkSignalDbm;
-    const bool postAssoc = gDesiredLinkPostAssoc;
-    const bool assocModern = gDesiredLinkAssocModern;
-    const int assocRes = gDesiredLinkAssocResult;
-    uint8_t assocBssid[6]; memcpy(assocBssid, gDesiredLinkAssocBssid, 6);
-    gDesiredLinkPostAssoc = false;
-    gDesiredLinkDirty = false;
+    if (hasLink) gDesiredLinkDirty = false;
+    PendingAssocDone assocBatch[kPendingAssocCap]{};
+    unsigned assocCount = 0;
+    while (gPendingAssocHead != gPendingAssocTail && assocCount < kPendingAssocCap) {
+      assocBatch[assocCount++] = gPendingAssocQueue[gPendingAssocHead++ % kPendingAssocCap];
+    }
     supp_unlock();
-    if (up) {
-      post_link(true);
-      if (postAssoc) post_association_result_with(assocModern, assocRes, assocBssid);
-      if (upEvents) {
-        bssid_changed_event bev{}; bev.reason = kBssidChangeLinkUpJoin;
-        post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, &bev, sizeof bev);
-        link_event ev; memset(&ev, 0, sizeof ev);
-        ev.rssi = signalDbm; ev.noise = static_cast<uint16_t>(-95);
-        ev.snr = signalDbm > -95 ? signalDbm + 95 : 0;
-        post_event(kEvLinkChanged, &ev, sizeof ev);
+    if (hasLink) {
+      if (up) {
+        post_link(true);
+        for (unsigned i = 0; i < assocCount; ++i) {
+          post_association_result_with(assocBatch[i].modern, assocBatch[i].result, assocBatch[i].bssid);
+        }
+        assocCount = 0;
+        if (upEvents) {
+          bssid_changed_event bev{}; bev.reason = kBssidChangeLinkUpJoin;
+          post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, &bev, sizeof bev);
+          link_event ev; memset(&ev, 0, sizeof ev);
+          ev.rssi = signalDbm; ev.noise = static_cast<uint16_t>(-95);
+          ev.snr = signalDbm > -95 ? signalDbm + 95 : 0;
+          post_event(kEvLinkChanged, &ev, sizeof ev);
+        }
+      } else if (fullDown) {
+        post_link_down(involuntary, reason);
+      } else {
+        post_link(false);
       }
-    } else if (fullDown) {
-      post_link_down(involuntary, reason);
-    } else {
-      post_link(false);
-      if (postAssoc) post_association_result_with(assocModern, assocRes, assocBssid);
+    }
+    for (unsigned i = 0; i < assocCount; ++i) {
+      post_association_result_with(assocBatch[i].modern, assocBatch[i].result, assocBatch[i].bssid);
     }
   }
+  supp_lock();
+  const bool stillDirty = gDesiredLinkDirty || (gPendingAssocHead != gPendingAssocTail);
   __atomic_store_n(&gLinkDrainOwner, 0u, __ATOMIC_RELEASE);
+  supp_unlock();
+  if (stillDirty) {
+    if (!gLinkDrainAsync) gLinkDrainAsync = thread_call_allocate(link_drain_async_cb, nullptr);
+    if (gLinkDrainAsync) thread_call_enter(gLinkDrainAsync);
+  }
 }
 
 void schedule_link_state_locked(uint64_t epoch, bool up, bool fullDown, bool involuntary, int reason,
                                 bool upEvents = false, int signalDbm = 0,
                                 bool postAssoc = false, bool assocModern = false, int assocRes = 0,
                                 const uint8_t *assocBssid = nullptr) {
+  if (postAssoc) enqueue_assoc_done_locked(assocModern, assocRes, assocBssid);
   if (epoch >= gDesiredLinkEpoch) {
     gDesiredLinkEpoch = epoch;
     gDesiredLinkUp = up;
@@ -348,11 +386,6 @@ void schedule_link_state_locked(uint64_t epoch, bool up, bool fullDown, bool inv
     gDesiredLinkReason = reason;
     gDesiredLinkUpEvents = upEvents;
     gDesiredLinkSignalDbm = signalDbm;
-    gDesiredLinkPostAssoc = postAssoc;
-    gDesiredLinkAssocModern = assocModern;
-    gDesiredLinkAssocResult = assocRes;
-    if (assocBssid) memcpy(gDesiredLinkAssocBssid, assocBssid, 6);
-    else memset(gDesiredLinkAssocBssid, 0, 6);
     gDesiredLinkDirty = true;
   }
 }
@@ -361,14 +394,6 @@ void schedule_link_state(uint64_t epoch, bool up, bool fullDown, bool involuntar
                          bool upEvents = false, int signalDbm = 0) {
   supp_lock();
   schedule_link_state_locked(epoch, up, fullDown, involuntary, reason, upEvents, signalDbm);
-  supp_unlock();
-  drain_link_notifications();
-}
-
-void schedule_link_state_fresh(bool up, bool fullDown, bool involuntary, int reason) {
-  supp_lock();
-  const uint64_t ep = ++gAssocEpoch;
-  schedule_link_state_locked(ep, up, fullDown, involuntary, reason);
   supp_unlock();
   drain_link_notifications();
 }
@@ -428,15 +453,17 @@ DisconnectPlan disconnect_user_locked(bool skipDriverQueue = false, const uint8_
     nw_wifi_status snap{}; nw_wifi_status_get(&snap);
     memcpy(plan.bssid, snap.bssid, 6);
   }
-  plan.assocModern = gAssocModern;
   plan.assocResult = kAssocFailed;
   gUserJoin = true;
-  gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0;
   if (!skipDriverQueue) {
     nw_wifi_disconnect();
-    gLastDisconnectMs = continuous_ms();
+    const uint64_t discNow = continuous_ms();
+    __atomic_store_n(&gLastDisconnectMs, discNow ? discNow : 1ull, __ATOMIC_RELEASE);
   }
   supp_lock();
+  plan.assocModern = gAssocModern;
+  gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0;
+  ++gJoinAttemptId;
   plan.pendingJoin = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
   plan.epoch = ++gAssocEpoch;
   gLinkSuppressedMs = continuous_ms();
@@ -512,12 +539,13 @@ thread_call_t gCachedScan;
 void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
 void on_connect_done(int result) {
   nw_wifi_status snapshot; nw_wifi_status_get(&snapshot);
-  if (result == NW_RES_OK && snapshot.state != NW_STA_UP && !(gExternalEap && snapshot.state == NW_STA_KEYS)) {
-    log(6, "wifi-net: ignore authorization without an active link"); return;
-  }
-  // Atomically check power/suppression and claim gJoinPending + epoch under supp_lock() so neither
+  // Atomically check power/suppression, gExternalEap, and claim gJoinPending + epoch under supp_lock() so neither
   // on_connect_done() nor disconnect_user_locked() can drop kEvAssocDone or publish out of order.
   supp_lock();
+  if (result == NW_RES_OK && snapshot.state != NW_STA_UP && !(gExternalEap && snapshot.state == NW_STA_KEYS)) {
+    supp_unlock();
+    log(6, "wifi-net: ignore authorization without an active link"); return;
+  }
   if (!power_enabled() || gLinkSuppressed) {
     supp_unlock();
     log(6, "wifi-net: ignore join completion after explicit disconnect: %d", result);
@@ -530,20 +558,31 @@ void on_connect_done(int result) {
   const bool assocModern = gAssocModern;
   if (currentEpoch) {
     gAssocResult = assocRes;
-    if (result == NW_RES_OK && ++gConnectionId == 0) gConnectionId = 1;
+    if (result != NW_RES_OK) {
+      gExternalEap = false;
+      gAuthUpper = 0;
+      const uint64_t discNow = continuous_ms();
+      __atomic_store_n(&gLastDisconnectMs, discNow ? discNow : 1ull, __ATOMIC_RELEASE);
+    } else if (++gConnectionId == 0) {
+      gConnectionId = 1;
+    }
     schedule_link_state_locked(myEpoch, result == NW_RES_OK, false, false, 0,
                                result == NW_RES_OK, snapshot.signal_dbm,
                                pending, assocModern, assocRes, snapshot.bssid);
+  } else if (pending) {
+    enqueue_assoc_done_locked(assocModern, assocRes, snapshot.bssid);
   }
   supp_unlock();
   log(6, "wifi-net: join finished: module result %d", result);
-  if (currentEpoch) drain_link_notifications();
-  else if (pending) post_association_result_with(assocModern, assocRes, snapshot.bssid);
+  if (currentEpoch || pending) drain_link_notifications();
 }
 void on_link_lost(int reason) {
   log(6, "wifi-net: link lost: reason %d", reason);
+  const uint64_t discNow = continuous_ms();
+  __atomic_store_n(&gLastDisconnectMs, discNow ? discNow : 1ull, __ATOMIC_RELEASE);
   supp_lock();
   gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0;
+  ++gJoinAttemptId;
   const uint64_t ep = ++gAssocEpoch;
   schedule_link_state_locked(ep, false, true, true, reason);
   supp_unlock();
@@ -1053,7 +1092,7 @@ int apple80211(bool set, apple80211req &rq) {
       // never re-submitting over an already-powered radio or an in-flight join.
       if (gPower && (!gHwPowerOn || raw.state == NW_STA_OFF)) {
         gHwPowerOn = true;
-        gLastDisconnectMs = 0;
+        __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
         nw_wifi_power(1);
         if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
         didOn = true;
@@ -1068,7 +1107,9 @@ int apple80211(bool set, apple80211req &rq) {
       uint32_t supGen = 0; uint64_t supSince = 0;
       if (power_enabled() && suppression_active(&supGen, &supSince)) {
         nw_wifi_status current; nw_wifi_status_get(&current);
-        if (current.state < NW_STA_AUTH && (!nw_wifi_teardown_pending() || suppression_expired_at(supSince))) {
+        // When didOn just submitted nw_wifi_power(1) from OFF, driver radio.pending causes
+        // nw_wifi_teardown_pending() to report true even with no disconnect in flight; clear suppression anyway.
+        if (current.state < NW_STA_AUTH && (!nw_wifi_teardown_pending() || didOn || suppression_expired_at(supSince))) {
           if (clear_suppression_gen(supGen)) log(6, "wifi-net: power on clears the disconnect suppression");
         }
       }
@@ -1142,19 +1183,25 @@ int apple80211(bool set, apple80211req &rq) {
         const bool sExp = sAct && suppression_expired_at(sSince);
         nw_wifi_status cur{}; nw_wifi_status_get(&cur);
         const bool tdPending = nw_wifi_teardown_pending() != 0;
-        if (!tdPending) gLastDisconnectMs = 0;
+        uint64_t lastDiscMs = __atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE);
+        if (!tdPending) {
+          if (lastDiscMs != 0) __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
+          lastDiscMs = 0;
+        }
+        const bool recentDisc = lastDiscMs != 0 && !suppression_expired_at(lastDiscMs);
         if (sAct) {
           if (sExp) {
             clear_suppression_gen(sGen);
-            if (tdPending && gLastDisconnectMs != 0) {
-              // Suppression expired, but driver teardown is still in flight; nudge worker and avoid stamping an ACK-only scan.
+            if (tdPending && recentDisc) {
+              // Suppression expired, but a recent disconnect teardown is still in flight; nudge worker and avoid ACK-only scan.
               power_unlock(); sheng_wifi_wake(); return EBUSY;
             }
           } else if (cur.state >= NW_STA_AUTH || tdPending) {
             power_unlock(); return EBUSY;
           }
-        } else if (tdPending && gLastDisconnectMs != 0) {
-          // Block only on real disconnect teardown, never on radio.pending from nw_wifi_power(1) (which clears gLastDisconnectMs).
+        } else if (tdPending && recentDisc) {
+          // Block only on real disconnect teardown (board or driver-initiated) within kLinkSuppressedMaxMs,
+          // never on radio.pending from nw_wifi_power(1) (which clears gLastDisconnectMs).
           power_unlock(); sheng_wifi_wake(); return EBUSY;
         }
       }
@@ -1218,12 +1265,13 @@ int apple80211(bool set, apple80211req &rq) {
         // Teardown is confirmed drained under power_lock: clear only the observed suppression generation.
         uint32_t supGen = 0;
         if (suppression_active(&supGen)) clear_suppression_gen(supGen);
-        gAssocResult = kAssocPending; gAssocModern = rq.req_len == sizeof(assoc_request27);
         gUserJoin = true;
-        gExternalEap = isEnterprise;
-        gAuthUpper = authUpper ? authUpper : (isEnterprise ? 0x04u : (hasKey ? 0x10u : 0u));
         gKeyed = hasKey || isEnterprise;
         supp_lock();
+        gAssocResult = kAssocPending;
+        gAssocModern = rq.req_len == sizeof(assoc_request27);
+        gExternalEap = isEnterprise;
+        gAuthUpper = authUpper ? authUpper : (isEnterprise ? 0x04u : (hasKey ? 0x10u : 0u));
         const uint64_t myAttempt = ++gJoinAttemptId;
         (void)++gAssocEpoch;
         __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
@@ -1233,9 +1281,13 @@ int apple80211(bool set, apple80211req &rq) {
             : nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
         if (r) {
           supp_lock();
-          if (gJoinAttemptId == myAttempt) __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
+          if (gJoinAttemptId == myAttempt) {
+            __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
+            gAssocResult = kAssocFailed;
+            gExternalEap = false;
+            gAuthUpper = 0;
+          }
           supp_unlock();
-          gAssocResult = kAssocFailed; gExternalEap = false;
         }
         power_unlock();
         log(6, "wifi-net: join: layout %u, ssid length %u, bssid given %d, key length %u cipher %u auth_upper 0x%x",
@@ -1590,19 +1642,26 @@ void sleep_radio_leave() {
   if (!gSleepRadioOff) {
     // Handle the case where user powered Wi-Fi on while platform was asleep after sleep_radio_enter skipped (gPower was false).
     bool deferredOn = false;
+    uint64_t wakeEpoch = 0;
     power_lock();
     if (gPower && !gHwPowerOn && !platform_sleep_active() && !sleep_radio_held()) {
       gHwPowerOn = true;
+      __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
       nw_wifi_power(1);
       if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
+      supp_lock();
+      wakeEpoch = ++gAssocEpoch;
+      supp_unlock();
       deferredOn = true;
     }
     power_unlock();
     if (deferredOn) {
       log(6, "wifi-net: applying deferred user power-on after wake");
       sheng_wifi_wake();
+      uint32_t supGen = 0;
+      if (suppression_active(&supGen)) clear_suppression_gen(supGen);
       post_event(kEvPowerChanged, nullptr, 0);
-      schedule_link_state_fresh(false, false, false, 0);
+      schedule_link_state(wakeEpoch, false, false, false, 0);
     }
     return;
   }
@@ -1615,26 +1674,71 @@ void sleep_radio_leave() {
     }
   }
   if ((link == ShengWifiLinkM3 || link == ShengWifiLinkL2) && wifiM3Available()) {
-    nw_wifi_m3_request(0);
-    int state = NW_M3_BUSY;
-    // Wait for M3 exit before queueing power-on so nw_mainline_run() cannot run while still in M3.
-    for (unsigned ms = 0; ms < 8000 && ((state = nw_wifi_m3_state()) == NW_M3_BUSY || state == NW_M3_SUSPENDED); ms += 10) {
-      sheng_wifi_wake();
-      IOSleep(10);
+    // Blocker 1: Never submit an M3 EXIT while a prior M3 ENTER (or earlier unsettled EXIT) is still NW_M3_BUSY.
+    // Wait for any in-flight ENTER/unsettled op to settle first so an old negative errno or late AWAKE can never
+    // be misattributed across a subsequent ENTER/EXIT boundary.
+    if (gM3Phase == ShengM3EnterPending) {
+      int enterState = NW_M3_BUSY;
+      for (unsigned ms = 0; ms < 8000 && (enterState = nw_wifi_m3_state()) == NW_M3_BUSY; ms += 10) {
+        sheng_wifi_wake();
+        IOSleep(10);
+      }
+      sheng_wifi_sleep_stats[5] = static_cast<uint32_t>(enterState);
+      if (sheng_wifi_link_note_m3) sheng_wifi_link_note_m3(enterState);
+      if (enterState == NW_M3_BUSY) {
+        log(3, "wifi-net: prior M3 enter still busy on wake; leaving radio off");
+        gM3Phase = ShengM3ExitUncertain;
+        gSleepLink = ShengWifiLinkM3;
+        return;
+      }
+      if (enterState == NW_M3_AWAKE || enterState < 0) {
+        // Prior ENTER settled without entering M3; skip EXIT completely so no EXIT can overlap future ENTERs.
+        gM3Phase = ShengM3Idle;
+        log(6, "wifi-net: prior M3 enter settled awake/err (%d); skipping M3 exit", enterState);
+      } else {
+        gM3Phase = ShengM3EnterConfirmed;
+      }
+    } else if (gM3Phase == ShengM3ExitUncertain) {
+      int prevState = NW_M3_BUSY;
+      for (unsigned ms = 0; ms < 8000 && (prevState = nw_wifi_m3_state()) == NW_M3_BUSY; ms += 10) {
+        sheng_wifi_wake();
+        IOSleep(10);
+      }
+      sheng_wifi_sleep_stats[5] = static_cast<uint32_t>(prevState);
+      if (sheng_wifi_link_note_m3) sheng_wifi_link_note_m3(prevState);
+      if (prevState == NW_M3_BUSY) {
+        log(3, "wifi-net: prior uncertain M3 op still busy; leaving radio off");
+        gSleepLink = ShengWifiLinkM3;
+        return;
+      }
+      if (prevState == NW_M3_AWAKE) {
+        gM3Phase = ShengM3Idle;
+        log(6, "wifi-net: prior uncertain M3 op settled awake");
+      }
     }
-    sheng_wifi_sleep_stats[5] = static_cast<uint32_t>(state);
-    if (sheng_wifi_link_note_m3) sheng_wifi_link_note_m3(state);
-    if (state == NW_M3_BUSY || state == NW_M3_SUSPENDED) {
-      log(3, "wifi-net: M3 exit timed out (m3 %d); leaving radio off", state);
-      gM3Phase = ShengM3ExitUncertain;
-      gSleepLink = ShengWifiLinkM3;
-      return;   // keep gSleepRadioOff, gSleepRadioHeld, and stats[3] set so no power-on is queued to a parked worker
+    if (gM3Phase == ShengM3EnterConfirmed || gM3Phase == ShengM3ExitUncertain) {
+      nw_wifi_m3_request(0);
+      int state = NW_M3_BUSY;
+      // Wait for M3 exit before queueing power-on so nw_mainline_run() cannot run while still in M3.
+      for (unsigned ms = 0; ms < 8000 && ((state = nw_wifi_m3_state()) == NW_M3_BUSY || state == NW_M3_SUSPENDED); ms += 10) {
+        sheng_wifi_wake();
+        IOSleep(10);
+      }
+      sheng_wifi_sleep_stats[5] = static_cast<uint32_t>(state);
+      if (sheng_wifi_link_note_m3) sheng_wifi_link_note_m3(state);
+      if (state != NW_M3_AWAKE) {
+        log(3, "wifi-net: M3 exit timed out or failed (m3 %d); leaving radio off", state);
+        gM3Phase = ShengM3ExitUncertain;
+        gSleepLink = ShengWifiLinkM3;
+        return;   // keep gSleepRadioOff, gSleepRadioHeld, and stats[3] set so no power-on or overlapping ENTER is queued
+      }
+      gM3Phase = ShengM3Idle;
+      log(6, "wifi-net: woke from M3 (m3 %d)", state);
     }
-    gM3Phase = ShengM3Idle;
-    log(6, "wifi-net: woke from M3 (m3 %d)", state);
   }
   gSleepLink = ShengWifiLinkOn;
   bool didOn = false;
+  uint64_t wakeEpoch = 0;
   power_lock();
   if (platform_sleep_active()) {
     // A new WillSleep arrived before we re-enabled the radio: keep gSleepRadioOff, gSleepRadioHeld,
@@ -1647,9 +1751,12 @@ void sleep_radio_leave() {
   const bool wantOn = gPower && !gHwPowerOn;
   if (wantOn) {
     gHwPowerOn = true;
-    gLastDisconnectMs = 0;
+    __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
     nw_wifi_power(1);
     if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
+    supp_lock();
+    wakeEpoch = ++gAssocEpoch;
+    supp_unlock();
     didOn = true;
   }
   __atomic_store_n(&gSleepRadioHeld, 0u, __ATOMIC_RELEASE);
@@ -1664,7 +1771,7 @@ void sleep_radio_leave() {
   uint32_t expectedScan = gSleepScanState | 1u;
   __atomic_compare_exchange_n(&gScanState, &expectedScan, expectedScan & ~1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
   post_event(kEvPowerChanged, nullptr, 0);
-  schedule_link_state_fresh(false, false, false, 0);
+  schedule_link_state(wakeEpoch, false, false, false, 0);
 }
 
 void sleep_radio_drain_owner() {
