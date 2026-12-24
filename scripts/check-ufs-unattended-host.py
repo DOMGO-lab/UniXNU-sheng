@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host verification for UFS-01: dual-boot flash safety, full sparse/SHNGROOT checks, slot-a retry precheck, and log reader target unity."""
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -618,7 +619,7 @@ def test_unattended():
         # 29. R3 F8: JSON windows empty / duplicate / bad sha256 -> refused, zero writes
         for label_f8, bad_wins in [
             ('empty_wins', []),
-            ('dup_wins', [{'name': 'OS', 'offset': 4096, 'size': 4096}, {'name': 'OS', 'offset': 4096, 'size': 4096}]),
+            ('dup_wins', [{'name': 'OS', 'offset': 4096, 'size': 4096, 'sha256': hashlib.sha256(raw_root[4096:8192]).hexdigest()}] * 2),
             ('bad_sha', [
                 {'name': 'OS', 'offset': 4096, 'size': 4096, 'sha256': '0' * 64},
                 {'name': 'SystemOS', 'offset': 8192, 'size': 4096, 'sha256': '0' * 64},
@@ -634,7 +635,10 @@ def test_unattended():
             p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
                                 {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos', 'USERDATA_MANIFEST': str(m_f8)},
                                 tmp / f'o29_{label_f8}', img_v4, reader_img)
-            assert p.returncode != 0, f'F8 {label_f8} was not rejected'
+            if label_f8 == 'dup_wins':
+                assert p.returncode != 0 and 'duplicate' in p.stderr.lower(), p.stderr
+            else:
+                assert p.returncode != 0, f'F8 {label_f8} was not rejected'
             assert_zero_device_writes(calls, f'F8 {label_f8}')
 
         # 30. R3 F10: ADDON=$OUT/boot-attempt.json and USERDATA=$OUT/last-raw.gz collision -> refused, input untouched
@@ -873,6 +877,57 @@ def test_unattended():
                                capture_output=True, text=True)
         assert p_hyb.returncode != 0 and 'hybrid v4' in p_hyb.stderr, p_hyb.stderr
 
+        # R7 Blocker 1a: non-canonical out-of-order chunks at 0x300150 (last entry ends before earlier chunk, within 4 KiB page)
+        # MUST still be rejected by conservative BootShim hybrid detection!
+        ooo_hdr = struct.pack('<8sQII', b'UNXNFAT1', 2 * 1024 * 1024, 1024 * 1024, 2)
+        # chunk 0 sits AFTER chunk 1 (offset 64..80), chunk 1 sits at 40..56 (last_end=56 < 80, both within 4096)
+        ooo_tbl = struct.pack('<IIII', 64, 16, 40, 16)
+        ooo_payload = ooo_hdr + ooo_tbl + (b'A' * 16) + (b'\x00' * 8) + (b'B' * 16)
+        ooo_k = gzip.compress(bytes(base_real) + ooo_payload, mtime=0)
+        ooo_k_pad = ooo_k + (b'\x00' * ((-len(ooo_k)) & 0xfff))
+        ooo_v4_hdr = bytearray(4096)
+        ooo_v4_hdr[0:8] = b'ANDROID!'
+        struct.pack_into('<4I', ooo_v4_hdr, 8, len(ooo_k), len(fat_bytes), 0, 1584)
+        struct.pack_into('<I', ooo_v4_hdr, 40, 4)
+        struct.pack_into('<I', ooo_v4_hdr, 1580, 4096)
+        ooo_v4 = tmp / 'hybrid-ooo-v4.img'
+        ooo_v4.write_bytes(bytes(ooo_v4_hdr) + ooo_k_pad + fat_bytes + (b'\x00' * 4096))
+        p_ooo = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-sheng-boot.py'),
+                                str(ooo_v4), str(tmp / 'hybrid-ooo-out.img'), '--kernel-arg', 'ufs-part=macos'],
+                               capture_output=True, text=True)
+        assert p_ooo.returncode != 0 and 'hybrid v4' in p_ooo.stderr, p_ooo.stderr
+
+        # R7 Blocker 1b: truncated gzip kernel alongside standalone ramdisk must fail closed (never silently return False)
+        trunc_gz = ooo_k[:-12]
+        trunc_gz_pad = trunc_gz + (b'\x00' * ((-len(trunc_gz)) & 0xfff))
+        tgz_hdr = bytearray(4096)
+        tgz_hdr[0:8] = b'ANDROID!'
+        struct.pack_into('<4I', tgz_hdr, 8, len(trunc_gz), len(fat_bytes), 0, 1584)
+        struct.pack_into('<I', tgz_hdr, 40, 4)
+        struct.pack_into('<I', tgz_hdr, 1580, 4096)
+        tgz_v4 = tmp / 'hybrid-tgz-v4.img'
+        tgz_v4.write_bytes(bytes(tgz_hdr) + trunc_gz_pad + fat_bytes + (b'\x00' * 4096))
+        p_tgz = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-sheng-boot.py'),
+                                str(tgz_v4), str(tmp / 'hybrid-tgz-out.img'), '--kernel-arg', 'ufs-part=macos'],
+                               capture_output=True, text=True)
+        assert p_tgz.returncode != 0 and 'gzip' in p_tgz.stderr.lower(), p_tgz.stderr
+
+        # R7 Blocker 1c: uncompressed kernel with image_size stopping at 0x300150 hiding UNXNFAT1 right at 0x300150 must be rejected
+        raw_hide = bytearray(bytes(base_real) + ooo_payload)
+        struct.pack_into('<Q', raw_hide, 0x10, 0x300150)  # declared image_size stops before 0x300150
+        raw_hide_pad = bytes(raw_hide) + (b'\x00' * ((-len(raw_hide)) & 0xfff))
+        rh_hdr = bytearray(4096)
+        rh_hdr[0:8] = b'ANDROID!'
+        struct.pack_into('<4I', rh_hdr, 8, len(raw_hide), len(fat_bytes), 0, 1584)
+        struct.pack_into('<I', rh_hdr, 40, 4)
+        struct.pack_into('<I', rh_hdr, 1580, 4096)
+        rh_v4 = tmp / 'hybrid-raw-hide-v4.img'
+        rh_v4.write_bytes(bytes(rh_hdr) + raw_hide_pad + fat_bytes + (b'\x00' * 4096))
+        p_rh = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-sheng-boot.py'),
+                               str(rh_v4), str(tmp / 'hybrid-rh-out.img'), '--kernel-arg', 'ufs-part=macos'],
+                              capture_output=True, text=True)
+        assert p_rh.returncode != 0 and 'hybrid v4' in p_rh.stderr, p_rh.stderr
+
         # R6 Minor 2: real end-to-end embedded v4 (real UNXNFAT1 codec -> 0x300150 -> gzip+DTB -> empty ramdisk -> 4096 zero sig)
         core_path = (ROOT / '..' / 'UniXNU').resolve()
         if (core_path / 'scripts' / 'unixnu' / 'ramdisk.py').is_file():
@@ -926,6 +981,14 @@ def test_unattended():
                             o38b, img_v4, reader_img)
         assert p.returncode != 0 and 'collision' in p.stderr, p.stderr
         assert_zero_device_writes(calls, 'R5 Important 2 non-existent colliding CAMERA_FRAME')
+        if sys.platform == 'darwin':
+            o38ci = tmp / 'o38ci'
+            o38ci.mkdir()
+            p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                                {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos', 'CAMERA_FRAME': str(o38ci / 'Boot-Attempt.json'), 'CAMERA_KEEP_SECONDS': '10'},
+                                o38ci, img_v4, reader_img)
+            assert p.returncode != 0 and 'collision' in p.stderr, p.stderr
+            assert_zero_device_writes(calls, 'R7 Minor Darwin case-insensitive CAMERA_FRAME collision')
 
         lazy_cam = tmp / 'lazy-camera-frame.jpg'
         assert not lazy_cam.exists()
@@ -975,15 +1038,28 @@ def test_init_and_log_reader():
     # re-dump, unified export partition, and cleanup-on-failure.
     import gzip as _gzip
     win_buf = bytearray(mod.LOG_BLOCKS * mod.BLOCK)
-    struct.pack_into('<8sIIIIQQQQ', win_buf, 0, b'SHLOG001', 2, 1, 0, 0, 0, 0, 0, 0)
+    # Build a v4 log header with an export region (1 block below log window)
+    exp_raw = b'M2VCACH1' + struct.pack('<I', 1) + b'/' + struct.pack('<I', 1) + struct.pack('<IIIIQ', 5, 0o644, 0, 0, 2) + b'a.txt' + b'ok'
+    exp_blob = b'SHEXR001' + struct.pack('<II', len(exp_raw), len(exp_raw)) + exp_raw
+    mod.HEADER.pack_into(win_buf, 0, b'SHLOG001', 4, *([0] * 17), b'\x00' * 32)
+    mod.EXPORT.pack_into(win_buf, mod.HEADER.size, 0, 1, len(exp_blob), 1)
+    mod.EXPORT3.pack_into(win_buf, mod.HEADER.size + mod.EXPORT.size, 1)
     fake_gz = _gzip.compress(bytes(win_buf))
+    fake_exp_gz = _gzip.compress(exp_blob + b'\x00' * (4096 - len(exp_blob)))
     orig_shell = mod.Shell
     for fail_dd in (False, True):
         instances = []
+        class FakePort:
+            def __init__(self, events):
+                self.events = events
+            def send(self, text):
+                self.events.append(('send', text))
         class FakeShell:
             def __init__(self, port_path):
                 self.port_path = port_path
                 self.cmds = []
+                self.events = []
+                self.port = FakePort(self.events)
                 self.closed = False
                 instances.append(self)
             def run(self, cmd, timeout=30):
@@ -996,26 +1072,35 @@ def test_init_and_log_reader():
                     if fail_dd:
                         return b'ERR:dd\n'
                     return f'{mod.LOG_BLOCKS * mod.BLOCK}\n'.encode()
+                if 'dd if=/dev/$P of=/run/export.bin' in cmd:
+                    assert 'PARTNAME=macos' in cmd or 'macos' in cmd, cmd
+                    return f'{mod.BLOCK}\n'.encode()
                 return b''
             def pull(self, path, timeout=120, retries=6):
-                assert path == '/run/log.bin', path
-                return fake_gz
+                if path == '/run/log.bin':
+                    return fake_gz
+                if path == '/run/export.bin':
+                    return fake_exp_gz
+                raise AssertionError(f'unexpected pull {path}')
             def close(self):
                 self.closed = True
+                self.events.append(('close', None))
         mod.Shell = FakeShell
         try:
             with tempfile.TemporaryDirectory(prefix='ufs01-fetch-') as ftmp:
                 out_dir = Path(ftmp) / 'out'
                 if fail_dd:
                     try:
-                        mod.fetch('/dev/null', out_dir, reboot=False, partition=None)
+                        mod.fetch('/dev/null', out_dir, reboot=True, partition=None)
                         raise AssertionError('expected SystemExit on simulated dd failure')
                     except SystemExit as exc:
                         assert 'failed to read log window' in str(exc), exc
                 else:
-                    mod.fetch('/dev/null', out_dir, reboot=False, partition=None)
+                    mod.fetch('/dev/null', out_dir, reboot=True, partition=None)
                     assert (out_dir / 'last-raw.gz').exists()
+                    assert any('dd if=/dev/$P of=/run/export.bin' in c for c in instances[0].cmds), 'export region not read'
                 assert len(instances) == 1 and instances[0].closed, 'Shell.close() must run in finally'
+                assert instances[0].events == [('send', '/bin/rebootbl\n'), ('close', None)], instances[0].events
                 assert any('rm -f /run/macroot.part /run/log.bin' in c and 'dd if=/dev/$P of=/run/log.bin' in c for c in instances[0].cmds)
         finally:
             mod.Shell = orig_shell
