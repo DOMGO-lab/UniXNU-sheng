@@ -382,6 +382,8 @@ static void put32_u(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 
+static void make_bat_get_resp(uint8_t resp[24], uint32_t prop, uint32_t val, int32_t result);
+
 static void test_battmgr_op_battery_set(void) {
     ShengBattmgr b;
     uint8_t req[SHENG_BATTMGR_REQUEST_BYTES];
@@ -429,12 +431,17 @@ static void test_battmgr_op_battery_set(void) {
     CHECK(sheng_battmgr_next(&b, req) == 24u); sheng_battmgr_timeout(&b);
     CHECK(b.fcc_tries == 3u && sheng_battmgr_next(&b, req) == 0u);
 
-    /* New FCC value resets tries and succeeds cleanly on ACK. */
+    /* New FCC value resets tries; because prior SETs timed out (fcc_set_ambiguous == 1),
+     * R3 B2 requires OP_BATTERY_GET readback verification even when the SET reply echoes 5000000u. */
     sheng_battmgr_set_fcc_ua(&b, 5000000u);
     CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 20) == 5000000u);
     put32_u(resp + 12, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
     put32_u(resp + 16, 5000000u);
     put32_u(resp + 20, 0u);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(b.fcc_acked == 0u && b.fcc_verify_queued == 1u);
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 8) == SHENG_BATTMGR_OP_BATTERY_GET);
+    make_bat_get_resp(resp, SHENG_BATTMGR_PROP_CHARGE_CURRENT, 5000000u, 0);
     CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
     CHECK(b.fcc_acked == 5000000u && b.fcc_sets == 1u && sheng_battmgr_next(&b, req) == 0u);
 }
@@ -654,7 +661,7 @@ static void test_sleep_coalescing_inbox_and_tx_rx_isolation(void) {
     sheng_bat_sleep_sync_pm(&ss, &b, &ct, 1000u, SHENG_BAT_BYPASS_NONE, &cancelled);
     /* Channel drops mid-release -> release_needed preserved. */
     sheng_battmgr_init(&b);
-    sheng_bat_sleep_on_channel_down(&ss);
+    sheng_bat_sleep_on_channel_down(&ss, &b);
     CHECK(sheng_bat_sleep_quiesce_poll(&ss, sgen) == SHENG_BAT_SLEEP_CHANNEL_DOWN);
     /* Wake posted concurrently with GLINK reconnect: */
     sheng_bat_sleep_request_wake(&ss);
@@ -791,7 +798,7 @@ static void test_sleep_failures_bypass_and_deadline_expiry(void) {
     CHECK(sheng_bat_sleep_evaluate(&ss, &b, 4020u, SHENG_BAT_BYPASS_PENDING) == SHENG_BAT_SLEEP_PENDING);
     CHECK(ss.release_needed == 0u && ss.bypass_needed == 1u);
     /* Now GLINK drops with only bypass remaining -> MUST publish CHANNEL_DOWN and keep bypass_needed! */
-    sheng_bat_sleep_on_channel_down(&ss);
+    sheng_bat_sleep_on_channel_down(&ss, &b);
     CHECK(sheng_bat_sleep_quiesce_poll(&ss, g4) == SHENG_BAT_SLEEP_CHANNEL_DOWN);
     CHECK(ss.bypass_needed == 1u);
 }
@@ -829,18 +836,29 @@ static void test_sleep_late_ack_get_hysteresis_and_gen_wrap(void) {
     CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
     CHECK(b.thermal_acked == -1 && b.thermal_set_ambiguous == 1u);
 
-    /* Important #4: If a normal BmThermalLevel GET previously timed out (thermal_get_late > 0),
-     * we fail closed and NEVER falsely publish ACKED from a potentially stale GET! */
+    /* R3 I1: If a normal BmThermalLevel GET previously timed out (thermal_get_late > 0),
+     * verify GET STILL queues and drains the late GET first without falsely publishing ACKED,
+     * then verifies cleanly on the next fresh GET reply (no permanent deadlock!). */
     b.thermal_get_late = 1u;
     CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 8) == SHENG_BATTMGR_OP_BATTERY_SET);
     make_bat_set_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 0u, 0);
     CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
-    CHECK(b.thermal_acked == -1); /* failed closed because thermal_get_late > 0 */
+    CHECK(b.thermal_acked == -1 && b.thermal_verify_queued == 1u);
+    /* First verify GET drains the 1 late reply (cannot trust it, re-queues verify GET). */
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 8) == SHENG_BATTMGR_OP_BATTERY_GET);
+    make_bat_get_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 0u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(b.thermal_acked == -1 && b.thermal_get_late == 0u && b.thermal_verify_queued == 1u);
+    /* Second verify GET is now clean and confirms thermal_acked == 0! */
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 8) == SHENG_BATTMGR_OP_BATTERY_GET);
+    make_bat_get_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 0u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(b.thermal_acked == 0 && b.thermal_set_ambiguous == 0u);
     (void)g1;
 
-    /* Important #3 (wake compensation): cancel_thermal_writes keeps thermal_set_ambiguous=1,
-     * so a late echoed=0 reply during level=14 compensation cannot falsely ACK level=14! */
-    b.thermal_get_late = 0u;
+    /* Important #3 (wake compensation): force ambiguous again, verify cancel_thermal_writes keeps
+     * thermal_set_ambiguous=1 so a late echoed=0 reply during level=14 cannot falsely ACK level=14! */
+    b.thermal_set_ambiguous = 1u;
     sheng_bat_sleep_request_wake(&ss);
     sheng_bat_sleep_sync_pm(&ss, &b, &ct, 2000u, SHENG_BAT_BYPASS_NONE, &cancelled);
     CHECK(b.thermal_set_ambiguous == 1u);
@@ -899,6 +917,272 @@ static void test_sleep_late_ack_get_hysteresis_and_gen_wrap(void) {
     CHECK(sheng_bat_sleep_quiesce_poll(&ss, wrapped) == SHENG_BAT_SLEEP_PENDING);
 }
 
+static void test_r3_restored_sleep_regressions(void) {
+    ShengBatterySleepState ss;
+    ShengBattmgr b;
+    ShengChargeThermal ct;
+    uint8_t req[SHENG_BATTMGR_REQUEST_BYTES];
+    uint8_t resp[24];
+    uint64_t cancelled = 0;
+
+    /* 1. Bypass-clear coordination: thermal+FCC ACKed stays PENDING until bypass clears -> ACKED. */
+    sheng_bat_sleep_init(&ss, 1u);
+    sheng_battmgr_init(&b);
+    sheng_ct_init(&ct);
+    sheng_bat_sleep_on_channel_up(&ss, &b, 1000u);
+
+    const uint64_t g1 = sheng_bat_sleep_request_sleep(&ss, 1000u);
+    CHECK(sheng_bat_sleep_sync_pm(&ss, &b, &ct, 1005u, SHENG_BAT_BYPASS_PENDING, &cancelled) &
+          SHENG_BAT_SLEEP_ACT_ENTERED_SLEEP);
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 16) == SHENG_BATTMGR_PROP_THERMAL_LEVEL);
+    make_bat_set_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 0u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+    make_bat_set_resp(resp, SHENG_BATTMGR_PROP_CHARGE_CURRENT, SHENG_CT_FCC_DEFAULT_UA, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(sheng_bat_sleep_evaluate(&ss, &b, 1020u, SHENG_BAT_BYPASS_PENDING) == SHENG_BAT_SLEEP_PENDING);
+    CHECK(sheng_bat_sleep_quiesce_poll(&ss, g1) == SHENG_BAT_SLEEP_PENDING);
+    CHECK(sheng_bat_sleep_evaluate(&ss, &b, 1030u, SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_ACKED);
+    CHECK(sheng_bat_sleep_quiesce_poll(&ss, g1) == SHENG_BAT_SLEEP_ACKED);
+    CHECK(ss.release_acks == 1u);
+
+    /* 2. Coalesced WillNotSleep -> WillSleep before workloop runs: latest (WillSleep) wins. */
+    sheng_bat_sleep_request_wake(&ss);
+    const uint64_t g2 = sheng_bat_sleep_request_sleep(&ss, 2000u);
+    CHECK(g2 > g1);
+    cancelled = 0u;
+    const uint32_t act2 = sheng_bat_sleep_sync_pm(&ss, &b, &ct, 2005u, SHENG_BAT_BYPASS_NONE, &cancelled);
+    CHECK((act2 & SHENG_BAT_SLEEP_ACT_ENTERED_SLEEP) != 0u);
+    CHECK(cancelled == g1); /* R3 I3-A: prior sleep gen1 cancelled even across coalesced wake+sleep! */
+    CHECK(ss.sleeping == 1u && ss.release_needed == 1u);
+    CHECK(sheng_bat_sleep_quiesce_poll(&ss, g2) == SHENG_BAT_SLEEP_PENDING);
+
+    /* 3. Unsent release cancelled by WillNotSleep -> NO release packet emitted, release_cancels++. */
+    const uint64_t w2 = sheng_bat_sleep_request_wake(&ss);
+    CHECK(w2 > g2);
+    CHECK(sheng_bat_sleep_quiesce_poll(&ss, g2) == SHENG_BAT_SLEEP_CANCELLED);
+    const uint32_t wact2 = sheng_bat_sleep_sync_pm(&ss, &b, &ct, 2010u, SHENG_BAT_BYPASS_NONE, &cancelled);
+    CHECK((wact2 & SHENG_BAT_SLEEP_ACT_WOKE) != 0u);
+    CHECK(ss.sleeping == 0u && ss.wake_reapply_needed == 1u && ss.release_cancels == 1u);
+    CHECK(sheng_battmgr_next(&b, req) == 0u);
+
+    /* 4. In-flight release cancelled by HasPoweredOn -> compensating throttle write emitted on wake. */
+    const uint64_t g3 = sheng_bat_sleep_request_sleep(&ss, 3000u);
+    sheng_bat_sleep_sync_pm(&ss, &b, &ct, 3005u, SHENG_BAT_BYPASS_NONE, &cancelled);
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 16) == SHENG_BATTMGR_PROP_THERMAL_LEVEL);
+    sheng_bat_sleep_request_wake(&ss);
+    sheng_bat_sleep_sync_pm(&ss, &b, &ct, 3015u, SHENG_BAT_BYPASS_NONE, &cancelled);
+    CHECK(ss.sleeping == 0u && ss.wake_reapply_needed == 1u);
+    /* Complete the cancelled in-flight SET 0, then apply wake throttle level 12 + FCC 2000 mA. */
+    make_bat_set_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 0u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    sheng_battmgr_set_thermal_level(&b, 12);
+    sheng_battmgr_set_fcc_ua(&b, 2000000u);
+    CHECK(sheng_battmgr_next(&b, req) == 24u &&
+          le32_u(req + 16) == SHENG_BATTMGR_PROP_THERMAL_LEVEL && le32_u(req + 20) == 12u);
+    make_bat_set_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 12u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(sheng_battmgr_next(&b, req) == 24u &&
+          le32_u(req + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT && le32_u(req + 20) == 2000000u);
+    make_bat_set_resp(resp, SHENG_BATTMGR_PROP_CHARGE_CURRENT, 2000000u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(b.thermal_acked == 12 && b.fcc_acked == 2000000u);
+    (void)g3;
+
+    /* 5. GLINK channel-down while sleeping publishes CHANNEL_DOWN, and reconnect re-arms release;
+     *    GLINK reconnect while awake does NOT emit sleep release. */
+    const uint64_t g4 = sheng_bat_sleep_request_sleep(&ss, 4000u);
+    sheng_bat_sleep_sync_pm(&ss, &b, &ct, 4005u, SHENG_BAT_BYPASS_NONE, &cancelled);
+    sheng_bat_sleep_on_channel_down(&ss, &b);
+    CHECK(sheng_bat_sleep_quiesce_poll(&ss, g4) == SHENG_BAT_SLEEP_CHANNEL_DOWN);
+    CHECK(ss.channel_up == 0u && ss.release_needed == 1u);
+    sheng_battmgr_init(&b);
+    CHECK(sheng_bat_sleep_on_channel_up(&ss, &b, 4050u) == 1);
+    CHECK(b.thermal_wanted == 0 && b.fcc_wanted == SHENG_CT_FCC_DEFAULT_UA);
+    CHECK(sheng_bat_sleep_quiesce_poll(&ss, g4) == SHENG_BAT_SLEEP_PENDING);
+
+    sheng_bat_sleep_request_wake(&ss);
+    sheng_bat_sleep_sync_pm(&ss, &b, &ct, 4500u, SHENG_BAT_BYPASS_NONE, &cancelled);
+    sheng_bat_sleep_on_channel_down(&ss, &b);
+    sheng_battmgr_init(&b);
+    CHECK(sheng_bat_sleep_on_channel_up(&ss, &b, 4550u) == 0);
+    CHECK(b.thermal_wanted == -1 && b.fcc_wanted == 0u);
+
+    /* 6. Wall-clock deadline expiry publishes TIMED_OUT and increments release_timeouts,
+     *    and captures pre-cancel last_term_diag (R3 M3). */
+    const uint64_t g5 = sheng_bat_sleep_request_sleep(&ss, 5000u);
+    sheng_bat_sleep_sync_pm(&ss, &b, &ct, 5005u, SHENG_BAT_BYPASS_NONE, &cancelled);
+    CHECK(sheng_battmgr_next(&b, req) == 24u);
+    CHECK(sheng_bat_sleep_evaluate(&ss, &b, 5351u, SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_TIMED_OUT);
+    CHECK(sheng_bat_sleep_quiesce_poll(&ss, g5) == SHENG_BAT_SLEEP_TIMED_OUT);
+    CHECK(ss.release_timeouts == 1u && ss.release_needed == 0u);
+    CHECK(b.thermal_wanted == -1 && b.fcc_wanted == 0u);
+    CHECK(ss.last_term_diag.valid == 1u && ss.last_term_diag.outcome == SHENG_BAT_SLEEP_TIMED_OUT);
+    CHECK(ss.last_term_diag.thermal_wanted == 0 && ss.last_term_diag.fcc_wanted == SHENG_CT_FCC_DEFAULT_UA);
+}
+
+static void test_r3_audit_fixes(void) {
+    ShengBatterySleepState ss;
+    ShengBattmgr b;
+    ShengChargeThermal ct;
+    uint8_t req[SHENG_BATTMGR_REQUEST_BYTES];
+    uint8_t resp[24];
+    uint64_t cancelled = 0;
+
+    /* R3 B2 (Scene A & B): Non-zero echo under *_set_ambiguous MUST NOT clear ambiguity or ACK,
+     * whether echoed value differs (mismatched) OR matches current in_flight (late retry echo)! */
+    sheng_battmgr_init(&b);
+    b.thermal_set_ambiguous = 1u;
+    sheng_battmgr_set_thermal_level(&b, 14);
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 20) == 14u);
+    /* Mismatched non-zero echo (10 != 14): unconditionally ignored, in_flight kept intact! */
+    make_bat_set_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 10u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmIgnored);
+    CHECK(b.thermal_in_flight == 14 && b.thermal_acked == -1 && b.thermal_set_ambiguous == 1u);
+    /* Same-value non-zero echo (14 == 14) while ambiguous: MUST NOT fast-path ACK, queues verify GET! */
+    make_bat_set_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 14u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(b.thermal_acked == -1 && b.thermal_set_ambiguous == 1u && b.thermal_verify_queued == 1u);
+    /* Verify GET returns 10 != 14 -> keeps ambiguity and retries SET 14. */
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 8) == SHENG_BATTMGR_OP_BATTERY_GET);
+    make_bat_get_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 10u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(b.thermal_acked == -1 && b.thermal_set_ambiguous == 1u);
+    /* Retry SET 14 + verify GET returning 14 finally clears ambiguity and ACKs 14. */
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 8) == SHENG_BATTMGR_OP_BATTERY_SET);
+    make_bat_set_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 14u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(b.thermal_acked == -1 && b.thermal_verify_queued == 1u);
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 8) == SHENG_BATTMGR_OP_BATTERY_GET);
+    make_bat_get_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 14u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(b.thermal_acked == 14 && b.thermal_set_ambiguous == 0u);
+
+    /* Same B2 protection for FCC (wake 1 A protection). */
+    b.fcc_set_ambiguous = 1u;
+    sheng_battmgr_set_fcc_ua(&b, 1000000u);
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 20) == 1000000u);
+    make_bat_set_resp(resp, SHENG_BATTMGR_PROP_CHARGE_CURRENT, 1000000u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(b.fcc_acked == 0u && b.fcc_set_ambiguous == 1u && b.fcc_verify_queued == 1u);
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 8) == SHENG_BATTMGR_OP_BATTERY_GET);
+    make_bat_get_resp(resp, SHENG_BATTMGR_PROP_CHARGE_CURRENT, 1000000u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(b.fcc_acked == 1000000u && b.fcc_set_ambiguous == 0u);
+
+    /* R3 I1: Unsolicited OP_BATTERY_GET reply also drains fcc_get_late. */
+    b.fcc_get_late = 1u;
+    make_bat_get_resp(resp, SHENG_BATTMGR_PROP_CHARGE_CURRENT, 1000000u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmIgnored);
+    CHECK(b.fcc_get_late == 0u);
+
+    /* R3 I5 + I6: channel_up=0 synced before sync_pm publishes CHANNEL_DOWN without emitting writes,
+     * and sheng_bat_sleep_can_pump() stays 0 when timed out or bypass failed. */
+    sheng_bat_sleep_init(&ss, 1u);
+    sheng_battmgr_init(&b);
+    sheng_ct_init(&ct);
+    sheng_bat_sleep_set_channel_up(&ss, 0u);
+    const uint64_t gd = sheng_bat_sleep_request_sleep(&ss, 1000u);
+    sheng_bat_sleep_sync_pm(&ss, &b, &ct, 1005u, SHENG_BAT_BYPASS_NONE, &cancelled);
+    CHECK(sheng_bat_sleep_quiesce_poll(&ss, gd) == SHENG_BAT_SLEEP_CHANNEL_DOWN);
+    CHECK(b.thermal_wanted == -1 && b.fcc_wanted == 0u);
+
+    /* R3 I6-C: evaluate() checks deadline expiry BEFORE clearing bypass_needed! */
+    sheng_bat_sleep_request_wake(&ss);
+    sheng_bat_sleep_sync_pm(&ss, &b, &ct, 2000u, SHENG_BAT_BYPASS_NONE, &cancelled);
+    sheng_bat_sleep_on_channel_up(&ss, &b, 2000u);
+    const uint64_t gb = sheng_bat_sleep_request_sleep(&ss, 2000u);
+    sheng_bat_sleep_sync_pm(&ss, &b, &ct, 2005u, SHENG_BAT_BYPASS_PENDING, &cancelled);
+    CHECK(sheng_battmgr_next(&b, req) == 24u);
+    make_bat_set_resp(resp, SHENG_BATTMGR_PROP_THERMAL_LEVEL, 0u, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(sheng_battmgr_next(&b, req) == 24u);
+    make_bat_set_resp(resp, SHENG_BATTMGR_PROP_CHARGE_CURRENT, SHENG_CT_FCC_DEFAULT_UA, 0);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(sheng_bat_sleep_evaluate(&ss, &b, 2400u, SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_TIMED_OUT);
+    CHECK(sheng_bat_sleep_quiesce_poll(&ss, gb) == SHENG_BAT_SLEEP_TIMED_OUT);
+    CHECK(sheng_bat_sleep_can_pump(&ss, 2400u) == 0);
+
+    /* R3 I7: GLINK reconnect within same sleep gen preserves prior retry budget across reset! */
+    sheng_bat_sleep_request_wake(&ss);
+    sheng_bat_sleep_sync_pm(&ss, &b, &ct, 3000u, SHENG_BAT_BYPASS_NONE, &cancelled);
+    const uint64_t gr = sheng_bat_sleep_request_sleep(&ss, 3000u);
+    sheng_bat_sleep_sync_pm(&ss, &b, &ct, 3005u, SHENG_BAT_BYPASS_NONE, &cancelled);
+    for (int i = 0; i < 2; ++i) {
+        CHECK(sheng_battmgr_next(&b, req) == 24u);
+        sheng_battmgr_send_failed(&b);
+    }
+    CHECK(b.thermal_tries == 2u);
+    sheng_bat_sleep_on_channel_down(&ss, &b);
+    CHECK(ss.sleep_thermal_tries == 2u);
+    sheng_battmgr_init(&b);
+    CHECK(sheng_bat_sleep_on_channel_up(&ss, &b, 3050u) == 1);
+    CHECK(b.thermal_tries == 2u); /* budget preserved, only 1 try left! */
+    CHECK(sheng_battmgr_next(&b, req) == 24u);
+    sheng_battmgr_send_failed(&b);
+    CHECK(sheng_battmgr_thermal_release_failed(&b) == 1);
+    CHECK(sheng_bat_sleep_evaluate(&ss, &b, 3060u, SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_FAILED);
+    CHECK(sheng_bat_sleep_quiesce_poll(&ss, gr) == SHENG_BAT_SLEEP_FAILED);
+
+    /* R3 I8-B: sheng_battmgr_clear_charge_limit_fault clears historical fault for fresh sleep gen. */
+    b.charge_limit_faulted = 1u;
+    sheng_battmgr_clear_charge_limit_fault(&b);
+    CHECK(b.charge_limit_faulted == 0u);
+
+    /* R3 I9: wake_temp_req_gen increments on each wake so stale pre-sleep BmTemperature cannot clear wake_fresh_temp_needed. */
+    const uint64_t prev_wake_temp_gen = ss.wake_temp_req_gen;
+    sheng_bat_sleep_request_wake(&ss);
+    sheng_bat_sleep_sync_pm(&ss, &b, &ct, 4000u, SHENG_BAT_BYPASS_NONE, &cancelled);
+    CHECK(ss.wake_fresh_temp_needed == 1u);
+    CHECK(ss.wake_temp_req_gen == prev_wake_temp_gen + 1u);
+
+    /* R3 I10: invalid battery temp (SHENG_CT_TEMP_NONE) preserves stricter active throttling (level 15 / 300 mA). */
+    ShengCtInput in = {};
+    ShengCtOutput out = {};
+    sheng_ct_init(&ct);
+    in.external = 1u;
+    in.panel_off = 0u;
+    in.dt_ms = SHENG_CT_POLL_MS;
+    in.max_level = 15u;
+    in.battery_mc = 45200;
+    in.board_valid = 1u;
+    in.quiet_mc = 28000;
+    in.cpu_mc = 28000;
+    in.wifi_mc = 28000;
+    in.charger0_mc = 28000;
+    in.usb_valid = 1u;
+    in.usb_mc = 60500;
+    sheng_ct_step(&ct, &in, &out);
+    ct.applied_level = 15;
+    ct.applied_fcc_ua = 300000u;
+    in.battery_mc = SHENG_CT_TEMP_NONE;
+    in.board_valid = 0u;
+    in.usb_valid = 0u;
+    in.usb_mc = SHENG_CT_TEMP_NONE;
+    sheng_ct_step(&ct, &in, &out);
+    CHECK(out.thermal_level == 15u && out.fcc_ua == 300000u);
+
+    /* R3 M1: shorten_timeout_ms works for bypass-only sleep and never extends original deadline. */
+    sheng_bat_sleep_init(&ss, 0u); /* chargeThermalEnabled = 0 (bypass-only!) */
+    sheng_battmgr_init(&b);
+    sheng_bat_sleep_on_channel_up(&ss, &b, 5000u);
+    sheng_bat_sleep_request_sleep(&ss, 5000u);
+    sheng_bat_sleep_sync_pm(&ss, &b, &ct, 5005u, SHENG_BAT_BYPASS_PENDING, &cancelled);
+    CHECK(sheng_bat_sleep_shorten_timeout_ms(&ss, 5010u, 7010u, 2000u) == SHENG_BAT_SLEEP_REQ_TIMEOUT_MS);
+    CHECK(sheng_bat_sleep_shorten_timeout_ms(&ss, 5330u, 7330u, 2000u) == 20u); /* clamped to remaining deadline */
+    CHECK(sheng_bat_sleep_shorten_timeout_ms(&ss, 5010u, 5060u, 2000u) == 50u); /* never extends 50 ms to 100 ms */
+
+    /* R3 M2: sheng_battmgr_send_failed() returns BmCycleDone on 3rd failure of last normal GET prop. */
+    sheng_battmgr_init(&b);
+    b.cursor = BmFields - 1;
+    CHECK(sheng_battmgr_next(&b, req) == 24u);
+    CHECK(sheng_battmgr_send_failed(&b) == BmIgnored);
+    CHECK(sheng_battmgr_next(&b, req) == 24u);
+    CHECK(sheng_battmgr_send_failed(&b) == BmIgnored);
+    CHECK(sheng_battmgr_next(&b, req) == 24u);
+    CHECK(sheng_battmgr_send_failed(&b) == BmCycleDone);
+}
+
 int main(void) {
     test_adc5_find_and_scale();
     test_virtual_sensor_and_glitch_filter();
@@ -911,6 +1195,8 @@ int main(void) {
     test_sleep_coalescing_inbox_and_tx_rx_isolation();
     test_sleep_failures_bypass_and_deadline_expiry();
     test_sleep_late_ack_get_hysteresis_and_gen_wrap();
+    test_r3_restored_sleep_regressions();
+    test_r3_audit_fixes();
     printf("PASS %u charge-thermal checks\n", g_checks);
     return 0;
 }

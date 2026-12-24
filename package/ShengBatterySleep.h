@@ -3,7 +3,7 @@
  *
  * Cross-thread contract:
  *   - PM thread (sleepWake(), sheng_battery_sleep_quiesce(), sheng_battery_sleep_wake())
- *     touches ONLY pm_desired, pm_deadline_ms, pm_expired_gen, and pm_status via atomics.
+ *     touches ONLY pm_desired, pm_deadline_ms, pm_deadline_gen, pm_expired_gen, and pm_status via atomics.
  *   - Battery workloop owns all other fields in ShengBatterySleepState, ShengBattmgr,
  *     ShengChargeThermal, and channel state. After updating workloop-exclusive state,
  *     the workloop publishes a single atomic pm_status word (56-bit generation + outcome).
@@ -51,30 +51,50 @@ enum {
     SHENG_BAT_SLEEP_SEND_BACKOFF_MS     = 20u
 };
 
+/* M3: diagnostic snapshot captured BEFORE cancel_thermal_writes() zeroes wanted/tries. */
+typedef struct {
+    uint64_t gen;
+    uint32_t outcome;
+    int8_t   thermal_wanted;
+    int8_t   thermal_acked;
+    uint8_t  thermal_tries;
+    uint8_t  fcc_tries;
+    uint32_t fcc_wanted;
+    uint32_t fcc_acked;
+    uint8_t  valid;
+} ShengBatSleepDiag;
+
 typedef struct {
     /* Cross-thread atomic handoff words:
-     *   pm_desired:     ((gen & GEN_MASK) << 1) | (want_sleep ? 1u : 0u)
-     *   pm_status:      ((gen & GEN_MASK) << 8) | (status & 0xffu)
-     *   pm_deadline_ms: shared monotonic deadline (ms) for active sleep generation
-     *   pm_expired_gen: set by PM quiesce when shared deadline expires for a generation */
+     *   pm_desired:      ((gen & GEN_MASK) << 1) | (want_sleep ? 1u : 0u)
+     *   pm_status:       ((gen & GEN_MASK) << 8) | (status & 0xffu)
+     *   pm_deadline_ms:  shared monotonic deadline (ms) for active sleep generation
+     *   pm_deadline_gen: generation matching pm_deadline_ms
+     *   pm_expired_gen:  set by PM quiesce when shared deadline expires for a generation */
     uint64_t pm_desired;
     uint64_t pm_status;
     uint64_t pm_deadline_ms;
+    uint64_t pm_deadline_gen;
     uint64_t pm_expired_gen;
 
     /* Workloop-exclusive state (never accessed from PM thread). */
     uint64_t applied_gen;
     uint64_t release_deadline_ms;
     uint64_t retry_not_before_ms;
+    uint64_t wake_temp_req_gen;       /* I9: bumped on wake; only post-wake BmTemperature GET clears wake_fresh_temp_needed */
     uint8_t  sleeping;
     uint8_t  release_needed;
     uint8_t  release_submitted;
     uint8_t  bypass_needed;
+    uint8_t  bypass_reconnected;      /* I8-A: set when GLINK drops with bypass_needed; requires BmSmartChg==0 readback */
+    uint8_t  sleep_thermal_tries;     /* I7: cross-reconnect retry budget for current sleep generation */
+    uint8_t  sleep_fcc_tries;         /* I7: cross-reconnect retry budget for current sleep generation */
     uint8_t  wake_reapply_needed;
     uint8_t  wake_fresh_temp_needed;
     uint8_t  channel_up;
     uint8_t  charge_thermal_enabled;
     uint8_t  last_outcome;
+    ShengBatSleepDiag last_term_diag; /* M3: pre-cancel snapshot of last terminal sleep outcome */
 
     /* Diagnostics counters (workloop-exclusive). */
     uint32_t release_acks;
@@ -105,6 +125,7 @@ static inline void sheng_bat_sleep_init(ShengBatterySleepState *s, uint8_t charg
     if (!s) return;
     for (unsigned i = 0; i < sizeof *s; ++i) ((uint8_t *)s)[i] = 0;
     s->charge_thermal_enabled = charge_thermal_enabled ? 1u : 0u;
+    s->wake_temp_req_gen = 1u;
 }
 
 static inline const char *sheng_bat_sleep_status_name(uint32_t status)
@@ -126,9 +147,7 @@ static inline int sheng_bat_sleep_is_terminal(uint32_t status)
     return status != SHENG_BAT_SLEEP_PENDING;
 }
 
-/* PM-thread: idempotently ensure sleep is requested and establish the single shared 350 ms deadline.
- * Both sleepWake(WillSleep) and sheng_battery_sleep_quiesce() call this so notification order
- * never creates duplicate sleep generations. */
+/* PM-thread: idempotently ensure sleep is requested and establish the single shared 350 ms deadline. */
 static inline uint64_t sheng_bat_sleep_request_sleep(ShengBatterySleepState *s, uint64_t now_ms)
 {
     if (!s) return 0u;
@@ -137,10 +156,13 @@ static inline uint64_t sheng_bat_sleep_request_sleep(ShengBatterySleepState *s, 
         if ((cur & 1u) != 0u) return (cur >> 1) & SHENG_BAT_SLEEP_GEN_MASK;
         const uint64_t next_gen = sheng_bat_sleep_next_gen((cur >> 1) & SHENG_BAT_SLEEP_GEN_MASK);
         const uint64_t next = (next_gen << 1) | 1u;
-        __atomic_store_n(&s->pm_deadline_ms, now_ms + SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS, __ATOMIC_RELEASE);
+        const uint64_t dl = now_ms + SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS;
         if (__atomic_compare_exchange_n(&s->pm_desired, &cur, next, 1,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&s->pm_deadline_ms, dl, __ATOMIC_RELEASE);
+            __atomic_store_n(&s->pm_deadline_gen, next_gen, __ATOMIC_RELEASE);
             return next_gen;
+        }
     }
 }
 
@@ -190,6 +212,33 @@ static inline uint32_t sheng_bat_sleep_quiesce_poll(const ShengBatterySleepState
     return st_code;
 }
 
+/* Workloop-only helper: capture M3 pre-cancel diagnostics snapshot. */
+static inline void sheng_bat_sleep_capture_diag(ShengBatterySleepState *s, const ShengBattmgr *bm,
+                                                uint64_t gen, uint32_t code)
+{
+    if (!s) return;
+    s->last_term_diag.gen = gen;
+    s->last_term_diag.outcome = code;
+    if (bm) {
+        s->last_term_diag.thermal_wanted = bm->thermal_wanted;
+        s->last_term_diag.thermal_acked = bm->thermal_acked;
+        s->last_term_diag.thermal_tries = bm->thermal_tries > s->sleep_thermal_tries
+                                          ? bm->thermal_tries : s->sleep_thermal_tries;
+        s->last_term_diag.fcc_wanted = bm->fcc_wanted;
+        s->last_term_diag.fcc_acked = bm->fcc_acked;
+        s->last_term_diag.fcc_tries = bm->fcc_tries > s->sleep_fcc_tries
+                                      ? bm->fcc_tries : s->sleep_fcc_tries;
+    } else {
+        s->last_term_diag.thermal_wanted = -1;
+        s->last_term_diag.thermal_acked = -1;
+        s->last_term_diag.thermal_tries = s->sleep_thermal_tries;
+        s->last_term_diag.fcc_wanted = 0u;
+        s->last_term_diag.fcc_acked = 0u;
+        s->last_term_diag.fcc_tries = s->sleep_fcc_tries;
+    }
+    s->last_term_diag.valid = 1u;
+}
+
 /* Workloop-only helper: publish generation + status atomically to PM thread. */
 static inline void sheng_bat_sleep_publish(ShengBatterySleepState *s, uint64_t gen, uint32_t code)
 {
@@ -199,6 +248,14 @@ static inline void sheng_bat_sleep_publish(ShengBatterySleepState *s, uint64_t g
                      __ATOMIC_RELEASE);
 }
 
+/* Workloop-only: I5 helper to update physical channel_up BEFORE sync_pm() so coalesced up+WillSleep
+ * never publishes a spurious transient CHANNEL_DOWN terminal status. */
+static inline void sheng_bat_sleep_set_channel_up(ShengBatterySleepState *s, uint8_t up)
+{
+    if (!s) return;
+    s->channel_up = up ? 1u : 0u;
+}
+
 /* Workloop-only: returns 1 only when neither currently sleeping nor facing a newly posted WillSleep. */
 static inline int sheng_bat_sleep_allows_normal_thermal(const ShengBatterySleepState *s)
 {
@@ -206,6 +263,21 @@ static inline int sheng_bat_sleep_allows_normal_thermal(const ShengBatterySleepS
     if (s->sleeping) return 0;
     const uint64_t desired = __atomic_load_n(&s->pm_desired, __ATOMIC_ACQUIRE);
     return (desired & 1u) == 0u;
+}
+
+/* Workloop-only: I6 gate checked in pump() before picking/sending any request while sleeping.
+ * Returns 0 if a wake/cancel was posted or the active sleep generation has already expired/terminated. */
+static inline int sheng_bat_sleep_can_pump(const ShengBatterySleepState *s, uint64_t now_ms)
+{
+    if (!s || !s->sleeping) return 1;
+    const uint64_t desired = __atomic_load_n(&s->pm_desired, __ATOMIC_ACQUIRE);
+    const uint64_t desired_gen = (desired >> 1) & SHENG_BAT_SLEEP_GEN_MASK;
+    if ((desired & 1u) == 0u || desired_gen != s->applied_gen) return 0;
+    const uint64_t expired = __atomic_load_n(&s->pm_expired_gen, __ATOMIC_ACQUIRE);
+    if (expired == s->applied_gen) return 0;
+    if ((s->release_needed || s->bypass_needed) && now_ms >= s->release_deadline_ms) return 0;
+    if (s->last_outcome == SHENG_BAT_SLEEP_FAILED || s->last_outcome == SHENG_BAT_SLEEP_TIMED_OUT) return 0;
+    return 1;
 }
 
 /* Workloop-only: returns 1 while send backoff gate blocks pumping a new request. */
@@ -249,6 +321,21 @@ static inline uint32_t sheng_bat_sleep_request_timeout_ms(const ShengBatterySlee
     return limit == 0u ? 1u : limit;
 }
 
+/* Workloop-only: M1 helper to shorten an already in-flight request without ever extending its original deadline. */
+static inline uint32_t sheng_bat_sleep_shorten_timeout_ms(const ShengBatterySleepState *s,
+                                                          uint64_t now_ms,
+                                                          uint64_t orig_deadline_ms,
+                                                          uint32_t normal_ms)
+{
+    uint32_t limit = sheng_bat_sleep_request_timeout_ms(s, now_ms, normal_ms);
+    if (orig_deadline_ms != 0u) {
+        if (orig_deadline_ms <= now_ms) return 1u;
+        const uint64_t orig_rem = orig_deadline_ms - now_ms;
+        if (orig_rem < limit) limit = (uint32_t)orig_rem;
+    }
+    return limit == 0u ? 1u : limit;
+}
+
 /* Workloop-only: consume latest PM target state and transition sleep/wake atomically by generation. */
 static inline uint32_t sheng_bat_sleep_sync_pm(ShengBatterySleepState *s,
                                                ShengBattmgr *bm,
@@ -265,32 +352,46 @@ static inline uint32_t sheng_bat_sleep_sync_pm(ShengBatterySleepState *s,
     if (gen == s->applied_gen) return SHENG_BAT_SLEEP_ACT_NONE;
 
     const uint64_t prev_gen = s->applied_gen;
+    const uint8_t was_sleeping = s->sleeping;
     s->applied_gen = gen;
     s->retry_not_before_ms = 0u;
+    /* I3-A: ANY transition away from a prior sleep generation retires its queued ADSP packets,
+     * including coalesced sleep(1) -> wake(2) -> sleep(3). */
+    if (cancelled_gen_out && was_sleeping && prev_gen != 0u) *cancelled_gen_out = prev_gen;
 
     if (want_sleep) {
         s->sleeping = 1u;
         s->wake_reapply_needed = 0u;
         s->wake_fresh_temp_needed = 0u;
+        s->sleep_thermal_tries = 0u;
+        s->sleep_fcc_tries = 0u;
+        s->bypass_reconnected = 0u;
         s->bypass_needed = (bypass_state == SHENG_BAT_BYPASS_PENDING) ? 1u : 0u;
-        s->release_deadline_ms = __atomic_load_n(&s->pm_deadline_ms, __ATOMIC_ACQUIRE);
-        if (s->release_deadline_ms == 0u)
-            s->release_deadline_ms = now_ms + SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS;
+        const uint64_t dl_gen = __atomic_load_n(&s->pm_deadline_gen, __ATOMIC_ACQUIRE);
+        const uint64_t dl_ms = __atomic_load_n(&s->pm_deadline_ms, __ATOMIC_ACQUIRE);
+        s->release_deadline_ms = (dl_gen == gen && dl_ms != 0u)
+                                 ? dl_ms : (now_ms + SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS);
         sheng_ct_prepare_sleep(ct);
 
         const uint64_t expired = __atomic_load_n(&s->pm_expired_gen, __ATOMIC_ACQUIRE);
         if (expired == gen || now_ms >= s->release_deadline_ms) {
+            sheng_bat_sleep_capture_diag(s, bm, gen, SHENG_BAT_SLEEP_TIMED_OUT);
             s->release_needed = 0u;
             s->release_submitted = 0u;
             s->bypass_needed = 0u;
+            /* I6-B: cancel any stale pre-sleep thermal/FCC targets so pump() cannot emit them! */
+            sheng_battmgr_cancel_thermal_writes(bm);
             s->release_timeouts++;
             sheng_bat_sleep_publish(s, gen, SHENG_BAT_SLEEP_TIMED_OUT);
             return SHENG_BAT_SLEEP_ACT_ENTERED_SLEEP;
         }
         if (bypass_state == SHENG_BAT_BYPASS_FAILED) {
+            sheng_bat_sleep_capture_diag(s, bm, gen, SHENG_BAT_SLEEP_FAILED);
             s->release_needed = 0u;
             s->release_submitted = 0u;
             s->bypass_needed = 0u;
+            /* I6-B: cancel any stale pre-sleep thermal/FCC targets on terminal failure! */
+            sheng_battmgr_cancel_thermal_writes(bm);
             s->release_failures++;
             sheng_bat_sleep_publish(s, gen, SHENG_BAT_SLEEP_FAILED);
             return SHENG_BAT_SLEEP_ACT_ENTERED_SLEEP;
@@ -299,6 +400,7 @@ static inline uint32_t sheng_bat_sleep_sync_pm(ShengBatterySleepState *s,
             s->release_needed = 0u;
             s->release_submitted = 0u;
             if (s->bypass_needed && !s->channel_up) {
+                sheng_bat_sleep_capture_diag(s, bm, gen, SHENG_BAT_SLEEP_CHANNEL_DOWN);
                 s->release_channel_downs++;
                 sheng_bat_sleep_publish(s, gen, SHENG_BAT_SLEEP_CHANNEL_DOWN);
             } else {
@@ -308,46 +410,57 @@ static inline uint32_t sheng_bat_sleep_sync_pm(ShengBatterySleepState *s,
         } else if (!s->channel_up) {
             s->release_needed = 1u;
             s->release_submitted = 0u;
+            sheng_bat_sleep_capture_diag(s, bm, gen, SHENG_BAT_SLEEP_CHANNEL_DOWN);
             s->release_channel_downs++;
             sheng_bat_sleep_publish(s, gen, SHENG_BAT_SLEEP_CHANNEL_DOWN);
         } else {
             s->release_needed = 1u;
             s->release_submitted = 1u;
-            sheng_battmgr_force_thermal_release(bm);
+            sheng_battmgr_force_thermal_release_budget(bm, 0u, 0u);
             sheng_bat_sleep_publish(s, gen, SHENG_BAT_SLEEP_PENDING);
         }
         return SHENG_BAT_SLEEP_ACT_ENTERED_SLEEP | SHENG_BAT_SLEEP_ACT_PUMP;
     }
 
-    const int was_pending = (s->sleeping && (s->release_needed || s->bypass_needed));
-    if (cancelled_gen_out && s->sleeping) *cancelled_gen_out = prev_gen;
+    const int was_pending = (was_sleeping && (s->release_needed || s->bypass_needed));
     s->sleeping = 0u;
     s->release_needed = 0u;
     s->release_submitted = 0u;
     s->bypass_needed = 0u;
+    s->bypass_reconnected = 0u;
+    s->sleep_thermal_tries = 0u;
+    s->sleep_fcc_tries = 0u;
     s->wake_reapply_needed = 1u;
     s->wake_fresh_temp_needed = 1u;
+    s->wake_temp_req_gen++;
+    if (s->wake_temp_req_gen == 0u) s->wake_temp_req_gen = 1u;
     sheng_battmgr_cancel_thermal_writes(bm);
     if (was_pending) s->release_cancels++;
     sheng_bat_sleep_publish(s, gen, was_pending ? SHENG_BAT_SLEEP_CANCELLED : SHENG_BAT_SLEEP_IDLE);
     return SHENG_BAT_SLEEP_ACT_WOKE | SHENG_BAT_SLEEP_ACT_PUMP;
 }
 
-/* Workloop-only: GLINK channel dropped. Preserve sleep release and bypass intent for reconnect. */
-static inline void sheng_bat_sleep_on_channel_down(ShengBatterySleepState *s)
+/* Workloop-only: GLINK channel dropped. Preserve sleep release, retry budget (I7), and bypass intent (I8-A). */
+static inline void sheng_bat_sleep_on_channel_down(ShengBatterySleepState *s, const ShengBattmgr *bm)
 {
     if (!s) return;
+    if (bm && s->sleeping && s->release_needed) {
+        if (bm->thermal_tries > s->sleep_thermal_tries) s->sleep_thermal_tries = bm->thermal_tries;
+        if (bm->fcc_tries > s->sleep_fcc_tries) s->sleep_fcc_tries = bm->fcc_tries;
+    }
+    if (s->sleeping && s->bypass_needed) s->bypass_reconnected = 1u;
     s->channel_up = 0u;
     s->release_submitted = 0u;
     s->retry_not_before_ms = 0u;
     if (s->sleeping && (s->release_needed || s->bypass_needed)) {
+        sheng_bat_sleep_capture_diag(s, bm, s->applied_gen, SHENG_BAT_SLEEP_CHANNEL_DOWN);
         s->release_channel_downs++;
         sheng_bat_sleep_publish(s, s->applied_gen, SHENG_BAT_SLEEP_CHANNEL_DOWN);
     }
 }
 
 /* Workloop-only: GLINK channel came up. Must be called AFTER sheng_bat_sleep_sync_pm()!
- * Replays sleep release ONLY if still sleeping on an unexpired generation without extending deadline. */
+ * Replays sleep release ONLY if still sleeping on an unexpired generation without resetting retry budget (I7). */
 static inline int sheng_bat_sleep_on_channel_up(ShengBatterySleepState *s,
                                                 ShengBattmgr *bm,
                                                 uint64_t now_ms)
@@ -358,22 +471,39 @@ static inline int sheng_bat_sleep_on_channel_up(ShengBatterySleepState *s,
 
     /* Guard against a concurrently posted wake/cancel not yet synced. */
     const uint64_t desired = __atomic_load_n(&s->pm_desired, __ATOMIC_ACQUIRE);
-    if ((desired & 1u) == 0u) return 0;
+    const uint64_t desired_gen = (desired >> 1) & SHENG_BAT_SLEEP_GEN_MASK;
+    if ((desired & 1u) == 0u || desired_gen != s->applied_gen) return 0;
 
     const uint64_t expired = __atomic_load_n(&s->pm_expired_gen, __ATOMIC_ACQUIRE);
     if ((s->release_needed || s->bypass_needed) &&
         (expired == s->applied_gen || now_ms >= s->release_deadline_ms)) {
+        sheng_bat_sleep_capture_diag(s, bm, s->applied_gen, SHENG_BAT_SLEEP_TIMED_OUT);
         s->release_needed = 0u;
         s->release_submitted = 0u;
         s->bypass_needed = 0u;
+        s->bypass_reconnected = 0u;
+        sheng_battmgr_cancel_thermal_writes(bm);
         s->release_timeouts++;
         sheng_bat_sleep_publish(s, s->applied_gen, SHENG_BAT_SLEEP_TIMED_OUT);
         return 0;
     }
 
     if (s->release_needed && s->charge_thermal_enabled) {
+        /* I7: if retry budget was already exhausted before disconnect, fail immediately without extra SET! */
+        if (s->sleep_thermal_tries >= SHENG_BATTMGR_THERMAL_MAX_TRIES ||
+            s->sleep_fcc_tries >= SHENG_BATTMGR_THERMAL_MAX_TRIES) {
+            sheng_bat_sleep_capture_diag(s, bm, s->applied_gen, SHENG_BAT_SLEEP_FAILED);
+            s->release_needed = 0u;
+            s->release_submitted = 0u;
+            s->bypass_needed = 0u;
+            s->bypass_reconnected = 0u;
+            sheng_battmgr_cancel_thermal_writes(bm);
+            s->release_failures++;
+            sheng_bat_sleep_publish(s, s->applied_gen, SHENG_BAT_SLEEP_FAILED);
+            return 0;
+        }
         s->release_submitted = 1u;
-        sheng_battmgr_force_thermal_release(bm);
+        sheng_battmgr_force_thermal_release_budget(bm, s->sleep_thermal_tries, s->sleep_fcc_tries);
         sheng_bat_sleep_publish(s, s->applied_gen, SHENG_BAT_SLEEP_PENDING);
         return 1;
     }
@@ -393,10 +523,17 @@ static inline uint32_t sheng_bat_sleep_evaluate(ShengBatterySleepState *s,
     if (!s || !bm) return SHENG_BAT_SLEEP_IDLE;
     if (!s->sleeping) return s->last_outcome;
 
+    if (s->release_needed && s->release_submitted) {
+        if (bm->thermal_tries > s->sleep_thermal_tries) s->sleep_thermal_tries = bm->thermal_tries;
+        if (bm->fcc_tries > s->sleep_fcc_tries) s->sleep_fcc_tries = bm->fcc_tries;
+    }
+
     if (bypass_state == SHENG_BAT_BYPASS_FAILED) {
+        sheng_bat_sleep_capture_diag(s, bm, s->applied_gen, SHENG_BAT_SLEEP_FAILED);
         s->release_needed = 0u;
         s->release_submitted = 0u;
         s->bypass_needed = 0u;
+        s->bypass_reconnected = 0u;
         sheng_battmgr_cancel_thermal_writes(bm);
         if (s->last_outcome != SHENG_BAT_SLEEP_FAILED) {
             s->release_failures++;
@@ -405,18 +542,16 @@ static inline uint32_t sheng_bat_sleep_evaluate(ShengBatterySleepState *s,
         return s->last_outcome;
     }
 
-    if (bypass_state == SHENG_BAT_BYPASS_PENDING) {
-        s->bypass_needed = 1u;
-    } else if (s->channel_up) {
-        s->bypass_needed = 0u;
-    }
-
+    /* I6-C: check deadline expiry BEFORE clearing bypass_needed so a concurrent bypass completion
+     * cannot override an already-expired generation with ACKED! */
     const uint64_t expired = __atomic_load_n(&s->pm_expired_gen, __ATOMIC_ACQUIRE);
     if ((s->release_needed || s->bypass_needed) &&
         (expired == s->applied_gen || now_ms >= s->release_deadline_ms)) {
+        sheng_bat_sleep_capture_diag(s, bm, s->applied_gen, SHENG_BAT_SLEEP_TIMED_OUT);
         s->release_needed = 0u;
         s->release_submitted = 0u;
         s->bypass_needed = 0u;
+        s->bypass_reconnected = 0u;
         sheng_battmgr_cancel_thermal_writes(bm);
         if (s->last_outcome != SHENG_BAT_SLEEP_TIMED_OUT) {
             s->release_timeouts++;
@@ -425,8 +560,20 @@ static inline uint32_t sheng_bat_sleep_evaluate(ShengBatterySleepState *s,
         return s->last_outcome;
     }
 
+    if (bypass_state == SHENG_BAT_BYPASS_PENDING) {
+        s->bypass_needed = 1u;
+    } else if (s->channel_up) {
+        /* I8-A: after a GLINK reconnect while bypass_needed was active, require verified BmSmartChg==0 readback. */
+        if (!s->bypass_reconnected ||
+            ((((bm->valid >> BmSmartChg) & 1u) != 0u) && bm->value[BmSmartChg] == 0)) {
+            s->bypass_needed = 0u;
+            s->bypass_reconnected = 0u;
+        }
+    }
+
     if (!s->channel_up) {
         if ((s->release_needed || s->bypass_needed) && s->last_outcome != SHENG_BAT_SLEEP_CHANNEL_DOWN) {
+            sheng_bat_sleep_capture_diag(s, bm, s->applied_gen, SHENG_BAT_SLEEP_CHANNEL_DOWN);
             s->release_channel_downs++;
             sheng_bat_sleep_publish(s, s->applied_gen, SHENG_BAT_SLEEP_CHANNEL_DOWN);
         }
@@ -444,9 +591,11 @@ static inline uint32_t sheng_bat_sleep_evaluate(ShengBatterySleepState *s,
             return s->last_outcome;
         }
         if (sheng_battmgr_thermal_release_failed(bm)) {
+            sheng_bat_sleep_capture_diag(s, bm, s->applied_gen, SHENG_BAT_SLEEP_FAILED);
             s->release_needed = 0u;
             s->release_submitted = 0u;
             s->bypass_needed = 0u;
+            s->bypass_reconnected = 0u;
             sheng_battmgr_cancel_thermal_writes(bm);
             s->release_failures++;
             sheng_bat_sleep_publish(s, s->applied_gen, SHENG_BAT_SLEEP_FAILED);

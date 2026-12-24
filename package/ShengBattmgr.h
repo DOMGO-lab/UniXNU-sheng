@@ -43,6 +43,7 @@ extern "C" {
 #define SHENG_BATTMGR_CHARGE_LIMIT_MAX 95u
 #define SHENG_BATTMGR_CHARGE_LIMIT_HYST 2u
 #define SHENG_BATTMGR_SUSPEND_MAX_TRIES 3u
+#define SHENG_BATTMGR_THERMAL_MAX_TRIES 3u
 #define SHENG_AC_DEBOUNCE_STEP_MS 500u
 #define SHENG_AC_DEBOUNCE_MIN_STEP_MS 450u
 #define SHENG_AC_DEBOUNCE_CONFIRMS 2u
@@ -95,14 +96,14 @@ typedef struct {
      *   prop 12 (BATT_CONSTANT_CURRENT): 300000..22000000 uA (0 unmanaged). */
     int8_t thermal_wanted, thermal_acked, thermal_in_flight;
     uint8_t thermal_tries;
-    uint8_t thermal_late_pending, thermal_set_ambiguous, thermal_get_late;
+    uint8_t thermal_late_pending, thermal_set_ambiguous, thermal_get_late, thermal_verify_drained;
     uint8_t thermal_verify_queued, thermal_verify_in_flight, thermal_verify_target, thermal_release_active;
     uint32_t thermal_req_gen, thermal_verify_gen;
     uint32_t thermal_sets;
     int32_t thermal_result;
     uint32_t fcc_wanted, fcc_acked, fcc_in_flight;
     uint8_t fcc_tries;
-    uint8_t fcc_late_pending, fcc_set_ambiguous, fcc_get_late;
+    uint8_t fcc_late_pending, fcc_set_ambiguous, fcc_get_late, fcc_verify_drained;
     uint8_t fcc_verify_queued, fcc_verify_in_flight, get_send_fails;
     uint32_t fcc_verify_target, fcc_req_gen, fcc_verify_gen;
     uint32_t fcc_sets;
@@ -153,13 +154,17 @@ uint32_t sheng_battmgr_thermal_level_max(const ShengBattmgr *b);
 void sheng_battmgr_set_thermal_level(ShengBattmgr *b, int level);
 /* Queue ADSP BATT_CONSTANT_CURRENT (prop 12): 0 unmanaged, else clamped to 300000..22000000 uA. */
 void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua);
-/* Force a fresh sleep release (thermal_level=0, fcc_ua=22 A), resetting retries and
- * requiring OP_BATTERY_GET read-back verification if a prior write timed out. */
+/* Force a fresh sleep release (thermal_level=0, fcc_ua=22 A), preserving prior_tries across reconnects
+ * within the same sleep generation and requiring OP_BATTERY_GET read-back verification if ambiguous. */
+void sheng_battmgr_force_thermal_release_budget(ShengBattmgr *b, uint8_t prior_thermal_tries, uint8_t prior_fcc_tries);
 void sheng_battmgr_force_thermal_release(ShengBattmgr *b);
+/* Clear historical bypass-limit fault before starting a fresh sleep bypass-clear attempt. */
+void sheng_battmgr_clear_charge_limit_fault(ShengBattmgr *b);
 /* Cancel any queued (unsent) thermal-level/FCC writes and pending verifications. */
 void sheng_battmgr_cancel_thermal_writes(ShengBattmgr *b);
-/* Clear the currently in-flight request immediately when synchronous transport send fails. */
-void sheng_battmgr_send_failed(ShengBattmgr *b);
+/* Clear the currently in-flight request immediately when synchronous transport send fails.
+ * Returns BmCycleDone if skipping a failed normal GET completed the active refresh cycle, else BmIgnored. */
+int sheng_battmgr_send_failed(ShengBattmgr *b);
 /* Non-zero while any request (read or write) is awaiting an ADSP reply. Workloop-serialized. */
 int sheng_battmgr_busy(const ShengBattmgr *b);
 /* Non-zero while a thermal-level or FCC write/verify is queued (with retries left) or in flight. Workloop-serialized. */

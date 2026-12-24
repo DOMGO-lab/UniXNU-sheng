@@ -344,12 +344,14 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
     uint8_t fallback = 0u;
     const int32_t raw_virtual = sheng_ct_virtual_raw_mc(in, &fallback);
     if (raw_virtual == SHENG_CT_TEMP_NONE) {
-        /* Battery temperature unavailable: still enforce active USB/JEITA safety backstops! */
+        /* Battery temperature unavailable: preserve stricter active limits and overlay JEITA/USB backstops.
+         * Never relax an existing stricter throttle (e.g. level 15 / 300 mA) on an invalid sample. */
         uint32_t max_lvl = (in->max_level >= 1u && in->max_level <= SHENG_CT_MAX_THERMAL_LEVEL)
                            ? in->max_level : SHENG_CT_MAX_THERMAL_LEVEL;
-        uint32_t level = 0u;
-        uint32_t eff_fcc = SHENG_CT_FCC_DEFAULT_UA;
         const uint8_t prof = in->panel_off ? SHENG_CT_PROFILE_CHG_ONLY : SHENG_CT_PROFILE_NORMAL;
+        uint32_t level = st->applied_level;
+        uint32_t eff_fcc = (st->applied_fcc_ua >= SHENG_CT_FCC_MIN_UA && st->applied_fcc_ua <= SHENG_CT_FCC_DEFAULT_UA)
+                           ? st->applied_fcc_ua : SHENG_CT_FCC_DEFAULT_UA;
         if (st->jeita_tier >= 3u) {
             if (eff_fcc > 300000u) eff_fcc = 300000u;
             if (prof == SHENG_CT_PROFILE_NORMAL && level < 15u) level = 15u;
@@ -362,7 +364,8 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
         }
         if (st->usb_hot && eff_fcc > 1000000u) eff_fcc = 1000000u;
         if (level > max_lvl) level = max_lvl;
-        if (st->jeita_tier != 0u || st->usb_hot != 0u) {
+        if (st->jeita_tier != 0u || st->usb_hot != 0u || st->applied_level != 0u ||
+            st->applied_fcc_ua < SHENG_CT_FCC_DEFAULT_UA) {
             const int fcc_changed = eff_fcc != st->applied_fcc_ua;
             const int lvl_changed = (uint8_t)level != st->applied_level;
             if (fcc_changed) st->applied_fcc_ua = eff_fcc;

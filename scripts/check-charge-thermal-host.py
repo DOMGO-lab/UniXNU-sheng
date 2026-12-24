@@ -32,6 +32,12 @@ REQUIRED_BATTERY_TOKENS = (
     'sheng_bat_sleep_backoff_active',
     'sheng_battery_sleep_wake',
     'sheng_adsp_cancel_tag',
+    'sheng_adsp_cancel_other_tags',
+    'sheng_adsp_channel_epoch',
+    'sheng_bat_sleep_can_pump',
+    'sheng_bat_sleep_set_channel_up',
+    'sheng_bat_sleep_shorten_timeout_ms',
+    'logTerminalSleepIfNeeded',
     'sheng_battmgr_send_failed',
 )
 

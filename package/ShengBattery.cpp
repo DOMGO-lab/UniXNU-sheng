@@ -132,7 +132,13 @@ class ShengBattery : public IOPMPowerSource {
     struct {uint32_t length; uint32_t gen; uint8_t data[kMessage];} ring[kRing];
     uint32_t ringHead = 0, ringCount = 0;
     uint32_t channelGen = 0, activeChannelGen = 0;
+    uint64_t activeChannelEpoch = 0;
+    uint64_t nextReqId = 0, inFlightReqId = 0;
+    uint64_t inFlightTempWakeGen = 0;
     uint64_t requestOrigDeadlineMs = 0;
+    uint64_t lastLoggedTermGen = 0;
+    uint32_t lastLoggedTermOutcome = 0;
+    uint32_t rxDrops = 0;
     volatile uint32_t channelUp = 0, channelChanged = 0, channelLost = 0;
     bool wasUp = false, published = false;
     int lastExternal = -1;  // the external power last published, -1 before a first reading
@@ -270,7 +276,7 @@ class ShengBattery : public IOPMPowerSource {
             slot.gen = self->channelGen;
             self->ringCount++;
         } else {
-            native_battery_stats[14] = native_battery_stats[14] + 1;
+            __atomic_fetch_add(&self->rxDrops, 1u, __ATOMIC_RELAXED);
         }
         IOSimpleLockUnlock(self->ringLock);
         self->inbox->interruptOccurred(nullptr, nullptr, 0);
@@ -420,6 +426,10 @@ class ShengBattery : public IOPMPowerSource {
     uint32_t bypassClearState() const {
         if (sheng_power_read_charge_limit() != 0u) return SHENG_BAT_BYPASS_NONE;
         if (bm.charge_limit_faulted != 0u) return SHENG_BAT_BYPASS_FAILED;
+        if (sleepState.bypass_reconnected != 0u) {
+            if ((((bm.valid >> BmSmartChg) & 1u) == 0u) || bm.value[BmSmartChg] != 0)
+                return SHENG_BAT_BYPASS_PENDING;
+        }
         if (thermalBypassState.active != 0u ||
             bm.charge_suspended_by_us != 0u ||
             bm.suspend_wanted == 0 ||
@@ -428,20 +438,33 @@ class ShengBattery : public IOPMPowerSource {
         return SHENG_BAT_BYPASS_NONE;
     }
 
-    void evaluateSleepState() {
-        const uint32_t before = sleepState.last_outcome;
-        const uint32_t after = sheng_bat_sleep_evaluate(&sleepState, &bm, chargeNowMs(), bypassClearState());
-        if (after != before &&
-            (after == SHENG_BAT_SLEEP_FAILED || after == SHENG_BAT_SLEEP_TIMED_OUT ||
-             after == SHENG_BAT_SLEEP_CHANNEL_DOWN)) {
-            if ((after == SHENG_BAT_SLEEP_FAILED || after == SHENG_BAT_SLEEP_TIMED_OUT) &&
-                channel && sleepState.applied_gen != 0u)
-                sheng_adsp_cancel_tag(channel, sleepState.applied_gen);
-            IOLog("sheng battery: sleep thermal release %s (gen=%llu th=%d/%d tries=%u fcc=%u/%u tries=%u)\n",
-                  sheng_bat_sleep_status_name(after), (unsigned long long)sleepState.applied_gen,
-                  (int)bm.thermal_wanted, (int)bm.thermal_acked, (unsigned)bm.thermal_tries,
-                  (unsigned)(bm.fcc_wanted / 1000u), (unsigned)(bm.fcc_acked / 1000u), (unsigned)bm.fcc_tries);
+    void logTerminalSleepIfNeeded() {
+        const ShengBatSleepDiag &d = sleepState.last_term_diag;
+        if (!d.valid) return;
+        if (d.outcome != SHENG_BAT_SLEEP_FAILED && d.outcome != SHENG_BAT_SLEEP_TIMED_OUT &&
+            d.outcome != SHENG_BAT_SLEEP_CHANNEL_DOWN)
+            return;
+        if (d.gen == lastLoggedTermGen && d.outcome == lastLoggedTermOutcome) return;
+        lastLoggedTermGen = d.gen;
+        lastLoggedTermOutcome = d.outcome;
+        if ((d.outcome == SHENG_BAT_SLEEP_FAILED || d.outcome == SHENG_BAT_SLEEP_TIMED_OUT) &&
+            channel && d.gen != 0u) {
+            int curCancelled = 0;
+            sheng_adsp_cancel_tag(channel, d.gen, inFlightReqId, &curCancelled);
+            if (curCancelled) {
+                inFlightReqId = 0u;
+                sheng_battmgr_send_failed(&bm);
+            }
         }
+        IOLog("sheng battery: sleep thermal release %s (gen=%llu th=%d/%d tries=%u fcc=%u/%u tries=%u)\n",
+              sheng_bat_sleep_status_name(d.outcome), (unsigned long long)d.gen,
+              (int)d.thermal_wanted, (int)d.thermal_acked, (unsigned)d.thermal_tries,
+              (unsigned)(d.fcc_wanted / 1000u), (unsigned)(d.fcc_acked / 1000u), (unsigned)d.fcc_tries);
+    }
+
+    void evaluateSleepState() {
+        (void)sheng_bat_sleep_evaluate(&sleepState, &bm, chargeNowMs(), bypassClearState());
+        logTerminalSleepIfNeeded();
     }
 
     void stepChargeThermal(bool externalConnected) {
@@ -557,7 +580,8 @@ class ShengBattery : public IOPMPowerSource {
                 thermalBypassState = {};
                 limit = userLimit;
             } else {
-                const int32_t battTempMc = s.temperature_valid ? (int32_t)s.temperature * 10 : THERMAL_NONE;
+                const int32_t battTempMc = (s.temperature_valid && !sleepState.wake_fresh_temp_needed)
+                                           ? (int32_t)s.temperature * 10 : THERMAL_NONE;
                 const int32_t virtSkinMc = (chargeThermalEnabled && chargeThermal.has_virtual)
                                            ? chargeThermal.virtual_mc : THERMAL_NONE;
                 limit = sheng_battery_thermal_bypass_step_v2(
@@ -591,17 +615,16 @@ class ShengBattery : public IOPMPowerSource {
         const uint64_t now = chargeNowMs();
         if (sheng_bat_sleep_backoff_active(&sleepState, now)) return;
         if (auth.pending || bm.suspend_in_flight >= 0 || sheng_battmgr_busy(&bm)) return;
-        /* If PM posted a wake/cancel since last inboxAction, do not send a stale sleep release from a timer. */
-        if (sleepState.sleeping && sleepState.release_needed) {
-            const uint64_t desired = __atomic_load_n(&sleepState.pm_desired, __ATOMIC_ACQUIRE);
-            if ((desired & 1u) == 0u) return;
-        }
+        /* I6: do not pick or send any request while sleeping if cancelled, expired, or terminated. */
+        if (!sheng_bat_sleep_can_pump(&sleepState, now)) return;
         uint8_t out[SHENG_CHARGE_REQUEST_BYTES];
         bool sentAuth = false;
         uint32_t n = sheng_battmgr_next(&bm, out);
         const bool isSleepTagged = (n != 0u) && sleepState.sleeping &&
                                    (bm.thermal_in_flight >= 0 || bm.fcc_in_flight != 0u ||
-                                    bm.thermal_verify_in_flight || bm.fcc_verify_in_flight);
+                                    bm.thermal_verify_in_flight || bm.fcc_verify_in_flight ||
+                                    bm.suspend_in_flight == 0);
+        const bool isTempGet = (n != 0u) && bm.in_flight && bm.cursor == BmTemperature;
         if (!n) {
             if (auth.state == ChargeHostRole) {
                 // While DP Alt-Mode is active (e.g. PD pass-through charging on a C-to-DP hub),
@@ -622,16 +645,23 @@ class ShengBattery : public IOPMPowerSource {
         }
         if (!n) return;
         const uint64_t tag = isSleepTagged ? sleepState.applied_gen : 0u;
-        const int sendRc = tag ? sheng_adsp_send_tagged(channel, out, n, tag) : sheng_adsp_send(channel, out, n);
+        const uint64_t reqId = ++nextReqId;
+        const int sendRc = sheng_adsp_send_tagged(channel, out, n, activeChannelEpoch, tag, reqId);
         if (sendRc) {
             native_battery_stats[15] = native_battery_stats[15] + 1;
+            inFlightReqId = 0u;
+            int failRes = BmIgnored;
             if (sentAuth) sheng_charge_auth_timeout(&auth, now);
-            else sheng_battmgr_send_failed(&bm);
+            else failRes = sheng_battmgr_send_failed(&bm);
             evaluateSleepState();
             const uint32_t backoffMs = sheng_bat_sleep_arm_backoff(&sleepState, now, kRequestMs);
             request->setTimeoutMS(backoffMs);
+            /* M2: if skipping the 3rd sync-failed normal GET finished the refresh cycle, publish now! */
+            if (failRes == BmCycleDone) publish();
             return;
         }
+        inFlightReqId = sentAuth ? 0u : reqId;
+        if (isTempGet) inFlightTempWakeGen = sleepState.wake_temp_req_gen;
         requestOrigDeadlineMs = isSleepTagged ? 0u : (now + kRequestMs);
         request->setTimeoutMS(sheng_bat_sleep_request_timeout_ms(&sleepState, now, kRequestMs));
     }
@@ -872,7 +902,8 @@ class ShengBattery : public IOPMPowerSource {
         native_battery_stats[7] = (int32_t)bm.responses;
         native_battery_stats[8] = (int32_t)(bm.timeouts | bm.errors << 16);
         native_battery_stats[9] = (int32_t)bm.notifications;
-        native_battery_stats[14] = (native_battery_stats[14] & 0xffff) | (int32_t)(bm.ignored << 16);
+        const uint32_t drops = __atomic_load_n(&rxDrops, __ATOMIC_RELAXED) & 0xffffu;
+        native_battery_stats[14] = (int32_t)(drops | ((bm.ignored & 0xffffu) << 16));
         native_charger_auth_stats[0] = (int32_t)auth.state;
         native_charger_auth_stats[1] = (int32_t)auth.generation;
         native_charger_auth_stats[2] = auth.result; native_charger_auth_stats[3] = auth.last_result;
@@ -910,6 +941,21 @@ class ShengBattery : public IOPMPowerSource {
             const bool up = __atomic_load_n(&self->channelUp, __ATOMIC_ACQUIRE) != 0;
             // A down/up pair may coalesce into one event. Remember the loss so the latest cover state is always replayed.
             if (__atomic_exchange_n(&self->channelLost, 0u, __ATOMIC_ACQ_REL)) {
+                /* I7: save current sleep retry budget BEFORE sheng_battmgr_init() zeroes bm tries! */
+                sheng_bat_sleep_on_channel_down(&self->sleepState, &self->bm);
+                /* I2-RX: immediately retire stale RX ring entries and bump activeChannelGen on channelLost! */
+                IOSimpleLockLock(self->ringLock);
+                self->activeChannelGen = self->channelGen;
+                if (!up) {
+                    self->ringHead = 0;
+                    self->ringCount = 0;
+                } else {
+                    while (self->ringCount && self->ring[self->ringHead].gen != self->activeChannelGen) {
+                        self->ringHead = (self->ringHead + 1) % kRing;
+                        self->ringCount--;
+                    }
+                }
+                IOSimpleLockUnlock(self->ringLock);
                 self->request->cancelTimeout();
                 self->authTimer->cancelTimeout();
                 if (self->ucsiTimer) self->ucsiTimer->cancelTimeout();
@@ -932,8 +978,11 @@ class ShengBattery : public IOPMPowerSource {
                 self->cableKnown = self->usbDisconnected = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 self->wasUp = false;
+                self->activeChannelEpoch = 0u;
+                self->inFlightReqId = 0u;
+                self->inFlightTempWakeGen = 0u;
                 self->requestOrigDeadlineMs = 0;
-                sheng_bat_sleep_on_channel_down(&self->sleepState);
+                self->logTerminalSleepIfNeeded();
             }
             const bool before = self->wasUp;
             self->wasUp = up;
@@ -942,8 +991,10 @@ class ShengBattery : public IOPMPowerSource {
                 IOSimpleLockLock(self->ringLock);
                 self->activeChannelGen = self->channelGen;
                 IOSimpleLockUnlock(self->ringLock);
+                self->activeChannelEpoch = sheng_adsp_channel_epoch(self->channel);
             }
             if (!up && before) {
+                sheng_bat_sleep_on_channel_down(&self->sleepState, &self->bm);
                 IOSimpleLockLock(self->ringLock);
                 self->activeChannelGen = self->channelGen;
                 self->ringHead = 0;
@@ -968,8 +1019,24 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
+                self->activeChannelEpoch = 0u;
+                self->inFlightReqId = 0u;
+                self->inFlightTempWakeGen = 0u;
                 self->requestOrigDeadlineMs = 0;
-                sheng_bat_sleep_on_channel_down(&self->sleepState);
+                self->logTerminalSleepIfNeeded();
+            }
+        }
+        /* I5: sync physical channel_up into sleepState BEFORE sync_pm() so coalesced channelCameUp +
+         * WillSleep never publishes a spurious transient CHANNEL_DOWN terminal status. */
+        sheng_bat_sleep_set_channel_up(&self->sleepState, self->wasUp ? 1u : 0u);
+        /* I8-B: a fresh sleep generation must not inherit a stale historical charge_limit_faulted. */
+        {
+            const uint64_t desired = __atomic_load_n(&self->sleepState.pm_desired, __ATOMIC_ACQUIRE);
+            const uint64_t dGen = (desired >> 1) & SHENG_BAT_SLEEP_GEN_MASK;
+            if ((desired & 1u) != 0u && dGen != self->sleepState.applied_gen &&
+                sheng_power_read_charge_limit() == 0u && self->bm.charge_limit_faulted != 0u) {
+                sheng_battmgr_clear_charge_limit_fault(&self->bm);
+                self->lastChargeFaulted = false;
             }
         }
         /* Always synchronize PM sleep/wake state BEFORE replaying GLINK reconnect so a coalesced
@@ -978,29 +1045,51 @@ class ShengBattery : public IOPMPowerSource {
         const uint64_t nowMs = chargeNowMs();
         const uint32_t pmAct = sheng_bat_sleep_sync_pm(&self->sleepState, &self->bm, &self->chargeThermal,
                                                        nowMs, self->bypassClearState(), &cancelledGen);
+        /* I3-A & I3-B: cancel any queued packets from prior sleep generations (including sleep->wake->sleep),
+         * and clear bm in-flight ONLY if the specifically active request id was cancelled. */
+        if (cancelledGen != 0u && self->channel) {
+            const uint64_t keepTag = self->sleepState.sleeping ? self->sleepState.applied_gen : 0u;
+            int curCancelled = 0;
+            sheng_adsp_cancel_other_tags(self->channel, keepTag, self->inFlightReqId, &curCancelled);
+            if (curCancelled) {
+                self->inFlightReqId = 0u;
+                sheng_battmgr_send_failed(&self->bm);
+            }
+        }
+        self->logTerminalSleepIfNeeded();
         if (pmAct & SHENG_BAT_SLEEP_ACT_ENTERED_SLEEP) {
             self->systemSleeping = true;
             self->updateChargeThermalTimer(false);
             self->lastCtMs = 0;
-            if (self->wasUp && self->chargeThermalEnabled) {
-                self->lastCtLevel = 0;
-                self->lastCtFccMa = SHENG_CT_FCC_DEFAULT_UA / 1000u;
-                self->recordChargeThermalStats();
-                if (self->auth.pending || sheng_battmgr_busy(&self->bm))
-                    self->request->setTimeoutMS(sheng_bat_sleep_request_timeout_ms(&self->sleepState, nowMs, kRequestMs));
+            if (self->wasUp) {
+                /* I8-C: revoke any pending automatic bypass enable BEFORE the first sleep pump()! */
+                self->syncChargeLimit();
+                if (self->chargeThermalEnabled) {
+                    self->lastCtLevel = 0;
+                    self->lastCtFccMa = SHENG_CT_FCC_DEFAULT_UA / 1000u;
+                    self->recordChargeThermalStats();
+                }
+                /* I6-A + M1: shorten in-flight request for both chargeThermalEnabled and bypass-only
+                 * without ever extending an existing shorter original deadline. */
+                if ((self->chargeThermalEnabled || self->sleepState.bypass_needed) &&
+                    (self->auth.pending || sheng_battmgr_busy(&self->bm))) {
+                    self->request->setTimeoutMS(sheng_bat_sleep_shorten_timeout_ms(
+                        &self->sleepState, nowMs, self->requestOrigDeadlineMs, kRequestMs));
+                }
                 self->pump();
             }
             self->evaluateSleepState();
         } else if (pmAct & SHENG_BAT_SLEEP_ACT_WOKE) {
-            if (cancelledGen != 0u && self->channel &&
-                sheng_adsp_cancel_tag(self->channel, cancelledGen) > 0)
-                sheng_battmgr_send_failed(&self->bm);
             self->systemSleeping = false;
             self->lastCtMs = 0;
-            /* Restore shortened request deadline if a pre-sleep normal request is still in flight. */
-            if ((self->auth.pending || sheng_battmgr_busy(&self->bm)) && self->requestOrigDeadlineMs > nowMs) {
-                const uint64_t rem = self->requestOrigDeadlineMs - nowMs;
-                self->request->setTimeoutMS(rem > kRequestMs ? kRequestMs : (uint32_t)rem);
+            /* M1: restore shortened request deadline; if original deadline already passed, fire immediately! */
+            if ((self->auth.pending || sheng_battmgr_busy(&self->bm)) && self->requestOrigDeadlineMs != 0u) {
+                if (self->requestOrigDeadlineMs <= nowMs) {
+                    self->request->setTimeoutMS(1);
+                } else {
+                    const uint64_t rem = self->requestOrigDeadlineMs - nowMs;
+                    self->request->setTimeoutMS(rem > kRequestMs ? kRequestMs : (uint32_t)rem);
+                }
             }
             if (self->wasUp) {
                 if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
@@ -1037,6 +1126,7 @@ class ShengBattery : public IOPMPowerSource {
             if (qcom_ucsi_start && self->ucsiDelayMs) {self->ucsiPending = true; self->ucsiTimer->setTimeoutMS(self->ucsiDelayMs);}
             else if (qcom_ucsi_start) self->ucsiSend(qcom_ucsi_start(self->ucsiOut));
             sheng_bat_sleep_on_channel_up(&self->sleepState, &self->bm, chargeNowMs());
+            self->logTerminalSleepIfNeeded();
             sheng_battmgr_refresh(&self->bm, 1);
             self->pump();
             self->refresh->setTimeoutMS(kRefreshMs);
@@ -1099,7 +1189,8 @@ class ShengBattery : public IOPMPowerSource {
             const bool tempReply = self->bm.in_flight && self->bm.cursor == BmTemperature;
             const int result = sheng_battmgr_receive(&self->bm, data, length);
             if (tempReply && (result == BmAnswer || result == BmCycleDone) && ((self->bm.valid >> BmTemperature) & 1u) &&
-                self->sleepState.wake_fresh_temp_needed) {
+                self->sleepState.wake_fresh_temp_needed &&
+                self->inFlightTempWakeGen == self->sleepState.wake_temp_req_gen) {
                 self->sleepState.wake_fresh_temp_needed = 0u;
                 if (self->chargeThermalEnabled && self->lastExternal == 1 && !self->systemSleeping &&
                     sheng_bat_sleep_allows_normal_thermal(&self->sleepState)) {
@@ -1114,7 +1205,7 @@ class ShengBattery : public IOPMPowerSource {
                     self->authTimer->cancelTimeout();
                 }
             }
-            if (result == BmAnswer || result == BmCycleDone) self->request->cancelTimeout();
+            if (result == BmAnswer || result == BmCycleDone) { self->inFlightReqId = 0u; self->request->cancelTimeout(); }
             self->handle(result);
         }
     }
@@ -1124,6 +1215,7 @@ class ShengBattery : public IOPMPowerSource {
         if (self->auth.pending) {
             sheng_charge_auth_timeout(&self->auth, chargeNowMs()); self->handle(BmAnswer); return;
         }
+        self->inFlightReqId = 0u;
         const uint32_t before = self->bm.cycles_done;
         sheng_battmgr_timeout(&self->bm);
         self->handle(self->bm.cycles_done != before ? BmCycleDone : BmAnswer);
