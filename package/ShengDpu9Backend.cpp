@@ -233,6 +233,7 @@ struct Dpu9State {
 
     bool started = false;
     bool blanked = false;
+    bool blankPendingClear = false;
     bool hasLayout = false;
     bool ubwcReady = false;
     uint32_t ubwcPipeMask = 0u;
@@ -585,27 +586,57 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     // Record counters on every start/present/latch so BootLog always reflects live state.
     st->started = true;
     st->blanked = false;
+    st->blankPendingClear = false;
     st->hasLayout = false;
     st->pendingFlushMask = 0u;
     syncUbwcDiag();
     return true;
 }
 
+static bool flushLatched(const Dpu9State &st) {
+    if (!st.pendingFlushMask || !st.io.rdMdp) return true;
+    const uint32_t pending = st.io.rdMdp(st.io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush);
+    return (pending & st.pendingFlushMask) == 0u;
+}
+
+static void retireClearedSlots(Dpu9State &st) {
+    const bool hadLive = st.waitCoord.clearAllSlots();
+    st.liveKeyCount = 0u;
+    st.stagedKeyCount = 0u;
+    st.hasStagedKeys = false;
+    st.blankPendingClear = false;
+    st.pendingFlushMask = 0u;
+    if (hadLive) {
+        (void)st.waitCoord.scanoutReleased(true);
+        if (&native_dpu_scanout_released) native_dpu_scanout_released();
+    }
+}
+
 static void dpu9Stop(void *ctx) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st) return;
+    bool stoppedReading = (st->liveKeyCount == 0u && !st->hasStagedKeys && st->pendingFlushMask == 0u);
+    if (!stoppedReading && st->started && st->io.wrMdp && st->io.rdMdp) {
+        if (!st->blanked) {
+            programCtl0Mixers(*st, st->lastPlan, true);
+            st->blanked = true;
+            st->blankPendingClear = true;
+        }
+        // Wait for CTL_FLUSH to confirm hardware has detached mixers and stopped reading
+        // before releasing scanout protection (up to 50 ms in kernel).
+        for (unsigned tries = 0u; tries < 50u; ++tries) {
+            if (flushLatched(*st)) { stoppedReading = true; break; }
+#ifndef SHENG_DPU9_HOST_TEST
+            IOSleep(1);
+#endif
+        }
+    }
     st->started = false;
     st->hasLayout = false;
     st->ubwcReady = false;
     st->ubwcPipeMask = 0u;
-    st->pendingFlushMask = 0u;
-    const bool hadLive = st->waitCoord.clearAllSlots();
-    st->liveKeyCount = 0u;
-    st->stagedKeyCount = 0u;
-    st->hasStagedKeys = false;
-    if (hadLive) {
-        (void)st->waitCoord.scanoutReleased(true);
-        if (&native_dpu_scanout_released) native_dpu_scanout_released();
+    if (stoppedReading) {
+        retireClearedSlots(*st);
     }
 #ifndef SHENG_DPU9_HOST_TEST
     if (st->io.cookie == &gKernelMmio) {
@@ -627,8 +658,45 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || !st->started) return false;
 
+    // Never overwrite an unlatched staged or blank flush: if hardware has already latched it,
+    // promote/retire it first; if CTL_FLUSH is still pending, refuse the new commit so the
+    // previously staged buffer stays protected until hardware latches.
+    if (st->pendingFlushMask != 0u) {
+        if (!flushLatched(*st)) return false;
+        if (st->blankPendingClear) {
+            retireClearedSlots(*st);
+        } else if (st->hasStagedKeys) {
+            for (uint32_t i = 0; i < st->stagedKeyCount; ++i) st->liveKeys[i] = st->stagedKeys[i];
+            st->liveKeyCount = st->stagedKeyCount;
+            (void)st->waitCoord.promoteStagedToLive();
+            st->hasStagedKeys = false;
+            st->pendingFlushMask = 0u;
+            (void)st->waitCoord.scanoutReleased(true);
+            if (&native_dpu_scanout_released) native_dpu_scanout_released();
+        } else {
+            st->pendingFlushMask = 0u;
+        }
+    }
+
     const native_dpu::FetchLayout nextLayout = native_dpu::FetchLayout::fromLayers(layers, layerCount);
     const bool reusePlan = fastFlip && st->hasLayout && !st->blanked && st->lastLayout.matches(nextLayout);
+    sm8550_dpu9::rm::Plan plan{};
+    if (!reusePlan && !validateAndPlan(*st, layers, layerCount, plan)) return false;
+
+    // Publish incoming staged surface keys BEFORE writing CTL_FLUSH / programCtl0Mixers() so
+    // concurrent GPU producers observe the new buffer as busy before hardware can latch or read it.
+    st->stagedKeyCount = 0u;
+    for (uint32_t i = 0; i < layerCount && st->stagedKeyCount < native_dpu::kMaxLayers; ++i) {
+        if (!layers[i].active) continue;
+        st->stagedKeys[st->stagedKeyCount++] = layers[i].surface;
+        const uint64_t key = layers[i].surface.first ? layers[i].surface.first : layers[i].iova;
+        st->waitCoord.setStagedSlot(st->stagedKeyCount - 1u, key);
+    }
+    for (uint32_t i = st->stagedKeyCount; i < native_dpu::kMaxLayers; ++i)
+        st->waitCoord.setStagedSlot(i, 0u);
+    st->hasStagedKeys = true;
+    st->blankPendingClear = false;
+    st->io.barrier(st->io.cookie);
 
     if (reusePlan) {
         uint32_t flushMask = 0u;
@@ -643,8 +711,6 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
         st->pendingFlushMask = flushMask;
         ++st->fastFlips;
     } else {
-        sm8550_dpu9::rm::Plan plan{};
-        if (!validateAndPlan(*st, layers, layerCount, plan)) return false;
         for (unsigned i = 0; i < plan.count; ++i) {
             const auto &a = plan.items[i];
             programPipeFull(*st, a, layers[a.layer]);
@@ -656,19 +722,6 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
         st->blanked = false;
         ++st->fullPrograms;
     }
-
-    // Stage incoming surface keys without retiring currently live scanout keys until
-    // hardware confirms CTL_FLUSH latch in dpu9PollLatched().
-    st->stagedKeyCount = 0u;
-    for (uint32_t i = 0; i < layerCount && st->stagedKeyCount < native_dpu::kMaxLayers; ++i) {
-        if (!layers[i].active) continue;
-        st->stagedKeys[st->stagedKeyCount++] = layers[i].surface;
-        const uint64_t key = layers[i].surface.first ? layers[i].surface.first : layers[i].iova;
-        st->waitCoord.setStagedSlot(st->stagedKeyCount - 1u, key);
-    }
-    for (uint32_t i = st->stagedKeyCount; i < native_dpu::kMaxLayers; ++i)
-        st->waitCoord.setStagedSlot(i, 0u);
-    st->hasStagedKeys = true;
 
     // Observe & W1C clear per-pipe UBWC error status on active pipes.
     for (unsigned i = 0; i < st->lastPlan.count; ++i) {
@@ -698,13 +751,10 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
     if (blankOn) {
         programCtl0Mixers(*st, st->lastPlan, true);
         st->blanked = true;
-        const bool hadLive = st->waitCoord.clearAllSlots();
-        st->liveKeyCount = 0u;
-        st->stagedKeyCount = 0u;
-        st->hasStagedKeys = false;
-        if (hadLive) {
-            (void)st->waitCoord.scanoutReleased(true);
-            if (&native_dpu_scanout_released) native_dpu_scanout_released();
+        st->blankPendingClear = true;
+        // Only clear scanout protection after CTL_FLUSH confirms hardware has detached mixers.
+        if (flushLatched(*st)) {
+            retireClearedSlots(*st);
         }
     } else {
         st->blanked = false;
@@ -716,8 +766,15 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
 static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || !st->started) return false;
-    const uint32_t pending = st->io.rdMdp(st->io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush);
-    if ((pending & st->pendingFlushMask) != 0u) return false;
+    if (!flushLatched(*st)) return false;
+
+    if (st->blankPendingClear) {
+        retireClearedSlots(*st);
+        ++st->latches;
+        if (outConfirmAbs && st->io.nowAbs) *outConfirmAbs = st->io.nowAbs(st->io.cookie);
+        syncUbwcDiag();
+        return true;
+    }
 
     st->pendingFlushMask = 0u;
     if (st->hasStagedKeys) {
