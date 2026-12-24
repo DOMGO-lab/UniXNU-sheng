@@ -72,16 +72,24 @@ static uint64_t gLinkUpMs;
 static uint64_t continuous_ms() { return mock_now_ms; }
 static constexpr uint32_t kScanReq = 10, kScanTypeCached = 3;
 static bool gPower = true, gHwPowerOn = true, gLinkSuppressed, gAssocModern, gJoinPending;
-static volatile uint32_t gPowerSubmitLock, gSuppLock, gLinkSuppressedGen, gScanGen;
+static volatile uint32_t gPowerSubmitLock, gSuppLock, gLinkSuppressedGen, gScanState;
+static inline bool power_enabled() { return __atomic_load_n(&gPower, __ATOMIC_ACQUIRE); }
 static inline void power_lock() { while (__atomic_exchange_n(&gPowerSubmitLock, 1u, __ATOMIC_ACQUIRE) != 0u) {} }
 static inline void power_unlock() { __atomic_store_n(&gPowerSubmitLock, 0u, __ATOMIC_RELEASE); }
 static inline void supp_lock() { while (__atomic_exchange_n(&gSuppLock, 1u, __ATOMIC_ACQUIRE) != 0u) {} }
 static inline void supp_unlock() { __atomic_store_n(&gSuppLock, 0u, __ATOMIC_RELEASE); }
+static inline bool scan_active() { return (__atomic_load_n(&gScanState, __ATOMIC_ACQUIRE) & 1u) != 0u; }
+static inline void scan_mark_start() {
+    uint32_t cur = __atomic_load_n(&gScanState, __ATOMIC_ACQUIRE);
+    while (!__atomic_compare_exchange_n(&gScanState, &cur, (cur + 2u) | 1u, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+}
+static inline void scan_mark_done() { __atomic_fetch_and(&gScanState, ~1u, __ATOMIC_ACQ_REL); }
 static uint64_t gLinkSuppressedMs;
 static constexpr uint64_t kLinkSuppressedMaxMs = 10000;
-static bool sleep_held, sleeping_now, recover_fail;
+static bool sleep_held, sleeping_now, sleep_target_now, recover_fail;
 static bool sleep_radio_held() { return sleep_held; }
 static bool system_sleeping() { return sleeping_now; }
+static bool platform_sleep_active() { return system_sleeping() || sleep_target_now; }
 static int sleep_recoveries;
 static bool sleep_radio_recover() {
     if (!sleep_held) return true;
@@ -112,7 +120,7 @@ static int power_calls, last_power;
 static void nw_wifi_power_mock(int enabled) { power_calls++; last_power = enabled; }
 static void (*sheng_wifi_awdl_radio_power)(int) = nullptr;
 static void sheng_wifi_wake() {}
-static unsigned gScanning, gScanCursor, gResultsShown, scan_calls;
+static unsigned gScanCursor, gResultsShown, scan_calls;
 static int scan_error;
 static void *gCachedScan;
 static constexpr int kMillisecondScale = 1;
@@ -191,7 +199,7 @@ static uint8_t wire[656];
 static void put32(unsigned offset, uint32_t value) { memcpy(wire + offset, &value, 4); }
 static apple80211req fixture(unsigned length, unsigned key_length, unsigned cipher) {
     memset(wire, 0, sizeof wire); calls = 0; copy_fault = false; connect_error = 0;
-    gUserJoin = false; gKeyed = false; gPower = true; gLinkSuppressed = false; gJoinPending = false;
+    gUserJoin = false; gKeyed = false; gPower = true; gHwPowerOn = true; gLinkSuppressed = false; gJoinPending = false;
     physical = {}; physical.state = NW_STA_IDLE; sent.clear(); disconnects = 0; if_flags = 0;
     disconnect_queued = hold_disconnect = false; sleep_ms = 0;
     // Fixed offsets from the legacy wire contract and 24A446 IO80211 disassembly.
@@ -323,8 +331,8 @@ int main() {
     assert(power_get(rr) == 0 && radio[2] == 0);
     physical.state = NW_STA_IDLE; assert(power_get(rr) == 0 && radio[2] == 1);
     uint8_t scan_wire[128]{}; apple80211req sr = {sizeof scan_wire, reinterpret_cast<user_addr_t>(scan_wire)};
-    scan_error = -1; assert(scan(sr) == ENETDOWN && scan_calls == 1 && !gScanning);
-    scan_error = 0; assert(scan(sr) == 0 && scan_calls == 2 && gScanning);
+    scan_error = -1; assert(scan(sr) == ENETDOWN && scan_calls == 1 && !scan_active());
+    scan_error = 0; assert(scan(sr) == 0 && scan_calls == 2 && scan_active());
     gPower = false; assert(scan(sr) == ENETDOWN && scan_calls == 2);
     gPower = true; gLinkSuppressed = false; gAssocModern = true; physical.state = NW_STA_IDLE;
     sent.clear(); on_connect_done(NW_RES_OK);
@@ -403,18 +411,18 @@ int main() {
         ps4 = 0; assert(powersave_set(pss4) == 0 && powersave_get(psq) == 0 && psq.req_val == 0);
         assert(power_calls == pcalls0 && disconnects == disc0);
         // Joined background scan is served from cache for 60 s under PS (1/2) or LPM, but NOT throttled to 60 s under MAX_THROUGHPUT (7).
-        gPower = true; gLinkSuppressed = false; physical.state = NW_STA_UP; gScanning = 0;
+        gPower = true; gLinkSuppressed = false; physical.state = NW_STA_UP; scan_mark_done();
         mock_bss_count = 3; mock_now_ms = 200000; gLinkUpMs = 100000; gLastPsScanMs = 175000;
         sheng_power_mode = SHENG_PM_LOW_POWER;
         const unsigned sc0 = scan_calls;
         assert(scan(sr) == 0 && scan_calls == sc0);   // 25 s < 60 s -> throttled to cache
-        sheng_power_mode = SHENG_PM_AUTO; gPowerSaveMode = 7; gScanning = 0;
+        sheng_power_mode = SHENG_PM_AUTO; gPowerSaveMode = 7; scan_mark_done();
         memset(&gAir, 0, sizeof gAir);
         assert(scan(sr) == 0 && scan_calls == sc0 + 1); // mode 7 (max throughput) scans on air and updates gLastPsScanMs = 200000
-        mock_now_ms = 240000; gScanning = 0; gPowerSaveMode = 0; sheng_power_mode = SHENG_PM_LOW_POWER;
+        mock_now_ms = 240000; scan_mark_done(); gPowerSaveMode = 0; sheng_power_mode = SHENG_PM_LOW_POWER;
         memset(&gAir, 0, sizeof gAir);
         assert(scan(sr) == 0 && scan_calls == sc0 + 1); // 40 s < 60 s under LPM -> throttled to cache
-        mock_now_ms = 265000; gScanning = 0;
+        mock_now_ms = 265000; scan_mark_done();
         memset(&gAir, 0, sizeof gAir);
         assert(scan(sr) == 0 && scan_calls == sc0 + 2); // 65 s >= 60 s -> on-air scan allowed
         mock_bss_count = 0; sheng_power_mode = SHENG_PM_AUTO;
@@ -472,13 +480,47 @@ int main() {
         assert(power(prq) == EIO);
         assert(power_calls == 0 && sleep_held && !gHwPowerOn);
     }
-    // Regression 3: suppression_expired() boundary at 9999 ms, 10000 ms, and concurrent newer timestamp (since > now, no underflow).
-    recover_fail = false; sleep_held = false; gHwPowerOn = true;
-    gLinkSuppressed = true; gLinkSuppressedMs = 50000;
-    mock_now_ms = 59999; assert(!suppression_expired());
-    mock_now_ms = 60000; assert(suppression_expired());
-    mock_now_ms = 49999; assert(!suppression_expired());
-    gLinkSuppressed = false;
+    // Regression 3: suppression_expired_at() boundary at 9999 ms, 10000 ms, and concurrent newer timestamp (since > now, no underflow).
+    recover_fail = false; sleep_held = false; sleeping_now = false; sleep_target_now = false; gHwPowerOn = true;
+    mock_now_ms = 59999; assert(!suppression_expired_at(50000));
+    mock_now_ms = 60000; assert(suppression_expired_at(50000));
+    mock_now_ms = 49999; assert(!suppression_expired_at(50000));
+    // Regression 4: user kPower(1) during platform sleep (even with sleep_held=false) must NOT power hardware on.
+    gPower = false; gHwPowerOn = false; sleep_held = false; sleeping_now = true; sleep_target_now = true;
+    power_calls = 0;
+    {
+        uint32_t in[6] = {0, 0, 1, 0, 0, 0};
+        apple80211req prq = {sizeof in, reinterpret_cast<user_addr_t>(in)};
+        assert(power(prq) == 0);
+        assert(gPower && !gHwPowerOn && power_calls == 0);
+    }
+    // Regression 5: kPower(1) when gHwPowerOn is already true must be idempotent (never wipe an active join).
+    sleeping_now = false; sleep_target_now = false; gPower = true; gHwPowerOn = true; physical.state = NW_STA_IDLE;
+    power_calls = 0;
+    {
+        uint32_t in[6] = {0, 0, 1, 0, 0, 0};
+        apple80211req prq = {sizeof in, reinterpret_cast<user_addr_t>(in)};
+        assert(power(prq) == 0);
+        assert(power_calls == 0);
+    }
+    // Regression 6: kAssociate while platform_sleep_active() or sleep_held must return ENETDOWN without queueing join.
+    calls = 0; sleeping_now = false; sleep_target_now = true; gPower = true; gHwPowerOn = true;
+    {
+        apple80211req arq = fixture(656, 0, 0);
+        assert(associate(arq) == ENETDOWN && calls == 0);
+    }
+    sleep_target_now = false; sleep_held = true;
+    {
+        apple80211req arq = fixture(656, 0, 0);
+        assert(associate(arq) == ENETDOWN && calls == 0);
+    }
+    sleep_held = false;
+    // Regression 7: clear_suppression_gen() must NOT clear a newer generation's suppression.
+    uint32_t gen1 = disconnect_user();
+    uint32_t gen2 = disconnect_user();
+    assert(gen2 > gen1 && suppression_active());
+    assert(!clear_suppression_gen(gen1) && suppression_active());
+    assert(clear_suppression_gen(gen2) && !suppression_active());
         puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise and Apple80211 status IOCTLs");
 }
 '''

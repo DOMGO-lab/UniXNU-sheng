@@ -1151,7 +1151,7 @@ extern "C" int sheng_wifi_aspm_control(int set, int value) {
     if (!set) return (int)__atomic_load_n(&gAspmEnabled, __ATOMIC_ACQUIRE);
     if (value < 0 || value > 1) return -2;
     IOLockLock(gAspmLock);
-    const int rc = applyWifiAspmLocked(value != 0);
+    const int rc = __atomic_load_n(&gAspmReady, __ATOMIC_ACQUIRE) ? applyWifiAspmLocked(value != 0) : -1;
     IOLockUnlock(gAspmLock);
     return rc;
 }
@@ -1314,10 +1314,13 @@ extern "C" int sheng_wifi_link_l2(int enter) {
                                            SHENG_PCIE_CFG_SAVE_MAX);
         if (!s.pmCap || !s.count) {unpark(); return -4;}
         s.aspmWasOn = (__atomic_load_n(&gAspmEnabled, __ATOMIC_ACQUIRE) != 0u);
-        if (s.aspmWasOn && gAspmLock) {
+        if (gAspmLock) {
             IOLockLock(gAspmLock);
-            (void)applyWifiAspmLocked(false);
+            __atomic_store_n(&gAspmReady, 0u, __ATOMIC_RELEASE);
+            if (s.aspmWasOn) (void)applyWifiAspmLocked(false);
             IOLockUnlock(gAspmLock);
+        } else {
+            __atomic_store_n(&gAspmReady, 0u, __ATOMIC_RELEASE);
         }
         for (unsigned i = 0; i < s.count; ++i) s.saved[i] = gCfg[s.offsets[i] / 4];
         // cnss_pci_suspend_bus: clear Bus Master + Memory Space after saving config and before D3hot / PME_Turn_Off.
@@ -1430,10 +1433,13 @@ extern "C" int sheng_wifi_link_l2(int enter) {
         gCfg[s.offsets[i] / 4] = v;
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    if (s.aspmWasOn && gAspmLock) {
+    if (gAspmLock) {
         IOLockLock(gAspmLock);
-        (void)applyWifiAspmLocked(true);
+        if (s.aspmWasOn) (void)applyWifiAspmLocked(true);
+        __atomic_store_n(&gAspmReady, 1u, __ATOMIC_RELEASE);
         IOLockUnlock(gAspmLock);
+    } else {
+        __atomic_store_n(&gAspmReady, 1u, __ATOMIC_RELEASE);
     }
     s.down = false;
     s.stats[4] = s.stats[4] + 1;
