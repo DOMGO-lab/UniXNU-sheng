@@ -206,7 +206,8 @@ void sampleAuditLocked(StandbyState *st) {
     a.esc[0] = rd32(cc, SHENG_DISP_CC_ESC0_CBCR);
     a.esc[1] = rd32(cc, SHENG_DISP_CC_ESC1_CBCR);
     const bool mmioOk = sheng_disp_mmio_clocks_ready(a.mdss_gdsc, a.ahb) != 0;
-    a.mmio_ready = mmioOk ? 1u : 0u;
+    const bool dpuMmioOk = sheng_disp_dpu_mmio_hw_ready(a.mdss_gdsc, a.ahb, a.mdp) != 0;
+    a.mmio_ready = dpuMmioOk ? 1u : 0u;
     // Never touch MDP or DSI registers while Stage 1D has gated branch clocks or during active transitions.
     const bool blocksClocked = mmioOk && !st->clocksGated &&
                                st->state != SHENG_DISP_STATE_SLEEPING &&
@@ -407,13 +408,16 @@ bool gateDispCcClocks(StandbyState *st) {
         if (!off) {
             ++st->audit.clk_fail;
             st->audit.last_err = -(int32_t)(0x300 + idx);
-            // Roll back already-gated branches immediately in reverse order.
+            // Roll back already-gated branches immediately in reverse order and verify each branch resumed.
+            bool rollbackOk = true;
             for (int r = (int)idx; r >= 0; --r) {
                 if ((st->savedCbcrMask & (1u << (unsigned)r)) == 0u) continue;
                 const uint32_t rreg = sheng_disp_cc_gate_reg((unsigned)r);
                 wr32(cc, rreg, rd32(cc, rreg) | SHENG_DISP_CC_CBCR_ENABLE);
                 for (unsigned p = 0; p < 500 && (rd32(cc, rreg) & SHENG_DISP_CC_CBCR_CLK_OFF); ++p) IODelay(20);
+                if (rd32(cc, rreg) & SHENG_DISP_CC_CBCR_CLK_OFF) rollbackOk = false;
             }
+            st->clocksGated = !rollbackOk;
             return false;
         }
         ++gatedCount;
@@ -661,8 +665,9 @@ bool executeExitStandby(StandbyState *st, bool finalRestore) {
     bool ok = true;
 
     // 1. Stage 1D wake: ungate DISP_CC branch clocks in reverse order if gated.
+    //    If ungating fails, stop immediately before touching DSI or MDP INTF registers.
     if (!ungateDispCcClocks(st)) {
-        ok = false;
+        return false;
     }
 
     // 2. Restore DSI clock/DMA/lane config and enable LP command mode (VID_MODE_EN=0).
@@ -839,15 +844,15 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                    action == SHENG_DISP_ACTION_ABORT_TO_AWAKE) {
             const bool ok = executeExitStandby(st, actionFinalRestore);
             IOLockLock(st->lock);
-            const struct sheng_disp_exit_result er = sheng_disp_standby_after_exit(
-                action, ok ? 1 : 0, sheng_panel_power_needs_init(), st->audit.consec_timeouts);
+            const struct sheng_disp_exit_result er = sheng_disp_standby_after_exit_ex(
+                action, ok ? 1 : 0, sheng_panel_power_needs_init(), st->clocksGated ? 1 : 0, st->audit.consec_timeouts);
             st->audit.consec_timeouts = er.next_consec_timeouts;
             st->state = er.next_state;
             if (er.clear_wait_needed) {
                 __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
             }
             sampleAuditLocked(st);
-            syncMmioReadyLocked(st, !er.need_retry && st->audit.mmio_ready != 0u);
+            syncMmioReadyLocked(st, ok && !er.need_retry && st->audit.mmio_ready != 0u);
             st->cachedRow = st->audit;
             if (!er.need_retry) {
                 thread_wakeup(reinterpret_cast<event_t>(&st->awakeEvent));
@@ -881,6 +886,10 @@ bool standbyWaitAwakeSlow() {
     st->wantOff = false;
     st->offRequestedAt = 0;
     if (plan == SHENG_DISP_WAIT_PROCEED) {
+        if (st->clocksGated) {
+            IOLockUnlock(st->lock);
+            return false;
+        }
         __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
         IOLockUnlock(st->lock);
         return true;
@@ -948,6 +957,7 @@ extern "C" void sheng_display_standby_probe(void) {
     st->audit.stage = 1;
     IOLockLock(st->lock);
     sampleAuditLocked(st);
+    syncMmioReadyLocked(st, st->audit.mmio_ready != 0u);
     st->cachedRow = st->audit;
     st->active = true;
     IOLockUnlock(st->lock);
@@ -1009,13 +1019,20 @@ extern "C" int sheng_display_standby_control(int set, int value) {
     if (value < static_cast<int>(SHENG_DISP_MODE_SOFT)) {
         st->wantOff = false;
         st->offRequestedAt = 0;
-        if (st->state == SHENG_DISP_STATE_AWAKE && !st->inSystemSleep) {
+        if (st->state == SHENG_DISP_STATE_AWAKE && !st->inSystemSleep && !st->clocksGated) {
             __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
         }
+        sampleAuditLocked(st);
+        syncMmioReadyLocked(st, st->audit.mmio_ready != 0u);
     } else if (st->state == SHENG_DISP_STATE_FAULTED) {
         // Explicit root sysctl write resets faulted state for a fresh test.
         st->audit.consec_timeouts = 0u;
         st->state = SHENG_DISP_STATE_AWAKE;
+        if (!st->inSystemSleep && !st->clocksGated) {
+            __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
+        }
+        sampleAuditLocked(st);
+        syncMmioReadyLocked(st, st->audit.mmio_ready != 0u);
     }
     thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     IOLockUnlock(st->lock);
@@ -1101,12 +1118,13 @@ extern "C" void sheng_display_standby_wake_async(void) {
     if (!st || !st->lock || !st->workerStarted) return;
     IOLockLock(st->lock);
     st->inSystemSleep = false;
-    if (st->state == SHENG_DISP_STATE_AWAKE && !st->wantOff) {
+    if ((st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED) &&
+        !st->wantOff && !st->clocksGated) {
         __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
     } else if (st->state != SHENG_DISP_STATE_AWAKE) {
         thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     }
-    if (st->state == SHENG_DISP_STATE_AWAKE && !st->clocksGated) {
+    if ((st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED) && !st->clocksGated) {
         sampleAuditLocked(st);
         syncMmioReadyLocked(st, st->audit.mmio_ready != 0u);
     }

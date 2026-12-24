@@ -277,16 +277,20 @@ static void test_panel_init_recovery_and_late_frame_interleavings(void)
     CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_CLKGATE, SHENG_DISP_STATE_FAULTED, 1) == SHENG_DISP_WAIT_PROCEED);
 }
 
-int main(void)
+static void test_mmio_ready_and_ungate_failure_contract(void)
 {
-    test_ktz8866_bl_en();
-    test_dsi_6g_offsets_and_dcs_packing();
-    test_disp_cc_order_and_clock_guard();
-    test_standby_fsm_and_formatter();
-    test_vblank_constants();
-    test_panel_init_recovery_and_late_frame_interleavings();
-    printf("display_standby_host: %u checks PASS\n", g_checks);
-        /* sheng_disp_mmio_ready_state() contract: false during sleep, entering, asleep, exiting, gated clocks, or bad audit */
+    const uint32_t gdsc_on = SHENG_DISP_CC_GDSC_PWR_ON;
+    const uint32_t clk_on = SHENG_DISP_CC_CBCR_ENABLE;
+    const uint32_t clk_off = SHENG_DISP_CC_CBCR_CLK_OFF;
+
+    /* Blocker 1: DPU MMIO hardware readiness requires GDSC + AHB + MDP CBCR */
+    CHECK(sheng_disp_dpu_mmio_hw_ready(gdsc_on, clk_on, clk_on) == 1);
+    CHECK(sheng_disp_dpu_mmio_hw_ready(0u, clk_on, clk_on) == 0);
+    CHECK(sheng_disp_dpu_mmio_hw_ready(gdsc_on, clk_off, clk_on) == 0);
+    CHECK(sheng_disp_dpu_mmio_hw_ready(gdsc_on, clk_on, clk_off) == 0);
+    CHECK(sheng_disp_dpu_mmio_hw_ready(gdsc_on, clk_on, 0u) == 0);
+
+    /* Basic state combinations */
     CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_AWAKE, 0, 0, 1u) == 1);
     CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_FAULTED, 0, 0, 1u) == 1);
     CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_AWAKE, 1, 0, 1u) == 0);
@@ -297,5 +301,59 @@ int main(void)
     CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_WAKING, 0, 0, 1u) == 0);
     CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_ASLEEP, 0, 1, 1u) == 0);
     CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_WAKING, 0, 1, 1u) == 0);
+
+    /* Blocker 2: ungate failure (clocks_gated=1, panel_needs_init=0) must retry and NEVER clear wait_needed */
+    struct sheng_disp_exit_result er = sheng_disp_standby_after_exit_ex(
+        SHENG_DISP_ACTION_EXIT_CLKGATE, 0, 0, 1, 0u);
+    CHECK(er.next_state == SHENG_DISP_STATE_ASLEEP);
+    CHECK(er.need_retry == 1);
+    CHECK(er.clear_wait_needed == 0);
+    CHECK(sheng_disp_mmio_ready_state(er.next_state, 0, 1, 1u) == 0);
+
+    /* Exhausted ungate retries enter FAULTED but still keep clear_wait_needed=0 and mmio_ready=0 */
+    er = sheng_disp_standby_after_exit_ex(
+        SHENG_DISP_ACTION_EXIT_CLKGATE, 0, 0, 1, SHENG_DISP_STANDBY_MAX_TIMEOUTS - 1u);
+    CHECK(er.next_state == SHENG_DISP_STATE_FAULTED);
+    CHECK(er.clear_wait_needed == 0);
+    CHECK(sheng_disp_mmio_ready_state(er.next_state, 0, 1, 1u) == 0);
+
+    /* Full AWAKE -> SLEEPING -> ASLEEP -> async wake window -> WAKING -> AWAKE sequence */
+    uint32_t st = SHENG_DISP_STATE_AWAKE;
+    CHECK(sheng_disp_mmio_ready_state(st, 0, 0, 1u) == 1);
+    struct sheng_disp_standby_decision d = sheng_disp_standby_plan(SHENG_DISP_MODE_CLKGATE, st, 0, 1, 0u);
+    CHECK(d.action == SHENG_DISP_ACTION_ENTER_CLKGATE);
+    st = d.next_state;
+    CHECK(sheng_disp_mmio_ready_state(st, 1, 0, 1u) == 0);
+    st = SHENG_DISP_STATE_ASLEEP;
+    CHECK(sheng_disp_mmio_ready_state(st, 1, 1, 0u) == 0);
+    /* Async wake window: in_system_sleep cleared to 0, but worker has not yet restored clocks */
+    CHECK(sheng_disp_mmio_ready_state(st, 0, 1, 0u) == 0);
+    d = sheng_disp_standby_plan(SHENG_DISP_MODE_CLKGATE, st, 0, 0, 0u);
+    CHECK(d.action == SHENG_DISP_ACTION_EXIT_CLKGATE && d.next_state == SHENG_DISP_STATE_WAKING);
+    st = d.next_state;
+    CHECK(sheng_disp_mmio_ready_state(st, 0, 1, 0u) == 0);
+    /* Partial wake failure (ok=0, clocks ungated) must NOT publish mmio_ready=1 */
+    er = sheng_disp_standby_after_exit_ex(d.action, 0, 0, 0, 0u);
+    CHECK(sheng_disp_mmio_ready_state(er.next_state, 0, 0, 0u) == 0);
+    /* Full clean wake restores AWAKE + mmio_ready=1 */
+    er = sheng_disp_standby_after_exit_ex(d.action, 1, 0, 0, 0u);
+    CHECK(er.next_state == SHENG_DISP_STATE_AWAKE && er.clear_wait_needed == 1);
+    CHECK(sheng_disp_mmio_ready_state(er.next_state, 0, 0, 1u) == 1);
+
+    /* Important 4: FAULTED during sleep recovers mmio_ready=1 once sleep clears if clocks are healthy */
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_FAULTED, 1, 0, 1u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_FAULTED, 0, 0, 1u) == 1);
+}
+
+int main(void)
+{
+    test_ktz8866_bl_en();
+    test_dsi_6g_offsets_and_dcs_packing();
+    test_disp_cc_order_and_clock_guard();
+    test_standby_fsm_and_formatter();
+    test_vblank_constants();
+    test_panel_init_recovery_and_late_frame_interleavings();
+    test_mmio_ready_and_ungate_failure_contract();
+    printf("display_standby_host: %u checks PASS\n", g_checks);
     return 0;
 }

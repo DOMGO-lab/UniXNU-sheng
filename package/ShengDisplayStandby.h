@@ -232,6 +232,13 @@ static inline int sheng_disp_cbcr_is_running(uint32_t cbcr)
            ((cbcr & SHENG_DISP_CC_CBCR_CLK_OFF) == 0u);
 }
 
+// Full DPU/MDP MMIO hardware readiness: MDSS_GDSC powered, AHB active, and MDP core CBCR running.
+static inline int sheng_disp_dpu_mmio_hw_ready(uint32_t mdss_gdsc, uint32_t ahb_cbcr, uint32_t mdp_cbcr)
+{
+    return sheng_disp_mmio_clocks_ready(mdss_gdsc, ahb_cbcr) &&
+           sheng_disp_cbcr_is_running(mdp_cbcr);
+}
+
 // Stage 1D CBCR gating order (leaf pixel/byte/esc clocks first, MDP core last; never AHB or GDSC).
 // Ungating on wake runs in exact reverse order.
 // Note: live cd88cc Stage 1B showed mdp_lut=0x0 at boot; saved_cbcr_mask automatically skips
@@ -381,6 +388,22 @@ static inline struct sheng_disp_exit_result sheng_disp_standby_after_exit(
         return r;
     }
     r.next_state = SHENG_DISP_STATE_AWAKE;
+    return r;
+}
+
+static inline struct sheng_disp_exit_result sheng_disp_standby_after_exit_ex(
+    uint32_t action,
+    int ok,
+    int panel_needs_init,
+    int clocks_gated,
+    uint32_t consec_timeouts)
+{
+    struct sheng_disp_exit_result r = sheng_disp_standby_after_exit(
+        action, (ok && !clocks_gated) ? 1 : 0, (panel_needs_init || clocks_gated) ? 1 : 0, consec_timeouts);
+    if (clocks_gated) {
+        /* Never clear wait_needed while DISP_CC clocks remain gated so wait_awake() and mmio_ready() stay consistent. */
+        r.clear_wait_needed = 0;
+    }
     return r;
 }
 

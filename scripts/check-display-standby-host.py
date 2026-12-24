@@ -95,7 +95,7 @@ exit_body = standby_src[exit_start:exit_end]
 for marker in ('sheng_panel_power_needs_init()', 'if (!panelInitFailed) {', 'else if (!finalRestore)'):
     if marker not in exit_body:
         raise SystemExit(f'FAIL: executeExitStandby() missing panel-init failure guard {marker!r}')
-if 'sheng_disp_standby_after_exit(' not in standby_src:
+if 'sheng_disp_standby_after_exit_ex(' not in standby_src:
     raise SystemExit('FAIL: standbyWorkerThread() must use sheng_disp_standby_after_exit() for wake failure recovery')
 
 # standbyWaitAwakeSlow() must NEVER clear st->inSystemSleep (a late lockscreen frame must skip DPU MMIO, not cancel sleep),
@@ -151,3 +151,14 @@ for marker in ("'ShengDisplayStandby'", "'ShengDisplayStandby.cpp'", "'ShengDisp
         raise SystemExit(f'FAIL: build-gop-legacy-display-27.py missing {marker}')
 
 print('PASS: display standby and KTZ8866 BL_EN host tests')
+
+
+# R6 wiring checks for sheng_display_standby_mmio_ready() and hardware safety
+cpp_src = (ROOT / 'package/ShengDisplayStandby.cpp').read_text()
+mmio_fn = cpp_src[cpp_src.index('extern "C" bool sheng_display_standby_mmio_ready(void)'):cpp_src.index('extern "C" void sheng_display_standby_sleep_quiesce(void)')]
+assert 'IOLockLock' not in mmio_fn and 'IOSleep' not in mmio_fn and 'wantOff' not in mmio_fn, 'mmio_ready must be lock-free and side-effect-free'
+assert 'sheng_disp_dpu_mmio_hw_ready(' in cpp_src, 'sampleAuditLocked must include MDP CBCR in mmio_ready'
+assert 'if (!ungateDispCcClocks(st)) {\n        return false;' in cpp_src, 'executeExitStandby must stop on ungate failure'
+assert 'sheng_disp_standby_after_exit_ex(' in cpp_src, 'workerMain must use sheng_disp_standby_after_exit_ex with clocksGated'
+assert 'syncMmioReadyLocked(st, ok && !er.need_retry && st->audit.mmio_ready != 0u);' in cpp_src, 'workerMain must require ok to publish mmio_ready'
+print('PASS: ShengDisplayStandby R6 mmio_ready wiring invariants')
