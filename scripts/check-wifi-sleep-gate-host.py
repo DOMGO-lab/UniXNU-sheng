@@ -32,11 +32,11 @@ for marker in ('ShengWifiSleepGate.h', 'sheng_wifi_sleep_gate_request(&gSleepGat
     if marker not in net:
         fail(f'WifiNet.cpp missing {marker!r}')
 leave = net[net.rindex('void sleep_radio_leave() {'):net.rindex('void sleep_radio_request(')]
-for marker in ('clear_suppression_gen(gSleepSuppressedGen)', 'post_event(kEvPowerChanged, nullptr, 0);', 'wakeEpoch = ++gAssocEpoch;', 'schedule_link_state(wakeEpoch, false, false, false, 0);',
+for marker in ('wakeClearedSup', 'post_event(kEvPowerChanged, nullptr, 0);', 'wakeEpoch = ++gAssocEpoch;', 'schedule_link_state(wakeEpoch, false, false, false, 0);',
                'applying deferred user power-on after wake'):
     if marker not in leave:
         fail(f'the wake must clear the disconnect suppression and post the state again: missing {marker!r}')
-if not leave.rindex('nw_wifi_power(1)') < leave.index('clear_suppression_gen(gSleepSuppressedGen)') < leave.rindex('post_event(kEvPowerChanged, nullptr, 0);'):
+if not leave.rindex('nw_wifi_power(1)') < leave.rindex('gLinkSuppressed = false;') < leave.rindex('post_event(kEvPowerChanged, nullptr, 0);'):
     fail('the wake clears the suppression after the radio is on, then posts the power state')
 # Verify nw_wifi_power(1) runs while power_lock() is held in sleep_radio_leave
 leave_main = leave[leave.rindex('gSleepLink = ShengWifiLinkOn;'):]
@@ -48,10 +48,10 @@ if not enter.index('power_lock();') < enter.index('nw_wifi_power(0);') < enter.r
 if 'teardown still pending after 2000 ms' not in enter:
     fail('sleep_radio_enter must skip M3/L2 if teardown is still pending after 2000 ms')
 power = net[net.index('case kPower: { uint32_t in[6];'):net.index('case kScanReq: case kScanReqMultiple: {')]
-if 'clear_suppression_gen(supGen)' not in power or 'power on clears the disconnect suppression' not in power:
+if 'gLinkSuppressed = false;' not in power or 'power on clears the disconnect suppression' not in power:
     fail('the user switching Wi-Fi on must clear the disconnect suppression')
 scan = net[net.index('case kScanReq: case kScanReqMultiple: {'):net.index('case kAssociate: {')]
-if '&& !expired) return EBUSY;' not in scan:
+if 'if (sExp) {' not in scan or 'return ETIMEDOUT;' not in scan:
     fail('a scan must stop answering EBUSY once the disconnect suppression is older than kLinkSuppressedMaxMs')
 
 for marker in ('sheng_wifi_sleep_gate_try_recover(&gSleepGate)', 'bool sleep_radio_recover()',
@@ -60,7 +60,7 @@ for marker in ('sheng_wifi_sleep_gate_try_recover(&gSleepGate)', 'bool sleep_rad
                'sleep_needs_deferred_power_on()'):
     if marker not in net:
         fail(f'WifiNet.cpp missing rework invariant {marker!r}')
-if scan.index('sleep_radio_recover()') > scan.index('if (suppression_active('):
+if scan.index('sleep_radio_recover()') > scan.index('suppression_active(&sGen, &sSince)'):
     fail('scan recovery must run BEFORE suppression check')
 probe = (PACKAGE / 'WifiProbe.cpp').read_text()
 if 'const int rc = __atomic_load_n(&gAspmReady' not in probe:

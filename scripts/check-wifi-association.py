@@ -589,21 +589,20 @@ int main() {
         physical.state = NW_STA_UP;
         on_connect_done(0);
         assert((if_flags & IFF_RUNNING) != 0);
-        const size_t evBefore = sent.size();
         // Now delayed stalePlan notification finally runs:
         disconnect_user_notify(stalePlan);
         assert((if_flags & IFF_RUNNING) != 0); // MUST NOT overwrite newer association's UP link!
-        int staleAssocDone = 0;
-        for (size_t i = evBefore; i < sent.size(); ++i) {
-            if (sent[i].code == kEvAssocDone) {
-                ++staleAssocDone;
-                assert(sent[i].data.size() >= sizeof(assoc_event27));
+        // With unified FIFO ordering, oldBssid's cancel kEvAssocDone was delivered strictly BEFORE newBssid's success kEvAssocDone!
+        int seenOldIdx = -1, seenNewIdx = -1;
+        for (size_t i = 0; i < sent.size(); ++i) {
+            if (sent[i].code == kEvAssocDone && sent[i].data.size() >= sizeof(assoc_event27)) {
                 assoc_event27 ev{};
                 memcpy(&ev, sent[i].data.data() + (sent[i].data.size() - sizeof ev), sizeof ev);
-                assert(memcmp(ev.join_addr, oldBssid, 6) == 0); // carries old BSSID, not newBssid
+                if (memcmp(ev.join_addr, oldBssid, 6) == 0) seenOldIdx = static_cast<int>(i);
+                if (memcmp(ev.join_addr, newBssid, 6) == 0) seenNewIdx = static_cast<int>(i);
             }
         }
-        assert(staleAssocDone == 1); // old cancelled join still got its completion event
+        assert(seenOldIdx >= 0 && seenNewIdx > seenOldIdx); // old cancelled join delivered in FIFO order before new join
     }
     // Regression 12 (R4 Important 5b): on_connect_done() after disconnect_user_locked() MUST NOT post link UP.
     gPower = true; gHwPowerOn = true; if_flags = 0; disconnect_queued = false; hold_disconnect = false;
@@ -662,7 +661,64 @@ int main() {
         assert(!gJoinPending && gAssocResult == kAssocFailed && !gExternalEap && gAuthUpper == 0);
         connect_error = 0;
     }
-        puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise, R7 assoc-done/disconnect/attempt regressions, and Apple80211 status IOCTLs");
+    // Regression 16 (R8 Imp 1 & 4): fast power-off -> power-on clears suppression atomically under power_lock
+    // AND a stale on_connect_done(0) after power-on MUST NOT post link UP!
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; if_flags = 0; disconnect_queued = false;
+    {
+        physical.state = NW_STA_IDLE;
+        apple80211req arq16 = fixture(656, 0, 0);
+        assert(associate(arq16) == 0 && gJoinPending);
+        // Simulate fast power OFF then power ON while driver state becomes IDLE and radio.pending is true:
+        uint32_t pwrOff[6] = {1, 1, 0, 0, 0, 0};
+        apple80211req prqOff{}; prqOff.req_len = sizeof pwrOff; prqOff.req_data = reinterpret_cast<test_user_addr_t>(pwrOff);
+        assert(power(prqOff) == 0);
+        physical.state = NW_STA_IDLE;
+        disconnect_queued = true; // simulate radio.pending on power-on
+        uint32_t pwrOn[6] = {1, 1, 1, 0, 0, 0};
+        apple80211req prqOn{}; prqOn.req_len = sizeof pwrOn; prqOn.req_data = reinterpret_cast<test_user_addr_t>(pwrOn);
+        assert(power(prqOn) == 0);
+        assert(!gLinkSuppressed); // cleared atomically under power_lock
+        // Late stale on_connect_done(0) MUST NOT post link UP or overwrite gAssocResult:
+        on_connect_done(0);
+        assert((if_flags & IFF_RUNNING) == 0);
+        assert(gAssocResult == kAssocFailed);
+        disconnect_queued = false;
+    }
+    // Regression 17 (R8 Imp 2): stale on_link_lost() during a new JOIN MUST NOT clobber auth state or break sync-failure rollback!
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; if_flags = 0; disconnect_queued = false; physical.state = NW_STA_IDLE;
+    {
+        apple80211req arq17 = fixture(656, 12, 10);
+        assert(associate(arq17) == 0 && gJoinPending && gAssocResult == kAssocPending && gAuthUpper == 0x10u);
+        const uint64_t attemptBefore = gJoinAttemptId;
+        on_link_lost(4); // stale link_lost from previous connection!
+        assert(gJoinPending && gAssocResult == kAssocPending && gAuthUpper == 0x10u && gJoinAttemptId == attemptBefore);
+    }
+    // Regression 18 (R8 Imp 3): real DISCONNECT teardown persisted > 10 s returns ETIMEDOUT instead of ACK-only scan!
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = true; physical.state = NW_STA_IDLE;
+    {
+        __atomic_store_n(&gLastDisconnectMs, 1ull, __ATOMIC_RELEASE);
+        mock_now_ms = 20000ull; // > kLinkSuppressedMaxMs (10000 ms)
+        uint8_t scanBuf[1600]{};
+        apple80211req srq{}; srq.req_len = sizeof scanBuf; srq.req_data = reinterpret_cast<test_user_addr_t>(scanBuf);
+        assert(scan(srq) == ETIMEDOUT);
+        disconnect_queued = false;
+        __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
+    }
+    // Regression 19 (R8 Imp 5): full gPendingAssocQueue rejects new kAssociate with EBUSY instead of dropping owned kEvAssocDone!
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false; physical.state = NW_STA_IDLE;
+    {
+        supp_lock();
+        gPendingAssocHead = 0; gPendingAssocTail = 0;
+        const uint8_t b0[6] = {1, 2, 3, 4, 5, 6};
+        for (unsigned i = 0; i < kPendingAssocCap - 1u; ++i) enqueue_assoc_done_locked(true, kAssocOk, b0);
+        supp_unlock();
+        apple80211req arqFull = fixture(656, 0, 0);
+        assert(associate(arqFull) == EBUSY); // rejected without dropping any queued completion!
+        supp_lock();
+        assert(gPendingAssocHead == gPendingAssocTail); // drain_link_notifications() drained all 7 owned completions
+        supp_unlock();
+    }
+        puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise, R7/R8 concurrency regressions, and Apple80211 status IOCTLs");
 }
 '''
 unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + ps_helper + notifications + callbacks + power + power_get + scan + auth + ps_set + cipher_key_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
