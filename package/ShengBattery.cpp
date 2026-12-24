@@ -629,7 +629,7 @@ class ShengBattery : public IOPMPowerSource {
         } else {
             thermalBypassState = {};
         }
-        sheng_battmgr_set_charge_limit(&bm, limit);
+        sheng_battmgr_set_charge_limit_source(&bm, limit, userLimit != 0u ? 1u : 0u);
         const uint8_t activeMode = bm.charge_suspended_by_us ? (bm.smart_chg_mode ? bm.smart_chg_mode : 1u) : 0u;
         const uint8_t activePct = bm.charge_suspended_by_us ? bm.smart_chg_applied_pct : 0u;
         const uint32_t rb = ((bm.valid >> BmSmartChg) & 1u) ? (uint32_t)bm.value[BmSmartChg] : 0xffffffffu;
@@ -683,7 +683,9 @@ class ShengBattery : public IOPMPowerSource {
         if (!n) return;
         const bool isNormalWrite = !sentAuth && !isSleepTagged &&
             (bm.thermal_in_flight >= 0 || bm.fcc_in_flight != 0u || bm.suspend_in_flight == 1);
-        const uint64_t tag = isSleepTagged ? sleepState.applied_gen : (isNormalWrite ? kNormalWriteTag : 0u);
+        const uint64_t tag = isSleepTagged
+            ? sleepState.applied_gen
+            : (isNormalWrite ? (kNormalWriteTag | (sleepState.applied_gen & SHENG_BAT_SLEEP_GEN_MASK)) : 0u);
         const uint64_t reqId = ++nextReqId;
         if (activeChannelEpoch == 0u) {
             /* I4-3: never enqueue PMIC traffic with epoch 0 (disconnect bypass). */
@@ -713,7 +715,7 @@ class ShengBattery : public IOPMPowerSource {
             }
             return;
         }
-        inFlightReqId = sentAuth ? 0u : reqId;
+        inFlightReqId = reqId;
         if (isTempGet) inFlightTempWakeGen = sleepState.wake_temp_req_gen;
         requestOrigDeadlineMs = isSleepTagged ? 0u : (now + kRequestMs);
         request->setTimeoutMS(sheng_bat_sleep_request_timeout_ms(&sleepState, now, kRequestMs));
@@ -1257,17 +1259,17 @@ class ShengBattery : public IOPMPowerSource {
     static void requestAction(OSObject *owner, IOTimerEventSource *) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
         if (!self || !self->wasUp) return;
-        if (self->auth.pending) {
-            sheng_charge_auth_timeout(&self->auth, chargeNowMs()); self->handle(BmAnswer); return;
-        }
         const uint64_t timedOutReqId = self->inFlightReqId;
         self->inFlightReqId = 0u;
-        const uint32_t before = self->bm.cycles_done;
-        /* I6-4: retire queued ADSP packet on timeout; if confirmed REMOVED before wire, treat as send_failed! */
+        /* I6-4 + I7-6A: retire queued ADSP packet FIRST for BOTH auth and Battmgr requests! */
         int cancelRes = SHENG_ADSP_CANCEL_NONE;
         if (timedOutReqId != 0u && self->channel && (&sheng_adsp_cancel_req_id)) {
             cancelRes = sheng_adsp_cancel_req_id(self->channel, timedOutReqId);
         }
+        if (self->auth.pending) {
+            sheng_charge_auth_timeout(&self->auth, chargeNowMs()); self->handle(BmAnswer); return;
+        }
+        const uint32_t before = self->bm.cycles_done;
         if (cancelRes == SHENG_ADSP_CANCEL_REMOVED) {
             const int failRes = sheng_battmgr_send_failed(&self->bm);
             self->handle(failRes == BmCycleDone ? BmCycleDone : BmAnswer);

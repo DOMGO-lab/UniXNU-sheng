@@ -449,6 +449,7 @@ extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
 extern char native_qrtr_text[96] __attribute__((weak_import));
 extern volatile int32_t native_tftp_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_fastrpc_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_fastrpc_rx_rejected __attribute__((weak_import));
 extern char native_fastrpc_misses[192] __attribute__((weak_import));
 extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
 static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
@@ -506,11 +507,12 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
   }
   if (&native_fastrpc_stats) {
     static const char f_frpc[] BDE_DC =
-      "fastrpc: st=%d rv=%d cb=%d rx=%d flis=%d hit=%d miss=%d wr=%d dma=%x heap=%x up=%d def=%d tx=%d sc=%x h=%x ro=%d\n";
+      "fastrpc: st=%d rv=%d cb=%d rx=%d flis=%d hit=%d miss=%d wr=%d dma=%x heap=%x up=%d def=%d tx=%d sc=%x h=%x ro=%d rej=%u\n";
     const volatile int32_t *f = native_fastrpc_stats;
     int n = snprintf(text + at, cap - at, f_frpc,
                      f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
-                     f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
+                     f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15],
+                     (&native_fastrpc_rx_rejected) ? __atomic_load_n(&native_fastrpc_rx_rejected, __ATOMIC_ACQUIRE) : 0u);
     if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
   if (&native_fastrpc_misses && native_fastrpc_misses[0]) {

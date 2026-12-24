@@ -255,13 +255,45 @@ int main() {
         gAudio.up = 1u;
         mockEpoch = 0u;
         CHECK(!send(b.data(), (uint32_t)b.size()) && sendCount == 0u);
-        /* Stale sessionEpoch (1) after reconnect to epoch (2) -> rejected! */
+        /* I7-8: real production AR_OP_MEM_MAP binds sessionEpoch=1 automatically (NO manual assignment!). */
+        reset();
+        mockEpoch = 1u;
+        auto mapReq = request(AR_OP_MEM_MAP, 31);
+        std::vector<uint8_t> mapDone(4); put32(mapDone, 0, 0xdef);
+        replies = {reply(AR_OP_MEM_MAP_DONE, 31, AR_APM_IID, mapDone)};
+        CHECK(command((uint32_t)mapReq.size(), mapReq.data(), AR_OP_MEM_MAP));
+        CHECK(gAudio.sessionEpoch == 1u);
+        /* Simulate fast GLINK reconnect to epoch 2 -> old-session AR_OP_GRAPH_STOP MUST be rejected! */
         mockEpoch = 2u;
-        gAudio.sessionEpoch = 1u;
-        CHECK(!send(b.data(), (uint32_t)b.size()) && sendCount == 0u);
-        /* Matching sessionEpoch (2) -> accepted! */
-        gAudio.sessionEpoch = 2u;
-        CHECK(send(b.data(), (uint32_t)b.size()) && sendCount == 1u);
+        sendCount = 0u;
+        auto stopReq = request(AR_OP_GRAPH_STOP, 32);
+        CHECK(!command((uint32_t)stopReq.size(), stopReq.data(), AR_OP_GRAPH_STOP) && sendCount == 0u);
+        /* Also test real production AR_OP_GRAPH_OPEN binds sessionEpoch automatically! */
+        reset();
+        mockEpoch = 3u;
+        std::vector<uint8_t> openReq(GPR_MAX_PACKET);
+        GprPacket op = {};
+        op.version = GPR_VERSION; op.header_bytes = GPR_HEADER_BYTES;
+        op.src_domain = GPR_DOMAIN_APPS; op.dst_domain = GPR_DOMAIN_ADSP;
+        op.src_port = kPort; op.dst_port = AR_APM_IID; op.token = 33; op.opcode = AR_OP_GRAPH_OPEN;
+        uint32_t openLen = gpr_encode(openReq.data(), (uint32_t)openReq.size(), &op, nullptr, 0);
+        CHECK(openLen > 0u);
+        openReq.resize(openLen);
+        replies = {basic(AR_OP_GRAPH_OPEN, 33, AR_APM_IID)};
+        CHECK(command((uint32_t)openReq.size(), openReq.data(), AR_OP_GRAPH_OPEN));
+        CHECK(gAudio.sessionEpoch == 3u);
+        mockEpoch = 4u;
+        sendCount = 0u;
+        CHECK(!command((uint32_t)stopReq.size(), stopReq.data(), AR_OP_GRAPH_STOP) && sendCount == 0u);
+        /* Verify ring slot gen mismatch also drops stale-gen replies cleanly (I7-8). */
+        reset();
+        mockEpoch = 4u;
+        gAudio.channelGen = 5u;
+        auto staleReply = basic(AR_OP_GRAPH_OPEN, 33, AR_APM_IID);
+        dspReceive(nullptr, staleReply.data(), (uint32_t)staleReply.size());
+        gAudio.channelGen = 6u;
+        ArAnswer staleAns{};
+        CHECK(!nextAnswer(staleAns, 5));
     }
     std::printf("PASS audio command: %u checks\n", checks);
 }

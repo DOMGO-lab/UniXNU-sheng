@@ -109,10 +109,16 @@ typedef struct {
     uint32_t fcc_sets;
     int32_t fcc_result;
     uint8_t temp_get_late;
-    /* B6-2: bounded late-GET drain so a truly lost reply cannot loop forever. */
-    uint8_t thermal_get_drained_in_flight, fcc_get_drained_in_flight, temp_get_drained_in_flight;
+    /* B7-2 / I7-2 / I7-4: strict late-GET debt + bounded 2-strike lost-reply resync across all 4 props. */
+    uint8_t smart_chg_get_late;
+    uint8_t thermal_get_drain_hit, fcc_get_drain_hit, temp_get_drain_hit, smart_chg_get_drain_hit;
+    uint8_t thermal_get_lost_strikes, fcc_get_lost_strikes, temp_get_lost_strikes, smart_chg_get_lost_strikes;
     /* M6-2: prevent double-counting late_pending when mark_ambiguous precedes timeout. */
     uint8_t thermal_in_flight_ambig, fcc_in_flight_ambig;
+    /* B7-1 / I7-1 / I7-3: separate manual user limit from auto 60% thermal bypass; freeze enable in sleep. */
+    uint8_t charge_limit_is_manual;
+    uint8_t sleep_freeze_enable;
+    uint8_t smart_chg_last_mode;
     /* I6-1: versioned BmSmartChg readback so stale pre-enable zeros never satisfy clear verification. */
     uint32_t smart_chg_ver, smart_chg_get_ver;
 } ShengBattmgr;
@@ -155,6 +161,8 @@ void sheng_battmgr_init(ShengBattmgr *b);
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
 /* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct);
+/* B7-1: explicit source separation (is_manual=1 for user limit, 0 for auto 60% thermal bypass). */
+void sheng_battmgr_set_charge_limit_source(ShengBattmgr *b, uint32_t limit_pct, uint8_t is_manual);
 /* Maximum thermal level reported by ADSP (prop 11), or SHENG_BATTMGR_THERMAL_MAX_DEFAULT (15) when unknown. */
 uint32_t sheng_battmgr_thermal_level_max(const ShengBattmgr *b);
 /* Queue ADSP BATT_CHG_CTRL_LIM (prop 10): < 0 unmanaged, 0..max_level active. */

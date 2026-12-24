@@ -98,6 +98,8 @@ struct FastRpcState {
     uint64_t txCtx = 0;
     uint64_t activeEpoch = 0;
     uint64_t linkEpoch = 0; /* I6-6: published atomically with chUp and stateSeq under rxLock */
+    uint64_t txSentMs = 0;  /* I7-10A: monotonic timestamp for bounded handshake timeout (stages 1..8) */
+    uint32_t rxTotal = 0, txTotal = 0, handshakeRetries = 0;
     volatile uint32_t stateSeq = 0;
     uint32_t appliedStateSeq = 0;
     uint32_t rxRejected = 0;
@@ -234,7 +236,8 @@ void onRx(void *ctx, const uint8_t *data, uint32_t length)
         gFrpc.rxCount++;
     }
     IOLockUnlock(gFrpc.rxLock);
-    native_fastrpc_stats[3] = native_fastrpc_stats[3] + 1;
+    gFrpc.rxTotal++;
+    native_fastrpc_stats[3] = static_cast<int32_t>(gFrpc.rxTotal);
     wakeWorker(kEvRx);
 }
 
@@ -523,6 +526,13 @@ void queueStage(uint8_t stage)
     }
 }
 
+static uint64_t frpcNowMs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000u;
+}
+
 void pumpTx()
 {
     if (!gFrpc.txPending || !gFrpc.ch || !__atomic_load_n(&gFrpc.chUp, __ATOMIC_ACQUIRE)) return;
@@ -532,7 +542,9 @@ void pumpTx()
         gFrpc.txPending = 0u;
         gFrpc.txCtx = gFrpc.msg.ctx;
         gFrpc.txInFlight = 1u;
-        native_fastrpc_stats[12] = native_fastrpc_stats[12] + 1;
+        gFrpc.txSentMs = frpcNowMs();
+        gFrpc.txTotal++;
+        native_fastrpc_stats[12] = static_cast<int32_t>(gFrpc.txTotal);
     }
 }
 
@@ -670,6 +682,23 @@ void fastrpcThread(void *, wait_result_t)
         } else if (gFrpc.stage == 2u && !gFrpc.txPending && !gFrpc.txInFlight &&
                    &sheng_qrtr_servloc_answered && sheng_qrtr_servloc_answered() >= 7u) {
             queueStage(4u);
+        }
+        /* I7-10A: bounded handshake timeout for stages 1..8 when link stays up but peer stops replying. */
+        if (gFrpc.txInFlight && gFrpc.stage >= 1u && gFrpc.stage <= 8u &&
+            gFrpc.txSentMs != 0u && (frpcNowMs() - gFrpc.txSentMs) >= 5000u) {
+            if (gFrpc.ch) sheng_adsp_cancel_all(gFrpc.ch);
+            gFrpc.txInFlight = 0u;
+            gFrpc.txCtx = 0u;
+            gFrpc.txPending = 0u;
+            gFrpc.txSentMs = 0u;
+            if (++gFrpc.handshakeRetries <= 3u) {
+                qcom_flis_shutdown(&gFrpc.flis);
+                gFrpc.stage = 0u;
+                queueStage(1u);
+            } else {
+                gFrpc.stage = 10u;
+                native_fastrpc_stats[0] = -10;
+            }
         }
         pumpTx();
         uint8_t rx[kFrpcRxMax];

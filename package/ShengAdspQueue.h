@@ -86,13 +86,19 @@ static inline int sheng_adsp_msg_request_cancel(ShengAdspMsgMeta *m, uint64_t ta
 /* I6-3: validates message tag against live pm_desired word right before GLINK FIFO submit.
  * Returns 1 if valid to submit, 0 if stale (must drop). */
 static inline int sheng_adsp_msg_tag_valid(const ShengAdspMsgMeta *m, uint64_t pm_desired,
-                                           uint64_t normal_tag)
+                                           uint64_t normal_tag_bit)
 {
     if (!m || m->tag == 0u) return 1;
+    const uint64_t gen_mask = (UINT64_C(1) << 56) - 1u;
     const uint32_t want_sleep = (uint32_t)(pm_desired & 1u);
-    const uint64_t pm_gen = (pm_desired >> 1) & ((UINT64_C(1) << 56) - 1u);
-    if (normal_tag != 0u && m->tag == normal_tag) {
-        return want_sleep == 0u ? 1 : 0;
+    const uint64_t pm_gen = (pm_desired >> 1) & gen_mask;
+    if (normal_tag_bit != 0u && (m->tag & normal_tag_bit) != 0u) {
+        /* I7-5: normal policy write carries its awake generation in bits 0..55;
+         * coalesced sleep->wake advances pm_gen and invalidates stale pre-sleep normal writes! */
+        const uint64_t msg_gen = m->tag & gen_mask;
+        if (want_sleep != 0u) return 0;
+        if (msg_gen != 0u && msg_gen != pm_gen) return 0;
+        return 1;
     }
     /* Sleep-tagged packet: valid ONLY while PM still wants sleep for this exact generation. */
     return (want_sleep != 0u && pm_gen == m->tag) ? 1 : 0;

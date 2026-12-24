@@ -561,6 +561,23 @@ void pumpSends() {
             }
             if (!c.count) {IOLockUnlock(gClientLock); break;}
             Message &m = c.queue[c.head];
+            const uint64_t submitNowMs = adspNowMs();
+            ShengAdspMsgMeta subMeta = {
+                m.length, m.state, m.cancel_pending, m.epoch, m.tag, m.req_id, m.deadline_ms
+            };
+            const int subTagOk = (!c.pm_desired_guard ||
+                sheng_adsp_msg_tag_valid(&subMeta,
+                    __atomic_load_n(c.pm_desired_guard, __ATOMIC_ACQUIRE),
+                    c.normal_tag_guard));
+            if (sheng_adsp_msg_is_stale(&subMeta, c.link_up ? 1 : 0, c.link_epoch, submitNowMs) || !subTagOk) {
+                m.state = MsgCancelled;
+                m.length = 0u;
+                m.cancel_pending = 0u;
+                c.head = (c.head + 1) % kQueue;
+                __atomic_store_n(&c.count, c.count - 1u, __ATOMIC_RELEASE);
+                IOLockUnlock(gClientLock);
+                continue;
+            }
             m.state = MsgSending;
             m.cancel_pending = 0u;
             const uint32_t sendLen = m.length;
@@ -986,6 +1003,13 @@ extern "C" int sheng_adsp_cancel_req_id(ShengAdspChannel *channel, uint64_t req_
             result = r;
             break;
         }
+    }
+    /* M7-1: immediately reclaim cancelled head slots so a full queue frees space synchronously. */
+    while (c.count) {
+        Message &h = c.queue[c.head];
+        if (h.state != MsgCancelled && h.length != 0u) break;
+        c.head = (c.head + 1) % kQueue;
+        __atomic_store_n(&c.count, c.count - 1u, __ATOMIC_RELEASE);
     }
     IOLockUnlock(gClientLock);
     return result;
