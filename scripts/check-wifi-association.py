@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise WifiNet's production association decoder with fixed wire fixtures."""
+"""Exercise production Apple80211, station ownership, scan and platform-sleep paths."""
 from pathlib import Path
 import hashlib
 import json
@@ -9,6 +9,9 @@ root = Path(__file__).resolve().parents[1]
 out = root / 'build/wifi-association'
 out.mkdir(parents=True, exist_ok=True)
 source = (root / 'package/WifiNet.cpp').read_text()
+probe = (root / 'package/WifiProbe.cpp').read_text()
+step_start = probe.index('int busy = 1;', probe.index('for (uint64_t n = 0;; ++n) {'))
+step_body = probe[step_start:probe.index('const uint64_t stepNs =', step_start)]
 
 
 def section(start, end):
@@ -23,7 +26,12 @@ join = 'int associate(apple80211req &rq) {' + section('case kAssociate: {', 'cas
 events = section('// events\n', 'using channel')
 link_type = 'struct link_event {' + section('struct link_event {', 'static_assert(sizeof(scan_result)')
 notifications = 'void post_event(' + section('void post_event(', '// ---- what the module tells us ----')
-callbacks = 'void on_connect_done(' + section('void on_connect_done(', '// What the address configuration exchanges')
+station_gate = 'static thread_t gStationOwner;' + section('static thread_t gStationOwner;', 'namespace {')
+submission = 'bool lock_station_submission()' + section('bool lock_station_submission()', 'bool gKeepJoin;')
+callbacks = 'void on_scan_done(' + section('void on_scan_done(', '// What the address configuration exchanges')
+sleep_runtime = ('bool sleep_radio_held() {' + section('bool sleep_radio_held() {', 'bool system_sleeping() {') +
+                 'bool platform_sleep_active() {' + section('bool platform_sleep_active() {', '}  // namespace'))
+auto_join = 'void autoJoin(' + section('void autoJoin(', '}  // namespace')
 power = 'int power(apple80211req &rq) {' + section('case kPower: {', 'case kScanReq:')
 power_get = 'int power_get(apple80211req &rq) { nw_wifi_status st; visible_status(st); uint32_t w[6]{}; w[0]' + section('case kPower: w[0]', 'case kState:') + '}\n'
 scan = 'int scan(apple80211req &rq, uint32_t type = kScanReq) { struct Out { uint8_t raw[5120]; } out{}; nw_wifi_status st; visible_status(st);' + section('case kScanReq: case kScanReqMultiple: {', 'case kAssociate:')
@@ -47,6 +55,8 @@ prefix = r'''
 #include <vector>
 #include "nw_abi.h"
 #include "WifiScan.h"
+#include "ShengWifiSleepGate.h"
+#include "ShengWifiSleepLink.h"
 #include "WifiScanPolicy.h"
 #define SHENG_POWER_POLICY_IMPL 1
 #include "ShengPowerPolicy.h"
@@ -65,7 +75,25 @@ static uint32_t gAuthUpper;
 static bool gExternalEap;
 static int ent_calls, pmk_calls;
 static uint8_t last_pmk[32];
-static int nw_wifi_bss_get_mock(int, nw_bss_info *) { return -1; }
+static bool auto_network;
+static int nw_wifi_bss_get_mock(int i, nw_bss_info *b) {
+    if (!auto_network || i) return -1;
+    *b = {}; b->ssid_len = 7; memcpy(b->ssid, "AutoNet", 7); return 0;
+}
+using thread_t = void *;
+using wait_result_t = int;
+static int caller, worker;
+static thread_t running = &caller;
+static thread_t current_thread() { return running; }
+static void thread_terminate(thread_t) {}
+static void log_busy() {}
+static void PE_parse_boot_argn(const char *name, uint32_t *mode, size_t) {
+    assert(!strcmp(name, "wifi-aj")); *mode = 2;
+}
+static int sheng_wifi_file(const char *, const uint8_t **file, size_t *length) {
+    static const uint8_t data[] = "AutoNet\n";
+    *file = data; *length = sizeof(data) - 1; return 0;
+}
 #define nw_wifi_bss_get nw_wifi_bss_get_mock
 static sheng_wifi_air gAir;
 static uint64_t gLinkUpMs;
@@ -74,32 +102,41 @@ static constexpr uint32_t kScanReq = 10, kScanTypeCached = 3;
 static bool gPower = true, gHwPowerOn = true, gLinkSuppressed, gAssocModern, gJoinPending;
 static volatile uint32_t gPowerSubmitLock, gSuppLock, gLinkSuppressedGen, gScanState;
 static inline bool power_enabled() { return __atomic_load_n(&gPower, __ATOMIC_ACQUIRE); }
-static inline void power_lock() { while (__atomic_exchange_n(&gPowerSubmitLock, 1u, __ATOMIC_ACQUIRE) != 0u) {} }
-static inline void power_unlock() { __atomic_store_n(&gPowerSubmitLock, 0u, __ATOMIC_RELEASE); }
-static inline void supp_lock() { while (__atomic_exchange_n(&gSuppLock, 1u, __ATOMIC_ACQUIRE) != 0u) {} }
-static inline void supp_unlock() { __atomic_store_n(&gSuppLock, 0u, __ATOMIC_RELEASE); }
-static inline bool scan_active() { return (__atomic_load_n(&gScanState, __ATOMIC_ACQUIRE) & 1u) != 0u; }
-static inline void scan_mark_start() {
-    uint32_t cur = __atomic_load_n(&gScanState, __ATOMIC_ACQUIRE);
-    while (!__atomic_compare_exchange_n(&gScanState, &cur, (cur + 2u) | 1u, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+static inline void power_lock() {
+    assert(!gSuppLock && !gPowerSubmitLock && running != &worker); gPowerSubmitLock = 1;
 }
-static inline void scan_mark_done() { __atomic_fetch_and(&gScanState, ~1u, __ATOMIC_ACQ_REL); }
+static inline void power_unlock() { assert(gPowerSubmitLock && !gSuppLock); gPowerSubmitLock = 0; }
+static inline void supp_lock() { assert(!gSuppLock); gSuppLock = 1; }
+static inline void supp_unlock() { assert(gSuppLock); gSuppLock = 0; }
+static inline bool scan_active() { return (__atomic_load_n(&gScanState, __ATOMIC_ACQUIRE) & 1u) != 0u; }
 static uint64_t gLinkSuppressedMs;
 static constexpr uint64_t kLinkSuppressedMaxMs = 10000;
-static bool sleep_held, sleeping_now, sleep_target_now, recover_fail;
-static bool sleep_radio_held() { return sleep_held; }
-static bool system_sleeping() { return sleeping_now; }
-static bool platform_sleep_active() { return system_sleeping() || sleep_target_now; }
+static bool sleeping_now, recover_fail;
 static int sleep_recoveries;
-static bool sleep_radio_recover() {
-    if (!sleep_held) return true;
-    if (sleeping_now) return false;
-    sleep_recoveries++;
-    if (recover_fail) return false;
-    sleep_held = false;
-    gHwPowerOn = true;
-    return true;
+static sheng_wifi_sleep_gate gSleepGate;
+static uint32_t gSleepApplied, gSleepRadioHeld, gSleepSuppressedGen, gSleepScanState;
+static bool gSleepRadioOff;
+static int gSleepLink;
+#define sleep_held gSleepRadioHeld
+#define sleep_target_now gSleepGate.desired
+static bool system_sleeping() { return sleeping_now; }
+static bool wifiM3Available() { return true; }
+static int link_l2_mock(int enter) {
+    if (!enter) ++sleep_recoveries;
+    return recover_fail ? -1 : 0;
 }
+static int (*sheng_wifi_link_l2)(int) = link_l2_mock;
+static void (*sheng_wifi_link_note_m3)(int) = nullptr;
+static uint32_t sheng_wifi_sleep_off_enabled = 2, sheng_wifi_sleep_stats[6];
+static int m3_state, enters, exits;
+static bool hold_enter, hold_exit;
+extern "C" int nw_wifi_m3_request(int enter) {
+    assert(m3_state != NW_M3_BUSY);
+    if (enter) { assert(gPowerSubmitLock); ++enters; m3_state = hold_enter ? NW_M3_BUSY : NW_M3_SUSPENDED; }
+    else { ++exits; m3_state = hold_exit ? NW_M3_BUSY : NW_M3_AWAKE; }
+    return 0;
+}
+extern "C" int nw_wifi_m3_state() { return m3_state; }
 static uint32_t gConnectionId, gLastCleanedConnectionId;
 static uint32_t gVirtualIfState[5];
 static int gAssocResult, calls, connect_error;
@@ -110,37 +147,79 @@ extern "C" int nw_wifi_set_pmk(const uint8_t *pmk, size_t len) {
     return 0;
 }
 static int disconnects;
-static bool disconnect_queued, hold_disconnect;
-static unsigned sleep_ms;
+enum Slot { Empty, Disconnect, Join, Scan };
+static Slot ui;
+static bool radio_pending, radio_enabled = true, teardown_active, hold_disconnect;
+static void (*radio_drain_hook)();
+static bool scan_waiting, ack_pending, join_waiting;
+static unsigned sleep_ms, scans_queued, scans_merged, scans_acked;
 static nw_wifi_status physical;
 static void nw_wifi_status_get_mock(nw_wifi_status *st) { *st = physical; }
-static void nw_wifi_disconnect_mock() { ++disconnects; disconnect_queued = true; }
-static int nw_wifi_teardown_pending_mock() { return disconnect_queued ? 1 : 0; }
+static void clear_connection() {
+    physical = {}; physical.state = radio_enabled ? NW_STA_IDLE : NW_STA_OFF;
+    join_waiting = false;
+}
+static void cancel_scan() {
+    if (scan_waiting) ack_pending = true;
+    scan_waiting = false;
+}
+static void nw_wifi_disconnect_mock() {
+    ++disconnects; ui = Disconnect; clear_connection(); cancel_scan();
+}
+static int nw_wifi_teardown_pending_mock() {
+    if (teardown_active && running == &caller) assert(gPowerSubmitLock && gSuppLock);
+    const bool pending = radio_pending || teardown_active || ui == Disconnect;
+    if (radio_pending && radio_drain_hook) radio_drain_hook();
+    return pending;
+}
 static int power_calls, last_power;
-static void nw_wifi_power_mock(int enabled) { power_calls++; last_power = enabled; }
+static void (*power_on_hook)(bool submitted);
+static void nw_wifi_power_mock(int enabled) {
+    assert(gPowerSubmitLock && (!enabled || m3_state == NW_M3_AWAKE));
+    if (enabled && power_on_hook) power_on_hook(false);
+    power_calls++; last_power = enabled; radio_enabled = enabled; radio_pending = true;
+    ui = Empty; cancel_scan(); clear_connection();
+    if (enabled && power_on_hook) power_on_hook(true);
+}
 static void (*sheng_wifi_awdl_radio_power)(int) = nullptr;
 static void sheng_wifi_wake() {}
 static unsigned gScanCursor, gResultsShown, scan_calls;
 static int scan_error; static bool scan_inject_disconnect;
-static void *gCachedScan;
+
 static constexpr int kMillisecondScale = 1;
-static void cached_scan_done(void *, void *) {}
+
 using thread_call_t = void *;
 using thread_call_param_t = void *;
 static void *thread_call_allocate(void (*)(void *, void *), void *) { return reinterpret_cast<void *>(1); }
 static void clock_interval_to_deadline(unsigned, int, uint64_t *value) { *value = 1; }
 static void thread_call_enter_delayed(void *, uint64_t) {}
-static void thread_call_enter(void *) {}
+static bool async_queued;
+static void thread_call_enter(void *tc) { assert(tc && !gSuppLock); async_queued = true; }
 static int nw_wifi_bss_count_mock() { return mock_bss_count; }
-static int nw_wifi_scan_mock(const uint8_t *, size_t length) { assert(length <= 32); scan_calls++; if (scan_inject_disconnect) { disconnect_queued = true; scan_inject_disconnect = false; } return scan_error; }
+static void (*scan_hook)();
+static int nw_wifi_scan_mock(const uint8_t *, size_t length) {
+    assert(length <= 32 && gPowerSubmitLock); ++scan_calls;
+    if (scan_error || !radio_enabled) return -1;
+    if (scan_inject_disconnect) { ui = Disconnect; scan_inject_disconnect = false; }
+    if (scan_waiting) ++scans_merged;
+    else if (ui == Empty || ui == Scan) { ++scans_queued; ui = Scan; scan_waiting = true; }
+    else { ++scans_acked; ack_pending = true; }
+    if (scan_hook) scan_hook();
+    return 0;
+}
+#define nw_wifi_scan nw_wifi_scan_mock
 #define nw_wifi_bss_count nw_wifi_bss_count_mock
 static int nw_wifi_scan_frequencies_mock(const uint8_t *ssid, size_t length, const uint32_t *, size_t) {
     return nw_wifi_scan_mock(ssid, length);
 }
 #define nw_wifi_scan_frequencies nw_wifi_scan_frequencies_mock
+static void (*sleep_hook)();
 static void IOSleep(unsigned ms) {
+    assert(!gPowerSubmitLock && !gSuppLock && running != &worker);
     sleep_ms += ms;
-    if (disconnect_queued && !hold_disconnect) { physical.state = NW_STA_IDLE; disconnect_queued = false; }
+    if (sleep_hook) sleep_hook();
+    if (!radio_drain_hook) radio_pending = false;
+    if (ui == Disconnect && !hold_disconnect) { clear_connection(); ui = Empty; }
 }
 #define nw_wifi_status_get nw_wifi_status_get_mock
 #define nw_wifi_disconnect nw_wifi_disconnect_mock
@@ -162,7 +241,10 @@ static std::vector<Event> sent;
 static int ifnet_set_flags(int, unsigned flags, unsigned mask) {
     if_flags = (if_flags & ~mask) | (flags & mask); return 0;
 }
+static void (*event_hook)();
 static int sheng_kev_post(kev_msg *msg) {
+    assert(!gSuppLock);
+    if (event_hook) event_hook();
     Event event{msg->kev_class, msg->event_code, {}};
     for (auto &v : msg->dv) {
       if (!v.data_length) break;
@@ -185,6 +267,7 @@ static int answer_value(apple80211req &rq, uint32_t value) {
     if (rq.req_len == 0 || !rq.req_data) { rq.req_val = static_cast<int32_t>(value); return 0; }
     const uint32_t w[2] = { 1, value }; return copy_out(rq, w, sizeof w);
 }
+static void (*connect_hook)();
 static int nw_wifi_connect_mock(const uint8_t *ssid, size_t length, const uint8_t *bssid,
                            const char *key, size_t key_length) {
     ++calls; seen_ssid_length = length; seen_key_length = key_length;
@@ -192,19 +275,73 @@ static int nw_wifi_connect_mock(const uint8_t *ssid, size_t length, const uint8_
     memcpy(seen_ssid, ssid, length); had_bssid = bssid != nullptr; had_key = key != nullptr;
     if (bssid) memcpy(seen_bssid, bssid, 6);
     if (key) memcpy(seen_key, key, key_length);
-    if (!connect_error) physical.state = NW_STA_AUTH;
+    assert(gPowerSubmitLock && gSuppLock);
+    if (connect_hook) connect_hook();
+    if (!connect_error) {
+        cancel_scan(); ui = Join; clear_connection(); join_waiting = true;
+        physical.state = NW_STA_AUTH; physical.ssid_len = length;
+        memcpy(physical.ssid, ssid, length);
+    }
     return connect_error;
 }
 #define nw_wifi_connect nw_wifi_connect_mock
 '''
 fixtures = r'''
+static void (*step_hook)();
+extern "C" int nw_wifi_step(void) {
+    assert(running == &worker && gStationOwner == &worker);
+    if (step_hook) step_hook();
+    return 0;
+}
+static bool try_worker_step(void (*hook)()) {
+    assert(running == &caller && !gStationOwner);
+    running = &worker;
+    step_hook = hook;
+''' + step_body + r'''
+    assert(!gStationOwner);
+    running = &caller;
+    return !busy;
+}
+static void worker_step(void (*hook)()) {
+    assert(try_worker_step(hook));
+}
+static void drain_radio_on() {
+    assert(radio_enabled && radio_pending && ui == Empty);
+    radio_pending = false;
+}
+static void report_old_failure() {
+    assert(!nw_wifi_teardown_pending() && ui == Empty);
+    clear_connection();
+    ui = Disconnect;
+    hold_disconnect = true; // DISCONNECT event delivery fails.
+    on_connect_done(NW_RES_REJECTED);
+}
+static void pause_power_on(bool submitted) {
+    assert(gPowerSubmitLock && !gSuppLock);
+    if (!submitted) return;
+    // Pause after the driver write, before the board can publish the token.
+    // A step admitted before power-on can still finish with its zero token.
+    if (gStationOwner == &worker) {
+        running = &worker;
+        step_hook = drain_radio_on;
+        assert(nw_wifi_step() == 0);
+        sheng_wifi_station_leave();
+        running = &caller;
+    } else {
+        (void)try_worker_step(drain_radio_on);
+    }
+    if (!radio_pending) (void)try_worker_step(report_old_failure);
+}
 static uint8_t wire[656];
 static void put32(unsigned offset, uint32_t value) { memcpy(wire + offset, &value, 4); }
 static apple80211req fixture(unsigned length, unsigned key_length, unsigned cipher) {
     memset(wire, 0, sizeof wire); calls = 0; copy_fault = false; connect_error = 0;
     gUserJoin = false; gKeyed = false; gPower = true; gHwPowerOn = true; gLinkSuppressed = false; gJoinPending = false; gActiveJoinAllowed = false;
     physical = {}; physical.state = NW_STA_IDLE; sent.clear(); disconnects = 0; if_flags = 0;
-    disconnect_queued = hold_disconnect = false; sleep_ms = 0;
+    ui = Empty; hold_disconnect = radio_pending = teardown_active = false; radio_enabled = true;
+    gJoinPowerCycle = gPowerCycle; gLinkUpEstablished = gJoinIsAuto = false;
+    gPowerOnPending = 0; gLastDisconnectMs = 0;
+    scan_waiting = join_waiting = ack_pending = false; scan_mark_done(); sleep_ms = 0;
     // Fixed offsets from the legacy wire contract and 24A446 IO80211 disassembly.
     const bool modern = length == 656;
     put32(0, 1);
@@ -216,6 +353,35 @@ static apple80211req fixture(unsigned length, unsigned key_length, unsigned ciph
     put32(modern ? 0x44 : 0x40, cipher);
     for (unsigned i = 0; i < 64; ++i) wire[(modern ? 0x4c : 0x48) + i] = uint8_t(i);
     return {length, reinterpret_cast<user_addr_t>(wire)};
+}
+static unsigned event_count(unsigned code) {
+    unsigned count = 0;
+    for (const auto &ev : sent) if (ev.cls == 6 && ev.code == code) ++count;
+    return count;
+}
+static void finish_scan() {
+    assert(scan_waiting || ack_pending);
+    if (ack_pending) ack_pending = false;
+    else { scan_waiting = false; if (ui == Scan) ui = Empty; }
+    on_scan_done();
+}
+static void authorize() {
+    assert(ui == Join && join_waiting);
+    ui = Empty; join_waiting = false; physical.state = NW_STA_UP;
+    on_connect_done(NW_RES_OK);
+}
+static void reject_worker_step() {
+    assert(running == &caller && gPowerSubmitLock);
+    running = &worker;
+    assert(!sheng_wifi_station_try_enter());
+    running = &caller;
+}
+static unsigned continuations;
+static void reenter_publisher() {
+    if (continuations) {
+        --continuations;
+        schedule_link_state(++gAssocEpoch, false, false, false, 0);
+    }
 }
 int main() {
     for (unsigned length : {592u, 656u}) {
@@ -287,7 +453,7 @@ int main() {
     wire[0x14] = 't'; physical.state = NW_STA_UP; wire[0x34] ^= 1; hold_disconnect = true;
     const unsigned before_sleep = sleep_ms;
     assert(associate(rq) == ETIMEDOUT && calls == queued + 2 && sleep_ms - before_sleep == 2000);
-    wire[0x34] ^= 1; hold_disconnect = false; disconnect_queued = false;
+    wire[0x34] ^= 1; hold_disconnect = false; ui = Empty;
     gLinkSuppressed = false; calls = queued; sent.clear(); disconnects = 0;
     physical.state = NW_STA_KEYS; gAssocResult = 2;
     assert(associate(rq) == 0 && calls == queued + 1 && gAssocResult == 0);
@@ -357,13 +523,13 @@ int main() {
     assert(power(pr) == 0 && gPower && power_calls == pcalls_before + 1 && last_power == 1);
     // Preceding kDisassociate that synchronously cleared physical.state to IDLE still drains worker teardown before kAssociate.
     rq = fixture(656, 32, 6);
-    physical.state = NW_STA_IDLE; disconnect_queued = true; hold_disconnect = false; gLinkSuppressed = true;
-    assert(associate(rq) == 0 && calls == 1 && !disconnect_queued && !gLinkSuppressed && sleep_ms == 10);
+    physical.state = NW_STA_IDLE; ui = Disconnect; hold_disconnect = false; gLinkSuppressed = true;
+    assert(associate(rq) == 0 && calls == 1 && ui != Disconnect && !gLinkSuppressed && sleep_ms == 10);
     // Stalled pending teardown after kDisassociate times out kAssociate instead of overwriting the disconnect slot.
     rq = fixture(656, 32, 6);
-    physical.state = NW_STA_IDLE; disconnect_queued = true; hold_disconnect = true; gLinkSuppressed = true;
+    physical.state = NW_STA_IDLE; ui = Disconnect; hold_disconnect = true; gLinkSuppressed = true;
     assert(associate(rq) == ETIMEDOUT && calls == 0 && sleep_ms == 2000);
-    hold_disconnect = false; disconnect_queued = false; gLinkSuppressed = false;
+    hold_disconnect = false; ui = Empty; gLinkSuppressed = false;
     // Connection ID, protocol cleanup complete, DHCP allow, and channels info IOCTLs.
     gConnectionId = 0; gLastCleanedConnectionId = 0;
     physical.state = NW_STA_UP; gJoinPending = true; memcpy(physical.ssid, "test-net", 8); physical.ssid_len = 8; memcpy(physical.bssid, "\x02\x11\x22\x33\x44\x55", 6); on_connect_done(NW_RES_OK);
@@ -469,6 +635,7 @@ int main() {
     // Regression 1: L2 exit failure left sleep_held=true while visible_status cleared gLinkSuppressed.
     // A subsequent scan MUST still trigger sleep_radio_recover() and succeed once L2 exit succeeds.
     gPower = true; gHwPowerOn = false; gLinkSuppressed = false; sleep_held = true; sleeping_now = false;
+    gSleepRadioOff = true; gSleepLink = ShengWifiLinkL2; m3_state = NW_M3_AWAKE;
     recover_fail = false; sleep_recoveries = 0; scan_calls = 0; scan_error = 0;
     physical.state = NW_STA_IDLE;
     {
@@ -479,6 +646,7 @@ int main() {
     }
     // Regression 2: if sleep_radio_recover() fails, kPower(1) MUST return EIO and MUST NOT call nw_wifi_power(1).
     gPower = true; gHwPowerOn = false; sleep_held = true; sleeping_now = false; recover_fail = true;
+    gSleepRadioOff = true; gSleepLink = ShengWifiLinkL2;
     power_calls = 0;
     {
         uint32_t in[6] = {0, 0, 1, 0, 0, 0};
@@ -487,6 +655,7 @@ int main() {
         assert(power_calls == 0 && sleep_held && !gHwPowerOn);
     }
     // Regression 3: suppression_expired_at() boundary at 9999 ms, 10000 ms, and concurrent newer timestamp (since > now, no underflow).
+    gSleepRadioOff = false; gSleepLink = ShengWifiLinkOn; radio_pending = false;
     recover_fail = false; sleep_held = false; sleeping_now = false; sleep_target_now = false; gHwPowerOn = true;
     mock_now_ms = 59999; assert(!suppression_expired_at(50000));
     mock_now_ms = 60000; assert(suppression_expired_at(50000));
@@ -529,15 +698,15 @@ int main() {
     assert(clear_suppression_gen(gen2) && !suppression_active());
     // Regression 8 (R3 Finding 4a): disconnect_user_locked enqueues nw_wifi_disconnect() BEFORE publishing suppression,
     // so visible_status() sees teardown_pending=true and does NOT prematurely clear suppression.
-    disconnect_queued = false; hold_disconnect = true; physical.state = NW_STA_IDLE; gPower = true; gHwPowerOn = true;
+    ui = Empty; hold_disconnect = true; physical.state = NW_STA_IDLE; gPower = true; gHwPowerOn = true;
     uint32_t gen8 = disconnect_user();
-    assert(gen8 > gen2 && disconnect_queued && suppression_active());
+    assert(gen8 > gen2 && ui == Disconnect && suppression_active());
     {
         nw_wifi_status vis{};
         visible_status(vis);
         assert(suppression_active()); // must NOT be cleared while teardown_pending is true
     }
-    hold_disconnect = false; disconnect_queued = false;
+    hold_disconnect = false; ui = Empty;
     assert(clear_suppression_gen(gen8));
     // Regression 9 (R3 Finding 5): kPower(0) while sleep_radio_held() is true must update gPower=false
     // WITHOUT issuing redundant nw_wifi_power(0) or nw_wifi_disconnect().
@@ -552,7 +721,7 @@ int main() {
     sleep_held = false;
     // Regression 10 (R3 Finding 4b): Superseding an in-flight join (gJoinPending=true) via kAssociate
     // must deliver a completion notification for the superseded join before queueing the new join.
-    gPower = true; gHwPowerOn = true; physical.state = NW_STA_IDLE; disconnect_queued = false; hold_disconnect = false;
+    gPower = true; gHwPowerOn = true; physical.state = NW_STA_IDLE; ui = Empty; hold_disconnect = false;
     gJoinPending = false; calls = 0;
     {
         apple80211req arq1 = fixture(656, 0, 0);
@@ -573,7 +742,7 @@ int main() {
     }
     // Regression 11 (R4 Important 5a): A delayed disconnect_user_notify() from an older epoch MUST NOT
     // tear down a newer association's link, while still delivering the cancelled join's kEvAssocDone.
-    gPower = true; gHwPowerOn = true; disconnect_queued = false; hold_disconnect = false;
+    gPower = true; gHwPowerOn = true; ui = Empty; hold_disconnect = false;
     gJoinPending = true; gAssocModern = true;
     {
         const uint8_t oldBssid[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01};
@@ -585,7 +754,7 @@ int main() {
         assert(stalePlan.active && stalePlan.pendingJoin);
         assert(memcmp(stalePlan.bssid, oldBssid, 6) == 0);
         // Newer association supersedes stalePlan's epoch and brings the link UP:
-        disconnect_queued = false; physical.state = NW_STA_IDLE;
+        ui = Empty; physical.state = NW_STA_IDLE;
         apple80211req arqNew = fixture(656, 0, 0);
         assert(associate(arqNew) == 0 && gJoinPending);
         memcpy(physical.bssid, newBssid, 6);
@@ -608,7 +777,7 @@ int main() {
         assert(seenOldIdx >= 0 && seenNewIdx > seenOldIdx); // old cancelled join delivered in FIFO order before new join
     }
     // Regression 12 (R4 Important 5b): on_connect_done() after disconnect_user_locked() MUST NOT post link UP.
-    gPower = true; gHwPowerOn = true; if_flags = 0; disconnect_queued = false; hold_disconnect = false;
+    gPower = true; gHwPowerOn = true; if_flags = 0; ui = Empty; hold_disconnect = false;
     {
         physical.state = NW_STA_IDLE;
         apple80211req arqPre = fixture(656, 0, 0);
@@ -623,7 +792,7 @@ int main() {
         assert((if_flags & IFF_RUNNING) == 0);
     }
     // Regression 13 (R7 Important 2): owned kEvAssocDone MUST NEVER be dropped when a newer link state overwrites gDesiredLink before drain.
-    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; if_flags = 0; disconnect_queued = false;
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; if_flags = 0; ui = Empty;
     {
         const uint8_t bssidA[6] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60};
         const size_t evBefore = sent.size();
@@ -643,7 +812,7 @@ int main() {
         assert((if_flags & IFF_RUNNING) == 0);
     }
     // Regression 14 (R7 Important 6): driver-initiated on_link_lost() sets gLastDisconnectMs so tdPending blocks ACK-only scans until recovery.
-    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = true;
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; ui = Disconnect;
     {
         __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
         gLinkUpEstablished = true;
@@ -654,10 +823,10 @@ int main() {
         srq.req_len = sizeof scanBuf;
         srq.req_data = reinterpret_cast<test_user_addr_t>(scanBuf);
         assert(scan(srq) == EBUSY);
-        disconnect_queued = false;
+        ui = Empty;
     }
     // Regression 15 (R7 Important 7): failed connect rolls back gAssocResult/gExternalEap/gAuthUpper under supp_lock() with attempt ownership.
-    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false; physical.state = NW_STA_IDLE;
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; ui = Empty; physical.state = NW_STA_IDLE;
     {
         apple80211req arqFail = fixture(656, 0, 0);
         connect_error = -1;
@@ -667,7 +836,7 @@ int main() {
     }
     // Regression 16 (R8 Imp 1 & 4): fast power-off -> power-on clears suppression atomically under power_lock
     // AND a stale on_connect_done(0) after power-on MUST NOT post link UP!
-    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; if_flags = 0; disconnect_queued = false;
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; if_flags = 0; ui = Empty;
     {
         physical.state = NW_STA_IDLE;
         apple80211req arq16 = fixture(656, 0, 0);
@@ -677,7 +846,7 @@ int main() {
         apple80211req prqOff{}; prqOff.req_len = sizeof pwrOff; prqOff.req_data = reinterpret_cast<test_user_addr_t>(pwrOff);
         assert(power(prqOff) == 0);
         physical.state = NW_STA_IDLE;
-        disconnect_queued = true; // simulate radio.pending on power-on
+        assert(radio_pending && ui == Disconnect);
         uint32_t pwrOn[6] = {1, 1, 1, 0, 0, 0};
         apple80211req prqOn{}; prqOn.req_len = sizeof pwrOn; prqOn.req_data = reinterpret_cast<test_user_addr_t>(pwrOn);
         assert(power(prqOn) == 0);
@@ -686,30 +855,30 @@ int main() {
         on_connect_done(0);
         assert((if_flags & IFF_RUNNING) == 0);
         assert(gAssocResult == kAssocFailed);
-        disconnect_queued = false;
+        ui = Empty;
     }
     // Regression 17 (R8 Imp 2): stale on_link_lost() during a new JOIN MUST NOT clobber auth state or break sync-failure rollback!
-    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; if_flags = 0; disconnect_queued = false; physical.state = NW_STA_IDLE;
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; if_flags = 0; ui = Empty; physical.state = NW_STA_IDLE;
     {
         apple80211req arq17 = fixture(656, 12, 10);
         assert(associate(arq17) == 0 && gJoinPending && gAssocResult == kAssocPending && gAuthUpper == 0x10u);
-        const uint64_t attemptBefore = gJoinAttemptId;
+        const uint64_t attemptBefore = gAssocEpoch;
         on_link_lost(4); // stale link_lost from previous connection!
-        assert(gJoinPending && gAssocResult == kAssocPending && gAuthUpper == 0x10u && gJoinAttemptId == attemptBefore);
+        assert(gJoinPending && gAssocResult == kAssocPending && gAuthUpper == 0x10u && gAssocEpoch == attemptBefore);
     }
     // Regression 18 (R8 Imp 3): real DISCONNECT teardown persisted > 10 s returns ETIMEDOUT instead of ACK-only scan!
-    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = true; physical.state = NW_STA_IDLE;
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; ui = Disconnect; physical.state = NW_STA_IDLE;
     {
         __atomic_store_n(&gLastDisconnectMs, 1ull, __ATOMIC_RELEASE);
         mock_now_ms = 20000ull; // > kLinkSuppressedMaxMs (10000 ms)
         uint8_t scanBuf[1600]{};
         apple80211req srq{}; srq.req_len = sizeof scanBuf; srq.req_data = reinterpret_cast<test_user_addr_t>(scanBuf);
         assert(scan(srq) == ETIMEDOUT);
-        disconnect_queued = false;
+        ui = Empty;
         __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
     }
     // Regression 19 (R8 Imp 5): full gPendingAssocQueue rejects new kAssociate with EBUSY instead of dropping owned kEvAssocDone!
-    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false; physical.state = NW_STA_IDLE;
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; ui = Empty; physical.state = NW_STA_IDLE;
     {
         supp_lock();
         gPendingAssocHead = 0; gPendingAssocTail = 0;
@@ -724,7 +893,7 @@ int main() {
     }
     // ---- Round 9 deterministic interleaving regressions (Findings 1..7) ----
     // R9.1 (Interleaving 1): Fast off/on + stale A authorization for a different SSID/BSSID must be rejected even when B is pending.
-    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false; connect_error = 0;
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; ui = Empty; connect_error = 0;
     physical = {}; physical.state = NW_STA_IDLE;
     {
         apple80211req arqB = fixture(656, 0, 0);
@@ -742,7 +911,7 @@ int main() {
     // R9.2 (Interleaving 2): A established UP -> on_link_lost() arrives while B is in-flight -> B's auth is preserved
     // AND A's DOWN is STILL published (never stranded UP even if a new join fails synchronously).
     {
-        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false;
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; ui = Empty;
         physical = {}; physical.state = NW_STA_IDLE;
         apple80211req arqB = fixture(656, 32, 6);
         assert(associate(arqB) == 0);
@@ -773,7 +942,7 @@ int main() {
     {
         gPower = true; gHwPowerOn = true; gLinkSuppressed = false;
         physical = {}; physical.state = NW_STA_IDLE;
-        disconnect_queued = true;
+        ui = Disconnect;
         __atomic_store_n(&gPowerOnPending, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
         uint8_t sw[128]{}; apple80211req sr = {sizeof sw, reinterpret_cast<user_addr_t>(sw)};
@@ -781,14 +950,14 @@ int main() {
         assert(scan(sr) == EBUSY);
         assert(scan_calls == scBefore);
         assert(__atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE) != 0ull);
-        disconnect_queued = false;
+        ui = Empty;
         __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
     }
 
     // R9.4 (Interleaving 4): Driver DISCONNECT lands between teardown pre-check and nw_wifi_scan_frequencies ->
     // post-submit check avoids falsely stamping gLastPsScanMs!
     {
-        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false;
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; ui = Empty;
         __atomic_store_n(&gPowerOnPending, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
         physical = {}; physical.state = NW_STA_IDLE;
@@ -800,12 +969,12 @@ int main() {
         assert(!scan_active());
         assert(gLastPsScanMs == 0);
         assert(__atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE) != 0ull);
-        disconnect_queued = false;
+        ui = Empty;
         __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
         scan_mark_done();
     }
 
-    // R9.5 (Interleaving 5): Power-on clears gLastDisconnectMs and sets gPowerOnPending=1; a late stale
+    // R9.5 (Interleaving 5): Power-on clears gLastDisconnectMs and publishes its cycle. A late stale
     // on_link_lost() arriving after power-on MUST NOT write gLastDisconnectMs, so scan does not fail with EBUSY!
     {
         gPower = false; gHwPowerOn = false; gLinkSuppressed = true;
@@ -814,17 +983,23 @@ int main() {
         physical = {}; physical.state = NW_STA_OFF;
         uint32_t onReq[6]{}; onReq[2] = 1;
         apple80211req prOn = {sizeof onReq, reinterpret_cast<user_addr_t>(onReq)};
+        // Sampling an empty slot just before the write must not retire
+        // the token for the radio request that is about to be queued.
+        ui = Empty; radio_pending = false;
+        power_on_hook = [](bool submitted) {
+            if (!submitted) (void)try_worker_step(nullptr);
+        };
         assert(power(prOn) == 0);
+        power_on_hook = nullptr;
         assert(__atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE) == 0ull);
-        assert(__atomic_load_n(&gPowerOnPending, __ATOMIC_ACQUIRE) == 1u);
-        disconnect_queued = true;
-        physical.state = NW_STA_IDLE;
+        assert(sheng_wifi_pending_power_cycle() == gPowerCycle && gPowerCycle != 0);
+        assert(radio_pending && ui == Empty);
         on_link_lost(3);
         assert(__atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE) == 0ull);
         mock_now_ms += 120000;
         uint8_t sw[128]{}; apple80211req sr = {sizeof sw, reinterpret_cast<user_addr_t>(sw)};
         assert(scan(sr) == 0);
-        disconnect_queued = false;
+        radio_pending = false; ui = Empty; scan_waiting = false;
         scan_mark_done();
     }
 
@@ -859,7 +1034,7 @@ int main() {
 
     // R9.8 (Finding 1 residual): a stale FAILURE whose snapshot still names a different network must not clear a newer pending join.
     {
-        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false; connect_error = 0;
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; ui = Empty; connect_error = 0;
         physical = {}; physical.state = NW_STA_IDLE;
         apple80211req arqB = fixture(656, 0, 0);
         assert(associate(arqB) == 0 && gJoinPending);
@@ -876,7 +1051,7 @@ int main() {
 
     // R9.9 (Finding 1 residual): a success whose UP snapshot carries neither SSID nor BSSID is not attributable to the target.
     {
-        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false; connect_error = 0;
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; ui = Empty; connect_error = 0;
         physical = {}; physical.state = NW_STA_IDLE;
         apple80211req arqB = fixture(656, 0, 0);
         assert(associate(arqB) == 0 && gJoinPending);
@@ -892,7 +1067,7 @@ int main() {
 
     // R9.10 (Finding 3 residual): post-submit teardown older than 10 s returns ETIMEDOUT, not success.
     {
-        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false;
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; ui = Empty;
         __atomic_store_n(&gPowerOnPending, 0u, __ATOMIC_RELEASE);
         physical = {}; physical.state = NW_STA_IDLE;
         gLastPsScanMs = 0;
@@ -904,12 +1079,12 @@ int main() {
         scan_inject_disconnect = true;
         uint8_t sw[128]{}; apple80211req sr = {sizeof sw, reinterpret_cast<user_addr_t>(sw)};
         assert(scan(sr) == EBUSY);
-        assert(disconnect_queued);
+        assert(ui == Disconnect);
         mock_now_ms += 10000;
         assert(scan(sr) == ETIMEDOUT);
         assert(!scan_active());
         assert(gLastPsScanMs == 0);
-        disconnect_queued = false;
+        ui = Empty;
         __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
         scan_mark_done();
     }
@@ -917,7 +1092,7 @@ int main() {
     // R9.11 (Finding 5 gap): user kAssociate while an auto-join is authorized and the driver is still below AUTH returns EBUSY
     // and does not submit a second CONNECT. Once the driver shows AUTH, legitimate re-association still switches.
     {
-        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false; connect_error = 0;
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; ui = Empty; connect_error = 0;
         physical = {}; physical.state = NW_STA_IDLE;
         apple80211req arq = fixture(656, 0, 0);
         supp_lock();
@@ -927,13 +1102,13 @@ int main() {
         calls = 0;
         assert(associate(arq) == EBUSY && calls == 0 && gActiveJoinAllowed);
         physical.state = NW_STA_AUTH;
-        disconnect_queued = false; hold_disconnect = false;
+        ui = Empty; hold_disconnect = false;
         assert(associate(arq) == 0 && calls == 1 && gJoinPending && !gJoinIsAuto);
     }
 
     // R9.7 (Finding 5): wifi-aj=2 auto-join completion after gUserJoin=true MUST succeed and publish UP without kEvAssocDone!
     {
-        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false;
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; ui = Empty;
         __atomic_store_n(&gUserJoin, true, __ATOMIC_RELEASE);
         supp_lock();
         __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
@@ -951,10 +1126,413 @@ int main() {
         for (const auto &ev : sent) assert(ev.code != kEvAssocDone);
     }
 
-        puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise, R7/R8/R9 concurrency regressions, and Apple80211 status IOCTLs");
+    // Delay A's failure until after a rapid power cycle and B's submission.
+    // The UI slot and radio slot are independent. The old DISCONNECT is
+    // overwritten by power-on, which must still allow a real scan.
+    {
+        auto b = fixture(656, 0, 0);
+        wire[0x14] = 'A';
+        assert(associate(b) == 0 && join_waiting);
+        clear_connection(); ui = Disconnect;
+        const auto cycleA = gJoinPowerCycle;
+        off[2] = 0; assert(power(pr) == 0 && !gJoinPending);
+        assert(event_count(kEvAssocDone) == 1);
+        off[2] = 1; assert(power(pr) == 0 && gPowerCycle != cycleA);
+        assert(ui == Empty && radio_pending && gPowerOnPending && !gLastDisconnectMs);
+        sent.clear();
+        on_connect_done(NW_RES_TIMEOUT);
+        on_link_lost(8);
+        assert(sent.empty() && gPowerOnPending && !gLastDisconnectMs);
+        const unsigned queuedBefore = scans_queued;
+        assert(scan(sr) == 0 && ui == Scan && scans_queued == queuedBefore + 1);
+        radio_pending = false; finish_scan();
+        wire[0x14] = 'B';
+        connect_hook = [] {
+            assert(!gJoinPending && !gActiveJoinAllowed);
+            reject_worker_step();
+            // Even if an old REPORT_RESULT has written DISCONNECT after the
+            // final check, CONNECT replaces it and synchronously installs B.
+            clear_connection(); ui = Disconnect;
+        };
+        assert(associate(b) == 0 && gJoinPending && gActiveJoinAllowed);
+        connect_hook = nullptr;
+        assert(ui == Join && physical.state == NW_STA_AUTH && physical.ssid[0] == 'B');
+        assert(gJoinPowerCycle == gPowerCycle && !gPowerOnPending);
+        sent.clear();
+        const auto epoch = gAssocEpoch;
+        for (unsigned state : {NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP}) {
+            physical.state = state;
+            if (state >= NW_STA_ASSOC) memcpy(physical.bssid, seen_bssid, 6);
+            on_connect_done(NW_RES_REJECTED);
+            assert(gJoinPending && gActiveJoinAllowed && gAssocResult == kAssocPending);
+            assert(!gLastDisconnectMs && gAssocEpoch == epoch && sent.empty());
+        }
+        authorize();
+        assert(event_count(kEvAssocDone) == 1 && gLinkUpEstablished && !gJoinPending);
+    }
+    // Radio-on drains between steps, before any JOIN or scan admission.
+    // A later stale failure queues a real DISCONNECT that fails to drain.
+    {
+        auto old = fixture(656, 0, 0);
+        assert(associate(old) == 0);
+        off[2] = 0; assert(power(pr) == 0);
+        off[2] = 1; assert(power(pr) == 0 && radio_pending && gPowerOnPending);
+        worker_step([] { radio_pending = false; });
+        assert(!gPowerOnPending && !gLastDisconnectMs);
+        worker_step([] {
+            clear_connection(); ui = Disconnect;
+            on_connect_done(NW_RES_TIMEOUT);
+        });
+        assert(!gLastDisconnectMs && !gPowerOnPending && ui == Disconnect);
+        const unsigned before = scan_calls;
+        const auto first = mock_now_ms;
+        const auto air = gAir;
+        const auto ps = gLastPsScanMs;
+        assert(scan(sr) == EBUSY && gLastDisconnectMs == first);
+        mock_now_ms += 10000;
+        assert(scan(sr) == ETIMEDOUT && gLastDisconnectMs == first);
+        assert(scan_calls == before && !ack_pending && !scan_active() && ui == Disconnect);
+        assert(!memcmp(&air, &gAir, sizeof air) && gLastPsScanMs == ps);
+    }
+    // Delay publication at each power-on site. Without the admission guard,
+    // both steps run inside nw_wifi_power() and the caller mistakes the
+    // queued DISCONNECT for a radio request when it resumes.
+    enum PowerPath { Ioctl, DeferredWake, SleepWake };
+    for (auto path : {Ioctl, DeferredWake, SleepWake})
+    for (bool inFlight : {false, true})
+    for (bool contended : {false, true}) {
+        auto old = fixture(656, 0, 0);
+        assert(associate(old) == 0);
+        if (path != SleepWake) {
+            off[2] = 0; assert(power(pr) == 0);
+        }
+        if (path != Ioctl) {
+            sleep_radio_request(1);
+            assert(gSleepRadioOff == (path == SleepWake));
+        }
+        off[2] = 1;
+        if (path == DeferredWake) assert(power(pr) == 0 && gPower && !gHwPowerOn);
+        worker_step([] { radio_pending = false; ui = Empty; });
+        assert(!gHwPowerOn && !gPowerOnPending && !gJoinPending);
+        if (inFlight) {
+            running = &worker;
+            assert(sheng_wifi_station_try_enter() && !sheng_wifi_pending_power_cycle());
+            running = &caller;
+        }
+        const int beforePower = power_calls;
+        power_on_hook = pause_power_on;
+        if (path == Ioctl) assert(power(pr) == 0);
+        else sleep_radio_request(0);
+        power_on_hook = nullptr;
+        assert(power_calls == beforePower + 1 && last_power && !sleep_radio_held());
+        // Retry only the steps that could not enter during submission.
+        if (radio_pending) {
+            assert(gPowerOnPending == gPowerCycle && !inFlight);
+            worker_step(drain_radio_on);
+        }
+        if (ui == Empty) worker_step(report_old_failure);
+        assert(!radio_pending && ui == Disconnect && hold_disconnect && !gLastDisconnectMs);
+        if (contended) {
+            running = &worker;
+            assert(sheng_wifi_station_try_enter());
+            running = &caller;
+        }
+        const auto first = mock_now_ms;
+        const auto air = gAir;
+        const auto ps = gLastPsScanMs;
+        const unsigned before = scan_calls, acks = scans_acked;
+        assert(scan(sr) == EBUSY && gLastDisconnectMs == first);
+        mock_now_ms += 9999;
+        assert(scan(sr) == EBUSY && gLastDisconnectMs == first);
+        ++mock_now_ms;
+        assert(scan(sr) == ETIMEDOUT && gLastDisconnectMs == first);
+        assert(!gPowerOnPending && ui == Disconnect && !scan_active() && !ack_pending);
+        assert(scan_calls == before && scans_acked == acks && !scan_waiting);
+        assert(!memcmp(&air, &gAir, sizeof air) && gLastPsScanMs == ps);
+        assert(!gPowerSubmitLock && !gSuppLock);
+        if (contended) {
+            running = &worker;
+            assert(gStationOwner == &worker);
+            sheng_wifi_station_leave();
+            running = &caller;
+        }
+        assert(!gStationOwner);
+    }
+    // A step that spans another OFF/ON cannot retire that newer cycle,
+    // even when the driver drains it before returning to the board.
+    {
+        (void)fixture(656, 0, 0);
+        off[2] = 0; assert(power(pr) == 0);
+        off[2] = 1; assert(power(pr) == 0);
+        const auto old = gPowerCycle;
+        worker_step(nullptr);
+        assert(radio_pending && gPowerOnPending == old);
+        worker_step([] {
+            running = &caller;
+            uint32_t req[6] = {1, 1, 0};
+            apple80211req p = {sizeof req, reinterpret_cast<user_addr_t>(req)};
+            assert(power(p) == 0);
+            req[2] = 1; assert(power(p) == 0);
+            running = &worker;
+            radio_pending = false;
+        });
+        assert(gPowerCycle != old && gPowerOnPending == gPowerCycle);
+        // The new owner's first step can itself dispatch a stale failure.
+        // Its already-drained radio must be recognized before that dispatch.
+        gLastDisconnectMs = 1;
+        worker_step([] { ui = Disconnect; on_connect_done(NW_RES_REJECTED); });
+        assert(!gPowerOnPending && !gLastDisconnectMs);
+        assert(scan(sr) == EBUSY && gLastDisconnectMs == mock_now_ms);
+
+        // A concurrent publisher must not make the worker spin or lose
+        // the drain. Only the matching cycle may clear the pending token.
+        off[2] = 0; assert(power(pr) == 0);
+        off[2] = 1; assert(power(pr) == 0);
+        power_lock(); supp_lock();
+        running = &worker;
+        radio_pending = false;
+        assert(sheng_wifi_station_try_enter());
+        sheng_wifi_observe_power_on(old);
+        sheng_wifi_station_leave();
+        assert(gPowerOnPending == gPowerCycle && gSuppLock);
+        running = &caller;
+        worker_step(nullptr);
+        assert(!gPowerOnPending && !gLastDisconnectMs && gSuppLock && gPowerSubmitLock);
+        supp_unlock(); power_unlock();
+    }
+    // The worker retires radio-on after the contended scan sampled the
+    // driver's combined pending bit, while the scan still holds both locks.
+    {
+        (void)fixture(656, 0, 0);
+        off[2] = 0; assert(power(pr) == 0);
+        off[2] = 1; assert(power(pr) == 0);
+        running = &worker;
+        assert(sheng_wifi_station_try_enter());
+        running = &caller;
+        radio_drain_hook = [] {
+            assert(gPowerSubmitLock && gSuppLock && gStationOwner == &worker);
+            radio_drain_hook = nullptr;
+            running = &worker;
+            radio_pending = false;
+            sheng_wifi_observe_power_on(gPowerCycle);
+            sheng_wifi_station_leave();
+            running = &caller;
+        };
+        const auto before = scan_calls;
+        assert(scan(sr) == EBUSY && !radio_drain_hook && scan_calls == before);
+        assert(!gPowerOnPending && !gLastDisconnectMs);
+    }
+    // JOIN without a scan proves the radio request drained. The next
+    // autonomous teardown starts a fresh 10 s budget even before link_lost.
+    {
+        auto b = fixture(656, 0, 0);
+        off[2] = 0; assert(power(pr) == 0);
+        off[2] = 1; assert(power(pr) == 0 && gPowerOnPending && radio_pending);
+        radio_pending = false;
+        gLastDisconnectMs = 1;
+        assert(associate(b) == 0 && !gPowerOnPending && !gLastDisconnectMs);
+        gPowerOnPending = 1; gLastDisconnectMs = 2;
+        authorize();
+        assert(!gPowerOnPending && !gLastDisconnectMs);
+        mock_now_ms += 120000;
+        clear_connection(); ui = Disconnect;
+        const auto before = scan_calls;
+        assert(scan(sr) == EBUSY && scan_calls == before && gLastDisconnectMs == mock_now_ms);
+        const auto first = gLastDisconnectMs;
+        mock_now_ms += 9999;
+        on_link_lost(7);
+        assert(gLastDisconnectMs == first && scan(sr) == EBUSY);
+        ++mock_now_ms;
+        assert(scan(sr) == ETIMEDOUT && scan_calls == before);
+        ui = Empty;
+        assert(scan(sr) == 0 && !gLastDisconnectMs);
+        finish_scan();
+        assert(associate(b) == 0);
+        clear_connection(); ui = Disconnect;
+        assert(scan(sr) == EBUSY);
+        const auto firstFailure = gLastDisconnectMs;
+        mock_now_ms += 5000;
+        on_connect_done(NW_RES_TIMEOUT);
+        assert(!gJoinPending && gLastDisconnectMs == firstFailure);
+        mock_now_ms += 5000;
+        assert(scan(sr) == ETIMEDOUT);
+    }
+    // The worker can hold the station gate across a long interface teardown.
+    // Only its own reentrant request may bypass protected timeout accounting.
+    {
+        (void)fixture(656, 0, 0);
+        const unsigned before = scan_calls;
+        const uint64_t first = mock_now_ms;
+        running = &worker;
+        assert(sheng_wifi_station_try_enter());
+        assert(scan(sr) == EBUSY && !sleep_ms && !gLastDisconnectMs);
+        running = &caller;
+        assert(scan(sr) == EBUSY && scan_calls == before && !gLastDisconnectMs);
+        ui = Disconnect;
+        teardown_active = hold_disconnect = true;
+        assert(scan(sr) == EBUSY && gLastDisconnectMs == first);
+        mock_now_ms += 9999;
+        assert(scan(sr) == EBUSY && gLastDisconnectMs == first);
+        ++mock_now_ms;
+        assert(scan(sr) == ETIMEDOUT && gLastDisconnectMs == first);
+        assert(gStationOwner == &worker && scan_calls == before && !scan_active());
+        assert(!gPowerSubmitLock && !gSuppLock);
+        running = &worker;
+        sheng_wifi_station_leave();
+        running = &caller;
+        assert(scan(sr) == ETIMEDOUT && scan_calls == before);
+    }
+    // Drive ACK-only, merge, synchronous rejection and a later generation.
+    {
+        (void)fixture(656, 0, 0);
+        gAir = {}; gLastPsScanMs = 0;
+        const unsigned acks = scans_acked, merges = scans_merged;
+        scan_inject_disconnect = true;
+        scan_hook = reject_worker_step;
+        assert(scan(sr) == EBUSY && scans_acked == acks + 1 && ack_pending);
+        assert(!scan_active() && !gLastPsScanMs && !gAir.every_ms);
+        const ScanStart old{gScanState | 1u, true};
+        finish_scan(); ui = Empty;
+        assert(scan(sr) == 0 && scan_active() && scan_waiting);
+        const auto active = gScanState;
+        scan_rollback(old);
+        assert(gScanState == active && active != old.generation);
+        const uint64_t air = gLastPsScanMs;
+        ++mock_now_ms;
+        scan_inject_disconnect = true;
+        assert(scan(sr) == EBUSY && scans_merged == merges + 1);
+        assert(gScanState == active && gLastPsScanMs == air);
+        ui = Empty; scan_error = -1;
+        assert(scan(sr) == ENETDOWN && gScanState == active);
+        scan_error = 0; scan_hook = nullptr;
+        cached_scan_done(nullptr, nullptr);
+        assert(gScanState == active);
+        finish_scan();
+        assert(!scan_active());
+        // Force completion + a new start inside the failed submission, so
+        // even moving rollback under power_lock cannot mask a missing CAS.
+        scan_inject_disconnect = true;
+        scan_hook = [] {
+            assert(ack_pending); finish_scan();
+            assert(scan_mark_start().started);
+        };
+        assert(scan(sr) == EBUSY && scan_active());
+        scan_hook = nullptr; scan_mark_done();
+    }
+    // A scan cancelled by level-1 sleep must not absorb the first wake scan.
+    {
+        (void)fixture(656, 0, 0);
+        sheng_wifi_sleep_off_enabled = 1;
+        assert(scan(sr) == 0 && scan_active());
+        const uint32_t before = gScanState;
+        sleep_radio_request(1);
+        assert(gSleepScanState == before && !scan_waiting && ack_pending);
+        sleep_radio_request(0);
+        assert(!scan_active() && !sleep_radio_held());
+        finish_scan();
+        assert(scan(sr) == 0 && scan_active() && gScanState != before);
+        finish_scan();
+        sheng_wifi_sleep_off_enabled = 2;
+    }
+    // Production autoJoin and sleep gate. A daemon leave is ignored in
+    // mode 2. Real sleep cancels AUTH and both join paths work after wake.
+    {
+        auto user = fixture(656, 0, 0);
+        mock_bss_count = 1; auto_network = true;
+        off[2] = 0; assert(power(pr) == 0);
+        off[2] = 1; assert(power(pr) == 0 && gPowerOnPending);
+        radio_pending = false; gLastDisconnectMs = 1;
+        autoJoin(nullptr, 0);
+        assert(gKeepJoin && gActiveJoinAllowed && gJoinIsAuto && !gJoinPending && join_waiting);
+        assert(!gPowerOnPending && !gLastDisconnectMs && ui == Join);
+        assert(disconnect_user() == 0 && gActiveJoinAllowed && join_waiting);
+        sent.clear();
+        sleep_radio_request(1);
+        assert(gSleepRadioOff && sleep_radio_held() && !gHwPowerOn && !join_waiting);
+        assert(!gJoinPending && !gActiveJoinAllowed && !gTargetSsidLen && !gHasTargetBssid && gKeepJoin);
+        assert(!event_count(kEvAssocDone) && gM3Phase == ShengM3EnterConfirmed);
+        sleep_radio_request(0);
+        assert(gPowerOnPending && !sleep_radio_held() && gHwPowerOn && radio_pending);
+        assert(associate(user) == 0 && gJoinPending && !gJoinIsAuto);
+        sent.clear();
+        sleep_radio_request(1);
+        assert(!gJoinPending && !gActiveJoinAllowed && event_count(kEvAssocDone) == 1);
+        sleep_radio_request(0);
+        on_connect_done(NW_RES_TIMEOUT);
+        assert(gPowerOnPending && !gLastDisconnectMs && event_count(kEvAssocDone) == 1);
+        autoJoin(nullptr, 0);
+        assert(gActiveJoinAllowed && gJoinIsAuto && join_waiting);
+        authorize();
+        assert(gLinkUpEstablished && (if_flags & IFF_RUNNING));
+        off[2] = 0; assert(power(pr) == 0);
+        assert(gKeepJoin && !gLinkUpEstablished && !(if_flags & IFF_RUNNING));
+        off[2] = 1; assert(power(pr) == 0);
+        autoJoin(nullptr, 0);
+        assert(gActiveJoinAllowed && gJoinIsAuto);
+        off[2] = 0; assert(power(pr) == 0 && !gActiveJoinAllowed && !gTargetSsidLen);
+        off[2] = 1; assert(power(pr) == 0 && associate(user) == 0);
+        auto_network = false; mock_bss_count = 0; gKeepJoin = false;
+    }
+    // Run the real M3 code against one request slot. Reverse direction
+    // while ENTER and EXIT are busy, then release the previous operation.
+    {
+        const int startEnter = enters, startExit = exits;
+        hold_enter = true;
+        sleep_radio_request(1);
+        assert(gM3Phase == ShengM3EnterPending && enters == startEnter + 1);
+        sleep_radio_request(0);
+        assert(gSleepRadioOff && gM3Phase == ShengM3ExitUncertain && exits == startExit);
+        sleep_radio_request(1);
+        assert(enters == startEnter + 1);
+        hold_enter = false; hold_exit = true; m3_state = NW_M3_SUSPENDED;
+        sleep_radio_request(0);
+        assert(exits == startExit + 1 && gSleepRadioOff && !gHwPowerOn);
+        sleep_radio_request(1); sleep_radio_request(0);
+        assert(enters == startEnter + 1 && exits == startExit + 1 && sleep_radio_held());
+        hold_exit = false; m3_state = NW_M3_AWAKE;
+        sleep_radio_request(0);
+        assert(!sleep_radio_held() && gHwPowerOn && gM3Phase == ShengM3Idle);
+    }
+    // Admission never sleeps in the worker or while holding either lock.
+    {
+        auto b = fixture(656, 0, 0);
+        running = &worker;
+        assert(sheng_wifi_station_try_enter());
+        assert(!lock_station_submission());
+        running = &caller;
+        sleep_hook = [] {
+            sleep_hook = nullptr;
+            running = &worker; sheng_wifi_station_leave(); running = &caller;
+        };
+        assert(associate(b) == 0 && !sleep_hook && !gStationOwner);
+        assert(scan(sr) == EBUSY && ui == Join);
+        authorize();
+        clear_connection();
+        connect_error = -1;
+        connect_hook = reject_worker_step;
+        assert(associate(b) == EINVAL && !gLinkUpEstablished && !(if_flags & IFF_RUNNING));
+        connect_hook = nullptr;
+        const auto count = sent.size();
+        on_link_lost(8);
+        assert(sent.size() == count);
+    }
+    // A producer re-enters on every BSD event until the 64-round drain
+    // budget runs out. The preallocated continuation must finish the queue.
+    {
+        sent.clear(); continuations = 65;
+        gLinkDrainAsync = thread_call_allocate(link_drain_async_cb, nullptr);
+        event_hook = reenter_publisher;
+        schedule_link_state(++gAssocEpoch, false, false, false, 0);
+        assert(async_queued && sent.size() == 64 && !gLinkDrainOwner && gDesiredLinkDirty);
+        async_queued = false;
+        link_drain_async_cb(nullptr, nullptr);
+        assert(!async_queued && !gDesiredLinkDirty && sent.size() == 66 && !gLinkDrainOwner);
+        event_hook = nullptr;
+    }
+    puts("PASS: Apple80211 fixtures, JOIN ownership, radio drain, delayed power-on publication, contended teardown, scan generations, auto-join, sleep/M3 and async drain");
 }
 '''
-unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + ps_helper + notifications + callbacks + power + power_get + scan + auth + ps_set + cipher_key_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
+unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + ps_helper + station_gate + submission + notifications + callbacks + sleep_runtime + auto_join + power + power_get + scan + auth + ps_set + cipher_key_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
 (out / 'test.cpp').write_text(unit)
 subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
                 '-fsanitize=address,undefined', '-I', str(root / 'drivers/Ath12kWifi/include'), '-I', str(root / 'package'),
@@ -962,5 +1540,6 @@ subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '
 subprocess.run([str(out / 'test')], check=True)
 (out / 'report.json').write_text(json.dumps({
     'passed': True, 'source_sha256': hashlib.sha256(source.encode()).hexdigest(),
+    'probe_sha256': hashlib.sha256(probe.encode()).hexdigest(),
     'copyin_and_station_substituted': True, 'hardware_verified': False,
 }, indent=2) + '\n')

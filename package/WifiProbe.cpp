@@ -90,6 +90,10 @@ volatile uint32_t native_wifi_aspm[6];}
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
+extern "C" bool sheng_wifi_station_try_enter(void);
+extern "C" uint64_t sheng_wifi_pending_power_cycle(void);
+extern "C" void sheng_wifi_observe_power_on(uint64_t cycle);
+extern "C" void sheng_wifi_station_leave(void);
 extern "C" void sheng_wifi_awdl_start(const uint8_t mac[6]) __attribute__((weak_import));
 #include "ShengPowerBus.h"
 namespace {
@@ -1615,7 +1619,18 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
             continue;
         }
         const uint64_t began = pNowNs();
-        const int busy = nw_wifi_step();
+        // A submitter may be checking and filling the station's single UI slot.
+        // Never wait for it here. Retry through the usual busy-loop yield path.
+        int busy = 1;
+        if (sheng_wifi_station_try_enter()) {
+            const uint64_t cycle = sheng_wifi_pending_power_cycle();
+            // A step spanning OFF/ON may have drained a request it did not
+            // own. Check before dispatching another station event as well.
+            if (cycle) sheng_wifi_observe_power_on(cycle);
+            busy = nw_wifi_step();
+            if (cycle) sheng_wifi_observe_power_on(cycle);
+            sheng_wifi_station_leave();
+        }
         const uint64_t stepNs = pNowNs() - began;
         activeNs += stepNs; rounds++;
         if (stepNs > longestStep) longestStep = stepNs;

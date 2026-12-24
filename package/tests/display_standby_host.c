@@ -355,14 +355,14 @@ static void test_mmio_ready_and_ungate_failure_contract(void)
     /* R7 Important 3: partial wake failure (ok=0, clocks ungated, panel_needs_init=0) retries cleanly and never strands mmio_ready=0 */
     er = sheng_disp_standby_after_exit_ex(SHENG_DISP_ACTION_EXIT_CLKGATE, 0, 0, 0, 0u);
     CHECK(er.next_state == SHENG_DISP_STATE_ASLEEP && er.need_retry == 1 && er.clear_wait_needed == 0);
-    CHECK(sheng_disp_publish_mmio_ready_after_exit(0, er.need_retry, er.next_state, 0, 0, 1u) == 0);
+    CHECK(sheng_disp_sync_readiness(er.next_state, 0, 0, 1u, 0).mmio_ready == 0);
     /* After exhausting MAX_TIMEOUTS with ungated clocks and passing audit, FAULTED publishes mmio_ready=1 so flips stay consistent */
     er = sheng_disp_standby_after_exit_ex(SHENG_DISP_ACTION_EXIT_CLKGATE, 0, 0, 0, SHENG_DISP_STANDBY_MAX_TIMEOUTS - 1u);
     CHECK(er.next_state == SHENG_DISP_STATE_FAULTED && er.need_retry == 0 && er.clear_wait_needed == 1);
-    CHECK(sheng_disp_publish_mmio_ready_after_exit(0, er.need_retry, er.next_state, 0, 0, 1u) == 1);
+    CHECK(sheng_disp_sync_readiness(er.next_state, 0, 0, 1u, 0).mmio_ready == 1);
     /* If clocks are STILL gated or audit fails, FAULTED publishes mmio_ready=0 */
-    CHECK(sheng_disp_publish_mmio_ready_after_exit(0, 0, SHENG_DISP_STATE_FAULTED, 0, 1, 1u) == 0);
-    CHECK(sheng_disp_publish_mmio_ready_after_exit(0, 0, SHENG_DISP_STATE_FAULTED, 0, 0, 0u) == 0);
+    CHECK(sheng_disp_sync_readiness(SHENG_DISP_STATE_FAULTED, 0, 1, 1u, 0).mmio_ready == 0);
+    CHECK(sheng_disp_sync_readiness(SHENG_DISP_STATE_FAULTED, 0, 0, 0u, 0).mmio_ready == 0);
 
     /* R8 Important 5: gated FAULTED reset routed to ASLEEP during system sleep (mode=OFF/AUDIT) MUST defer wake until wake_async */
     d = sheng_disp_standby_plan(SHENG_DISP_MODE_OFF, SHENG_DISP_STATE_ASLEEP, 0, 1, 0u);
@@ -379,7 +379,7 @@ static void test_mmio_ready_and_ungate_failure_contract(void)
     CHECK(d.action == SHENG_DISP_ACTION_EXIT_CLKGATE && d.next_state == SHENG_DISP_STATE_WAKING);
     er = sheng_disp_standby_after_exit_ex(d.action, 0, 0, 1, 0u);
     CHECK(er.next_state == SHENG_DISP_STATE_ASLEEP && er.need_retry == 1 && er.clear_wait_needed == 0);
-    CHECK(sheng_disp_publish_mmio_ready_after_exit(0, er.need_retry, er.next_state, 0, 1, 0u) == 0);
+    CHECK(sheng_disp_sync_readiness(er.next_state, 0, 1, 0u, 0).mmio_ready == 0);
 
     /* ---- Round 9 sequential-event tests tracking state, clocksGated, scanout/panel confirmation, waitNeeded, mmioReady ---- */
 
@@ -394,7 +394,7 @@ static void test_mmio_ready_and_ungate_failure_contract(void)
         struct sheng_disp_exit_result er9 = sheng_disp_standby_after_exit_r9(
             SHENG_DISP_ACTION_EXIT_CLKGATE, 0, 0, clocks_gated, rb_ok, 0u);
         state = er9.next_state;
-        CHECK(state == SHENG_DISP_STATE_AWAKE && er9.next_consec_timeouts == 1u && er9.clear_wait_needed == 0);
+        CHECK(state == SHENG_DISP_STATE_RECOVERY_PENDING && er9.need_retry && er9.next_consec_timeouts == 1u && er9.clear_wait_needed == 0);
         CHECK(sheng_disp_sleep_quiesce_can_power_off(state, scanout_active, panel_quiesced) == 0);
         struct sheng_disp_standby_decision d9 = sheng_disp_standby_plan(SHENG_DISP_MODE_CLKGATE, state, 1, 0, er9.next_consec_timeouts);
         CHECK(d9.action == SHENG_DISP_ACTION_ENTER_CLKGATE && d9.next_state == SHENG_DISP_STATE_SLEEPING);
@@ -407,7 +407,7 @@ static void test_mmio_ready_and_ungate_failure_contract(void)
         CHECK(rb_ok == 0);
         struct sheng_disp_exit_result er9 = sheng_disp_standby_after_exit_r9(
             SHENG_DISP_ACTION_EXIT_SOFT, 0, 0, 0, rb_ok, 0u);
-        CHECK(er9.next_state == SHENG_DISP_STATE_AWAKE && er9.clear_wait_needed == 0);
+        CHECK(er9.next_state == SHENG_DISP_STATE_RECOVERY_PENDING && er9.need_retry && er9.clear_wait_needed == 0);
         CHECK(sheng_disp_sleep_quiesce_can_power_off(er9.next_state, 0, 0) == 0);
         int rb_good = sheng_disp_exit_rollback_confirmed(1, 1);
         CHECK(rb_good == 1);
@@ -448,6 +448,241 @@ static void test_mmio_ready_and_ungate_failure_contract(void)
     }
 }
 
+static void test_recovery_targets(void)
+{
+    CHECK(!sheng_disp_sleep_quiesce_can_power_off(SHENG_DISP_STATE_ASLEEP, 1, 1));
+    CHECK(!sheng_disp_sleep_quiesce_can_power_off(SHENG_DISP_STATE_ASLEEP, 0, 0));
+    CHECK(sheng_disp_allow_null_state(kDispInitNotRequested));
+    CHECK(!sheng_disp_allow_null_state(kDispInitInitializing));
+    CHECK(!sheng_disp_allow_null_state(kDispInitFailed));
+    CHECK(!sheng_disp_allow_null_state(kDispInitReady));
+
+    struct sheng_disp_fault_reset_decision reset = sheng_disp_fault_reset_plan(0, 1, 1);
+    CHECK(reset.next_state == SHENG_DISP_STATE_RECOVERY_PENDING && reset.need_worker_restore);
+    CHECK(sheng_disp_fault_reset_plan(1, 1, 0).next_state == SHENG_DISP_STATE_RECOVERY_PENDING);
+    for (uint32_t mode = 0; mode <= SHENG_DISP_MODE_MAX; ++mode) {
+        uint32_t failures = 0;
+        while (failures < SHENG_DISP_STANDBY_MAX_TIMEOUTS) {
+            const uint32_t state = SHENG_DISP_STATE_RECOVERY_PENDING;
+            CHECK(!sheng_disp_sleep_quiesce_can_power_off(state, 0, 1));
+            CHECK(sheng_disp_wait_awake_plan(mode, state, 0) == SHENG_DISP_WAIT_WAKE);
+            CHECK(sheng_disp_wait_awake_plan(mode, state, 1) == SHENG_DISP_WAIT_SKIP_FLIP);
+            struct sheng_disp_readiness_sync rs = sheng_disp_sync_readiness(state, 0, 0, 1, 0);
+            CHECK(!rs.mmio_ready && rs.wait_needed);
+            struct sheng_disp_standby_decision d = sheng_disp_standby_plan(mode, state, 1, 1, failures);
+            if (mode < SHENG_DISP_MODE_SOFT) CHECK(d.action == SHENG_DISP_ACTION_NONE);
+            else CHECK(d.next_state == SHENG_DISP_STATE_SLEEPING);
+            d = sheng_disp_standby_plan(mode, state, 0, 0, failures);
+            CHECK(d.next_state == SHENG_DISP_STATE_WAKING);
+            struct sheng_disp_exit_result er = sheng_disp_standby_after_exit_r9(d.action, 0, 0, 0, 0, failures);
+            CHECK(er.next_consec_timeouts == failures + 1u);
+            ++failures;
+            if (failures == SHENG_DISP_STANDBY_MAX_TIMEOUTS)
+                CHECK(!er.need_retry && er.next_state == SHENG_DISP_STATE_FAULTED);
+            else CHECK(er.need_retry && er.next_state == state);
+        }
+    }
+}
+
+#ifdef SHENG_TEST_STANDBY_RUNTIME
+// Run the production wake, rollback, wait, control and diagnostic paths with
+// independent timing engines. A disable write need not clear ACTIVE.
+using IOLock = int;
+using IOMemoryMap = int;
+using IOBufferMemoryDescriptor = int;
+using event_t = void *;
+static volatile uint32_t sheng_system_sleeping;
+static bool cold, failCold, stallStart, suspended;
+static uint32_t timing[2], stuck, frame, initCalls, failDcs;
+static uint64_t now;
+static void IOLockLock(IOLock *) {}
+static void IOLockUnlock(IOLock *) {}
+static void thread_wakeup(event_t) {}
+static void assert_wait_deadline(event_t, int, uint64_t) {}
+static void thread_block(int) { now += 5000; }
+enum { THREAD_UNINT, THREAD_CONTINUE_NULL, NSEC_PER_MSEC = 1 };
+static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *t) { *t = n; }
+static uint64_t mach_absolute_time() { return now; }
+static uint64_t elapsedUs(uint64_t) { return 0; }
+static void IOLog(const char *, ...) {}
+static void IOSleep(unsigned ms) { now += ms; }
+static void IODelay(unsigned) {}
+static int sheng_panel_power_needs_init() { return cold; }
+static unsigned biasCuts, clockGates;
+static int sheng_panel_power_wanted(int) { return 1; }
+static int sheng_panel_power_off() {
+    CHECK(!timing[0] && !timing[1]);
+    ++biasCuts;
+    return 0;
+}
+bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
+bool sheng_dp_dpu_is_active(void) { return false; }
+void sheng_touch_post_display_wake(void) {}
+static int panelSend;
+static uint32_t rd32(uintptr_t, uint32_t reg) {
+    if (reg == SHENG_DISP_CC_MDSS_GDSC) return SHENG_DISP_CC_GDSC_PWR_ON;
+    if (reg == SHENG_DISP_CC_MDP_CBCR) return SHENG_DISP_CC_CBCR_ENABLE;
+    if (reg == SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_STATUS) return timing[0];
+    if (reg == SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_STATUS) return timing[1];
+    if (reg == SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_FRAME_COUNT && !stallStart) return ++frame;
+    return 0;
+}
+static void wr32(uintptr_t, uint32_t reg, uint32_t val) {
+    for (unsigned i = 0; i < 2; ++i) {
+        if (reg == (i ? SHENG_DISP_INTF2_OFF : SHENG_DISP_INTF1_OFF) + SHENG_DISP_INTF_TIMING_EN &&
+            (val || !(stuck & (1u << i)))) timing[i] = val;
+    }
+}
+#include "standby-state.inc"
+static void sampleAuditLocked(StandbyState *st) { st->audit.mmio_ready = 1; }
+static bool captureBaselineIfNeeded(StandbyState *) { return true; }
+static void restoreDsiVideoRegs(StandbyState *) {}
+static void vblankSuspend(StandbyState *) { suspended = true; }
+static void vblankResume(StandbyState *) { suspended = false; }
+static bool gateDispCcClocks(StandbyState *st) {
+    CHECK(!timing[0] && !timing[1] && isPanelQuiesced(st));
+    ++clockGates;
+    setClocksGated(st, true);
+    return true;
+}
+static bool ungateDispCcClocks(StandbyState *st) { setClocksGated(st, false); return true; }
+static void dsiSwReset(StandbyState *, unsigned) {}
+static void setupDsiLpCmd(StandbyState *) { CHECK(!timing[0] && !timing[1]); }
+static int sheng_panel_power_on(int, StandbyState *) {
+    CHECK(!timing[0] && !timing[1]);
+    ++initCalls;
+    cold = failCold;
+    return cold ? -1 : 0;
+}
+static bool sendDualDsiDcsShort(StandbyState *, unsigned cmd, bool) {
+    return !(failDcs & (1u << (cmd & 15u)));
+}
+#include "standby-runtime.inc"
+
+static void attempt_wake(StandbyState *st) {
+    auto d = sheng_disp_standby_plan(st->mode, st->state, st->wantOff, 0, st->audit.consec_timeouts);
+    CHECK(d.next_state == SHENG_DISP_STATE_WAKING);
+    st->state = d.next_state;
+    bool confirmed = false;
+    const bool ok = executeExitStandby(st, st->audit.consec_timeouts + 1 >= SHENG_DISP_STANDBY_MAX_TIMEOUTS, &confirmed);
+    auto r = sheng_disp_standby_after_exit_r9(d.action, ok, cold, isClocksGated(st), confirmed, st->audit.consec_timeouts);
+    st->restoreFailed = !ok;
+    st->audit.consec_timeouts = r.next_consec_timeouts;
+    st->state = r.next_state;
+    sampleAuditLocked(st);
+    syncMmioReadyLocked(st, true);
+}
+static void check_blocked(StandbyState *st) {
+    CHECK(st->state == SHENG_DISP_STATE_RECOVERY_PENDING && gStandbyWaitNeeded);
+    CHECK(!sheng_display_standby_mmio_ready() && !sheng_display_standby_wait_awake());
+    char row[256];
+    CHECK(sheng_display_standby_diag_row(0, row, sizeof row));
+    CHECK(!sheng_display_standby_mmio_ready() && gStandbyWaitNeeded && !standbyWaitAwakeSlow());
+    CHECK(!sheng_disp_sleep_quiesce_can_power_off(st->state, isScanoutActive(st), isPanelQuiesced(st)));
+}
+static void test_runtime_recovery(void) {
+    gState = nullptr;
+    gInitState = kDispInitNotRequested;
+    CHECK(standbyWaitAwakeSlow() && sheng_display_standby_wait_awake());
+    // Before the initial guard stores become visible, old fast-path values
+    // must not let a waiter through during initialization or after failure.
+    gMmioReady = 1;
+    gStandbyWaitNeeded = 0;
+    gInitState = kDispInitInitializing;
+    CHECK(!sheng_display_standby_wait_awake());
+    gInitState = kDispInitFailed;
+    CHECK(!sheng_display_standby_wait_awake());
+    gMmioReady = 0;
+    gStandbyWaitNeeded = 1;
+    for (unsigned stage = kDispInitInitializing; stage <= kDispInitReady; ++stage) {
+        gInitState = stage;
+        CHECK(!standbyWaitAwakeSlow() && !sheng_display_standby_wait_awake());
+        CHECK(gStandbyWaitNeeded && !gMmioReady);
+    }
+    StandbyState st{};
+    IOLock lock = 0;
+    st.lock = &lock;
+    st.active = st.workerStarted = true;
+    st.mode = SHENG_DISP_MODE_CLKGATE;
+    st.state = SHENG_DISP_STATE_ASLEEP;
+    st.panelQuiesced = st.clocksGated = 1;
+    gState = &st;
+    cold = failCold = suspended = true;
+    attempt_wake(&st);
+    attempt_wake(&st);
+    CHECK(st.state == SHENG_DISP_STATE_ASLEEP && !isScanoutActive(&st) && suspended);
+    attempt_wake(&st);
+    CHECK(st.state == SHENG_DISP_STATE_FAULTED && timing[0] && timing[1] && cold);
+    CHECK(sheng_display_standby_mmio_ready() && sheng_display_standby_wait_awake());
+    CHECK(sheng_display_standby_control(1, SHENG_DISP_MODE_CLKGATE) == 0);
+    check_blocked(&st);
+    stuck = 2;
+    attempt_wake(&st);
+    CHECK(initCalls == 6 && timing[1] && isScanoutActive(&st) && suspended);
+    check_blocked(&st);
+    stuck = 0;
+    attempt_wake(&st);
+    CHECK(initCalls == 8 && !timing[0] && !timing[1] && !isScanoutActive(&st));
+    CHECK(st.state == SHENG_DISP_STATE_ASLEEP && isPanelQuiesced(&st));
+    failCold = false;
+    attempt_wake(&st);
+    CHECK(!suspended && st.state == SHENG_DISP_STATE_AWAKE && sheng_display_standby_mmio_ready());
+
+    // Early DISPLAY_ON timeout and late INTF stall each require both rollback commands.
+    for (unsigned late = 0; late < 2; ++late) {
+        for (unsigned cmd = 0; cmd < 2; ++cmd) {
+            st.state = SHENG_DISP_STATE_ASLEEP;
+            timing[0] = timing[1] = st.scanoutActive = 0;
+            st.panelQuiesced = 1;
+            st.mode = SHENG_DISP_MODE_SOFT;
+            suspended = true;
+            stallStart = late;
+            failDcs = (late ? 0u : 1u << 9) | (cmd ? 1u << 8 : 1u);
+            attempt_wake(&st);
+            CHECK(!st.panelQuiesced && !st.scanoutActive && suspended);
+            check_blocked(&st);
+            stallStart = false;
+            failDcs = 0;
+            attempt_wake(&st);
+            CHECK(!suspended && st.state == SHENG_DISP_STATE_AWAKE);
+            CHECK(sheng_display_standby_wait_awake() && sheng_display_standby_mmio_ready());
+        }
+    }
+    st.state = SHENG_DISP_STATE_FAULTED;
+    CHECK(sheng_display_standby_control(1, SHENG_DISP_MODE_OFF) == 0);
+    CHECK(st.state == SHENG_DISP_STATE_AWAKE && !gStandbyWaitNeeded);
+
+    // A stalled restart leaves one INTF running. Change the target to off
+    // while the worker retries and exercise both power paths independently.
+    st.mode = SHENG_DISP_MODE_CLKGATE;
+    st.state = SHENG_DISP_STATE_ASLEEP;
+    timing[0] = timing[1] = st.scanoutActive = 0;
+    st.panelQuiesced = 1;
+    stallStart = suspended = true;
+    stuck = 1;
+    attempt_wake(&st);
+    CHECK(timing[0] && !timing[1] && st.scanoutActive);
+    sheng_display_standby_notify(true);
+    auto d = sheng_disp_standby_plan(st.mode, st.state, st.wantOff, 0, st.audit.consec_timeouts);
+    CHECK(d.action == SHENG_DISP_ACTION_ENTER_CLKGATE);
+    sheng_display_standby_sleep_quiesce();
+    CHECK(!executeEnterStandby(&st, true, true, true) && st.scanoutActive && !biasCuts && !clockGates);
+    st.state = SHENG_DISP_STATE_ASLEEP;
+    st.panelQuiesced = 1;
+    sheng_display_standby_sleep_quiesce();
+    CHECK(!biasCuts && !clockGates);
+    stuck = 0;
+    failDcs = 1u << 8;
+    CHECK(!executeEnterStandby(&st, true, true, true) && !st.scanoutActive && !st.panelQuiesced);
+    sheng_display_standby_sleep_quiesce();
+    CHECK(!biasCuts && !clockGates);
+    failDcs = 0;
+    CHECK(executeEnterStandby(&st, true, true, true));
+    CHECK(biasCuts == 1 && clockGates == 1 && st.clocksGated);
+    gState = nullptr;
+}
+#endif
+
 int main(void)
 {
     test_ktz8866_bl_en();
@@ -457,6 +692,10 @@ int main(void)
     test_vblank_constants();
     test_panel_init_recovery_and_late_frame_interleavings();
     test_mmio_ready_and_ungate_failure_contract();
+    test_recovery_targets();
+#ifdef SHENG_TEST_STANDBY_RUNTIME
+    test_runtime_recovery();
+#endif
     printf("display_standby_host: %u checks PASS\n", g_checks);
     return 0;
 }

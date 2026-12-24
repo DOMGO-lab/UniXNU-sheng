@@ -283,12 +283,25 @@ enum sheng_disp_standby_mode {
     SHENG_DISP_MODE_MAX     = 3u,
 };
 
+enum sheng_disp_init_state {
+    kDispInitNotRequested = 0u,
+    kDispInitInitializing,
+    kDispInitFailed,
+    kDispInitReady,
+};
+
+static inline int sheng_disp_allow_null_state(uint32_t init_state)
+{
+    return init_state == kDispInitNotRequested;
+}
+
 enum sheng_disp_standby_state {
     SHENG_DISP_STATE_AWAKE    = 0u,
     SHENG_DISP_STATE_SLEEPING = 1u,
     SHENG_DISP_STATE_ASLEEP   = 2u,
     SHENG_DISP_STATE_WAKING   = 3u,
     SHENG_DISP_STATE_FAULTED  = 4u,
+    SHENG_DISP_STATE_RECOVERY_PENDING = 5u, // neither a restored display nor confirmed standby
 };
 
 enum sheng_disp_standby_action {
@@ -323,6 +336,17 @@ static inline struct sheng_disp_standby_decision sheng_disp_standby_plan(
         d.next_state = SHENG_DISP_STATE_FAULTED;
         if (state != SHENG_DISP_STATE_AWAKE) {
             d.action = SHENG_DISP_ACTION_ABORT_TO_AWAKE;
+        }
+        return d;
+    }
+    if (state == SHENG_DISP_STATE_RECOVERY_PENDING) {
+        if (mode < SHENG_DISP_MODE_SOFT && in_system_sleep) return d;
+        if (mode >= SHENG_DISP_MODE_SOFT && (want_off || in_system_sleep)) {
+            d.action = mode >= SHENG_DISP_MODE_CLKGATE ? SHENG_DISP_ACTION_ENTER_CLKGATE : SHENG_DISP_ACTION_ENTER_SOFT;
+            d.next_state = SHENG_DISP_STATE_SLEEPING;
+        } else {
+            d.action = mode == SHENG_DISP_MODE_SOFT ? SHENG_DISP_ACTION_EXIT_SOFT : SHENG_DISP_ACTION_EXIT_CLKGATE;
+            d.next_state = SHENG_DISP_STATE_WAKING;
         }
         return d;
     }
@@ -411,10 +435,8 @@ static inline struct sheng_disp_exit_result sheng_disp_standby_after_exit_ex(
     return r;
 }
 
-/* Round 9 exit outcome: when rollback after a partial wake failure cannot be confirmed (INTF stop timed out
- * or panel SLEEP_IN DCS failed), never publish ASLEEP (which would let sleep_quiesce() cut panel bias / gate
- * clocks or skip a subsequent screen-off stop). Keep AWAKE (or FAULTED once retries exhaust) with wait_needed
- * preserved so a subsequent notify(true) or sleep_quiesce() retries the real stop sequence. */
+/* A failed wake consumes one attempt. Only a verified rollback can wait in ASLEEP.
+ * Otherwise keep the retry and let the worker re-evaluate the latest sleep target. */
 static inline struct sheng_disp_exit_result sheng_disp_standby_after_exit_r9(
     uint32_t action,
     int ok,
@@ -425,18 +447,14 @@ static inline struct sheng_disp_exit_result sheng_disp_standby_after_exit_r9(
 {
     struct sheng_disp_exit_result r = sheng_disp_standby_after_exit_ex(
         action, ok, panel_needs_init, clocks_gated, consec_timeouts);
-    if (!ok && action != SHENG_DISP_ACTION_ABORT_TO_AWAKE &&
-        r.next_state == SHENG_DISP_STATE_ASLEEP && !rollback_confirmed) {
-        r.next_state = SHENG_DISP_STATE_AWAKE;
-        r.need_retry = 0;
-        r.clear_wait_needed = 0;
+    if (r.next_state == SHENG_DISP_STATE_ASLEEP && !rollback_confirmed) {
+        r.next_state = SHENG_DISP_STATE_RECOVERY_PENDING;
     }
     return r;
 }
 
-/* Pure fault-reset decision shared by production control() and host tests: if clocks remain gated,
- * scanout is still stopped (e.g. DISP_CC hw-check exhausted retries while SOFT-asleep), or panel
- * requires cold init, route through ASLEEP with wait protection so the worker runs full restore. */
+/* Fault reset preserves a verified stop. A possibly running pipeline must be
+ * stopped by the worker before attempting cold init or claiming standby. */
 struct sheng_disp_fault_reset_decision {
     uint32_t next_state;
     int clear_want_off;
@@ -452,7 +470,7 @@ static inline struct sheng_disp_fault_reset_decision sheng_disp_fault_reset_plan
 {
     struct sheng_disp_fault_reset_decision d = {SHENG_DISP_STATE_AWAKE, 0, 0, 0u, 0u};
     if (clocks_gated || !scanout_active || panel_needs_init) {
-        d.next_state = SHENG_DISP_STATE_ASLEEP;
+        d.next_state = scanout_active ? SHENG_DISP_STATE_RECOVERY_PENDING : SHENG_DISP_STATE_ASLEEP;
         d.clear_want_off = 1;
         d.need_worker_restore = 1;
         d.wait_needed = 1u;
@@ -482,7 +500,8 @@ static inline uint32_t sheng_disp_wait_awake_plan(uint32_t mode, uint32_t state,
 {
     /* Transitional states (SLEEPING/WAKING) take precedence over mode < SOFT so a concurrent sysctl
      * downgrade to OFF/AUDIT cannot let wait_awake() proceed while the worker is executing CLKGATE/DSI. */
-    if (state == SHENG_DISP_STATE_SLEEPING || state == SHENG_DISP_STATE_WAKING) {
+    if (state == SHENG_DISP_STATE_SLEEPING || state == SHENG_DISP_STATE_WAKING ||
+        state == SHENG_DISP_STATE_RECOVERY_PENDING) {
         return in_system_sleep ? SHENG_DISP_WAIT_SKIP_FLIP : SHENG_DISP_WAIT_WAKE;
     }
     if (state == SHENG_DISP_STATE_FAULTED) {
@@ -679,14 +698,6 @@ static inline struct sheng_disp_readiness_sync sheng_disp_sync_readiness(
     r.mmio_ready = ready ? 1u : 0u;
     r.wait_needed = (ready && !want_off && state == SHENG_DISP_STATE_AWAKE) ? 0u : 1u;
     return r;
-}
-
-static inline int sheng_disp_publish_mmio_ready_after_exit(int ok, int need_retry, uint32_t next_state,
-                                                           int in_system_sleep, int clocks_gated,
-                                                           uint32_t audit_mmio_ready) {
-    if (need_retry) return 0;
-    if (!ok && next_state != SHENG_DISP_STATE_FAULTED) return 0;
-    return sheng_disp_mmio_ready_state(next_state, in_system_sleep, clocks_gated, audit_mmio_ready);
 }
 
 bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
