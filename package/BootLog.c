@@ -412,6 +412,7 @@ extern char native_video_text[128] __attribute__((weak_import));
 extern volatile int32_t native_video_alloc[5] __attribute__((weak_import));
 extern char native_video_fw_text[4][100] __attribute__((weak_import));
 extern volatile uint32_t native_video_fw_lines __attribute__((weak_import));
+#include "VtHostTraceLog.h"
 extern char native_video_fw_error[6][200] __attribute__((weak_import));
 extern volatile uint32_t native_video_fw_errors __attribute__((weak_import));
 extern volatile uint32_t vt_paravirt_stage __attribute__((weak_import)), vt_paravirt_opens __attribute__((weak_import)),
@@ -420,8 +421,9 @@ extern volatile uint32_t vt_host_sessions __attribute__((weak_import)), vt_host_
     vt_host_frames_out __attribute__((weak_import)), vt_host_frames_dropped __attribute__((weak_import)),
     vt_host_errors __attribute__((weak_import)), vt_host_error_stage __attribute__((weak_import));
 extern volatile int32_t vt_host_error_value __attribute__((weak_import));
-extern char vt_host_trace[64][112] __attribute__((weak_import));
+extern char vt_host_trace[][VT_HOST_TRACE_LINE_BYTES] __attribute__((weak_import));
 extern volatile uint32_t vt_host_trace_count __attribute__((weak_import));
+extern const uint32_t vt_host_trace_capacity __attribute__((weak_import));
 extern volatile uint32_t iris_media_stats[14] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recovery_fault[5] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recover_trace[4] __attribute__((weak_import));
@@ -1525,13 +1527,16 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                vt_host_frames_out, vt_host_frames_dropped, vt_host_errors, vt_host_error_stage, vt_host_error_value);
       at = put(out, at, cap, row, sizeof row);
     }
-    // [video vt log]: the host's last 64 lines (VtHost.cpp, trace), oldest first.
-    if (&vt_host_trace_count && vt_host_trace_count) {
-      const uint32_t n = vt_host_trace_count;
-      for (uint32_t i = n > 64 ? n - 64 : 0; i < n; ++i) {
-        snprintf(row, sizeof row, "[video vt log] %u %.110s", i, vt_host_trace[i % 64]);
-        for (char *c = row; *c; ++c) if (*c == '\n') *c = ' ';
-        at = put(out, at, cap, row, sizeof row);
+    // [video vt log]: the host's last ring_cap lines (VtHost.cpp, trace), oldest first.
+    if (&vt_host_trace && &vt_host_trace_count && vt_host_trace_count) {
+      const uint32_t ring_cap = vt_host_trace_effective_capacity(&vt_host_trace_capacity);
+      if (ring_cap) {
+        const uint32_t n = vt_host_trace_count;
+        for (uint32_t i = vt_host_trace_oldest_index(n, ring_cap); i < n; ++i) {
+          snprintf(row, sizeof row, "[video vt log] %u %.110s", i, vt_host_trace[i % ring_cap]);
+          for (char *c = row; *c; ++c) if (*c == '\n') *c = ' ';
+          at = put(out, at, cap, row, sizeof row);
+        }
       }
     }
     // [video media]: the decoder device's counts in iris_media_stats order (IrisMedia.cpp).
