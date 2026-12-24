@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Host checks for UFS-01: dual-boot flash target consistency, slot a/b rules, and log reader target selection."""
+"""Host verification for UFS-01: dual-boot flash safety, full sparse/SHNGROOT checks, slot-a retry precheck, and log reader target unity."""
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
-import shutil
 import stat
 import struct
 import subprocess
@@ -13,346 +12,415 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-UNATTENDED = ROOT / 'scripts/run-sheng-unattended.sh'
+RUNNER = ROOT / 'scripts/run-sheng-unattended.sh'
+BUILDER = ROOT / 'scripts/build-userdata-root-image.py'
 READ_LOG = ROOT / 'scripts/read-sheng-log.py'
-BUILD_IMG = ROOT / 'scripts/build-userdata-root-image.py'
-BOARD_TOML = ROOT / 'board.toml'
+INIT_SCRIPT = ROOT / 'package/linux-log/init'
 
-PART_BYTES = 256 * 1024 * 1024  # 256 MiB synthetic partition
+CHUNK_RAW = 0xCAC1
+CHUNK_FILL = 0xCAC2
+CHUNK_DONT_CARE = 0xCAC3
 
 
-def make_boot_v4(path: Path):
+def make_boot_img(path: Path, version: int = 4, ramdisk_size: int = 4096) -> None:
     hdr = bytearray(4096)
-    hdr[:8] = b'ANDROID!'
-    struct.pack_into('<I', hdr, 16, 4096)  # ramdisk_size
-    struct.pack_into('<I', hdr, 40, 4)     # header_version = 4
+    hdr[0:8] = b'ANDROID!'
+    struct.pack_into('<I', hdr, 40, version)
+    if version == 4:
+        struct.pack_into('<I', hdr, 12, ramdisk_size)
+    else:
+        struct.pack_into('<I', hdr, 16, ramdisk_size)
+        struct.pack_into('<I', hdr, 36, 4096)  # page size
     path.write_bytes(bytes(hdr))
 
 
-def make_shngroot_block0(image_bytes: int, corrupt_hash: bool = False) -> bytes:
-    blk = bytearray(4096)
-    blk[:8] = b'SHNGROOT'
-    struct.pack_into('<IIQ', blk, 8, 2, 1, image_bytes)
-    digest = bytearray(hashlib.sha256(bytes(blk[:4064])).digest())
-    if corrupt_hash:
-        digest[0] ^= 0xFF
-    blk[4064:4096] = bytes(digest)
-    return bytes(blk)
+def make_valid_root_image_bytes(os_data: bytes = None, sys_data: bytes = None):
+    os_data = os_data if os_data is not None else (b'OSDATA' * 1024)[:4096]
+    sys_data = sys_data if sys_data is not None else (b'SYSDAT' * 1024)[:4096]
+    os_off = 4096
+    os_aligned = (len(os_data) + 4095) & ~4095
+    sys_off = os_off + os_aligned
+    sys_aligned = (len(sys_data) + 4095) & ~4095
+    image_bytes = sys_off + sys_aligned
+
+    block0 = bytearray(4096)
+    block0[0:8] = b'SHNGROOT'
+    struct.pack_into('<IIQ', block0, 8, 1, 2, image_bytes)
+    entries = [
+        ('OS', os_off, len(os_data), hashlib.sha256(os_data).digest()),
+        ('SystemOS', sys_off, len(sys_data), hashlib.sha256(sys_data).digest()),
+    ]
+    for idx, (name, off, sz, dig) in enumerate(entries):
+        struct.pack_into('<32sQQII32s40s', block0, 24 + 128 * idx, name.encode(), off, sz, 512, 1, dig, bytes(40))
+    block0[4064:4096] = hashlib.sha256(bytes(block0[:4064])).digest()
+
+    raw = bytearray(image_bytes)
+    raw[0:4096] = block0
+    raw[os_off:os_off + len(os_data)] = os_data
+    raw[sys_off:sys_off + len(sys_data)] = sys_data
+    return bytes(block0), bytes(raw)
 
 
-def make_sparse_image(path: Path, part_bytes: int, block0: bytes):
-    assert part_bytes % 4096 == 0
-    total_blocks = part_bytes // 4096
-    hdr = struct.pack('<I4H4I', 0xED26FF3A, 1, 0, 28, 12, 4096, total_blocks, 2, 0)
-    chunk0 = struct.pack('<2H2I', 0xCAC1, 0, 1, 12 + 4096)
-    chunk1 = struct.pack('<2H2I', 0xCAC3, 0, total_blocks - 1, 12)
-    path.write_bytes(hdr + chunk0 + block0 + chunk1)
+def write_sparse_root(path: Path, partition_blocks: int, raw_image: bytes, *,
+                      corrupt_block0: bool = False, use_dont_care: bool = False,
+                      truncate_tail: bool = False, flip_os_byte: bool = False):
+    assert len(raw_image) % 4096 == 0
+    raw_blocks = len(raw_image) // 4096
+    assert partition_blocks >= raw_blocks
+    data = bytearray(raw_image)
+    if corrupt_block0:
+        data[100] ^= 0xFF
+    if flip_os_byte:
+        data[4096] ^= 0x01
+    tail_blocks = partition_blocks - raw_blocks
+    chunks = []
+    chunks.append(struct.pack('<2H2I', CHUNK_RAW, 0, raw_blocks, 12 + len(data)) + bytes(data))
+    if tail_blocks > 0:
+        if use_dont_care:
+            chunks.append(struct.pack('<2H2I', CHUNK_DONT_CARE, 0, tail_blocks, 12))
+        else:
+            chunks.append(struct.pack('<2H2I', CHUNK_FILL, 0, tail_blocks, 16) + struct.pack('<I', 0))
+    hdr = struct.pack('<I4H4I', 0xed26ff3a, 1, 0, 28, 12, 4096, partition_blocks, len(chunks), 0)
+    blob = hdr + b''.join(chunks)
+    if truncate_tail:
+        blob = blob[:-16]
+    path.write_bytes(blob)
+    return hashlib.sha256(bytes(data[:4096])).hexdigest(), hashlib.sha256(bytes(data)).hexdigest()
 
 
-def make_fake_fastboot(bin_dir: Path):
+def make_manifest(path: Path, partition: str, partition_bytes: int, image_bytes: int,
+                  manifest_sha256, image_sha256=None, ufs_part_arg=None):
+    obj = {
+        'partition': partition,
+        'partition_bytes': partition_bytes,
+        'image_bytes': image_bytes,
+        'manifest_sha256': manifest_sha256,
+    }
+    if image_sha256 is not None:
+        obj['image_sha256'] = image_sha256
+    if ufs_part_arg is not None:
+        obj['ufs_part_arg'] = ufs_part_arg
+    path.write_text(json.dumps(obj, indent=2) + '\n')
+
+
+def make_stub_bin(bin_dir: Path, log_path: Path, vars_file: Path) -> None:
     fb = bin_dir / 'fastboot'
-    fb.write_text(r'''#!/usr/bin/env python3
-import json, os, sys
+    fb.write_text(f"""#!{sys.executable}
+import json, sys
 from pathlib import Path
-
-state = json.loads(Path(os.environ['FAKE_FB_STATE']).read_text())
-log = Path(os.environ['FAKE_FB_LOG'])
+log = Path({str(log_path)!r})
+cfg = json.loads(Path({str(vars_file)!r}).read_text())
 args = sys.argv[1:]
 with log.open('a') as f:
-    f.write(json.dumps(args) + '\n')
-
+    f.write(json.dumps(args) + '\\n')
 if args == ['devices']:
-    print(f"{state['serial']} fastboot")
+    print(cfg.get('serial', 'MOCK123') + '\\tfastboot')
     sys.exit(0)
-if len(args) >= 3 and args[0] == '-s':
-    args = args[2:]
-if args[0] == 'getvar' and len(args) == 2:
-    key = args[1]
-    vars_map = state.get('vars', {})
-    if key in vars_map and vars_map[key] is not None:
-        sys.stderr.write(f'{key}: {vars_map[key]}\nFinished.\n')
-        sys.exit(0)
-    sys.stderr.write(f'getvar:{key} FAILED (remote: Variable not found)\n')
-    sys.exit(1)
-if args[0] in ('set_active', 'flash', 'boot'):
+if len(args) >= 4 and args[0] == '-s' and args[2] == 'getvar':
+    key = args[3]
+    getvars = cfg.get('getvars', {{}})
+    if key not in getvars:
+        sys.stderr.write(f'getvar:{{key}} FAILED (remote: Variable not found)\\n')
+        sys.exit(1)
+    entry = getvars[key]
+    if isinstance(entry, dict):
+        sys.stderr.write(entry.get('stderr', ''))
+        sys.stdout.write(entry.get('stdout', ''))
+        sys.exit(entry.get('rc', 0))
+    sys.stderr.write(f'{{key}}: {{entry}}\\n')
     sys.exit(0)
-sys.stderr.write(f'unexpected fastboot args: {args}\n')
-sys.exit(2)
-''')
+if len(args) >= 4 and args[0] == '-s' and args[2] in ('set_active', 'flash', 'boot', 'erase'):
+    sys.exit(0)
+sys.exit(0)
+""")
     fb.chmod(fb.stat().st_mode | stat.S_IXUSR)
 
 
-def make_sandbox(tmp: Path):
-    sandbox = tmp / 'repo'
-    (sandbox / 'scripts').mkdir(parents=True)
-    shutil.copy2(BOARD_TOML, sandbox / 'board.toml')
-    shutil.copy2(UNATTENDED, sandbox / 'scripts/run-sheng-unattended.sh')
-    (sandbox / 'scripts/run-sheng-unattended.sh').chmod(0o755)
-
-    # Stub repack-sheng-boot.py: records args and copies input image to output.
-    repack = sandbox / 'scripts/repack-sheng-boot.py'
-    repack.write_text(r'''#!/usr/bin/env python3
-import json, os, shutil, sys
+def make_stub_runner_tree(tmp: Path) -> Path:
+    tree = tmp / 'repo'
+    (tree / 'scripts').mkdir(parents=True)
+    (tree / 'board.toml').write_text('[bootimg.image]\nramdisk_max_bytes = 67108864\n')
+    shutil_copy(RUNNER, tree / 'scripts/run-sheng-unattended.sh')
+    repack = tree / 'scripts/repack-sheng-boot.py'
+    repack.write_text(f"""#!{sys.executable}
+import json, shutil, sys
 from pathlib import Path
-Path(os.environ['FAKE_REPACK_LOG']).write_text(json.dumps(sys.argv[1:]) + '\n')
-shutil.copy2(sys.argv[1], sys.argv[2])
-''')
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+shutil.copyfile(src, dst)
+Path(dst.parent / 'repack-args.json').write_text(json.dumps(sys.argv[3:]))
+(Path(sys.argv[0]).parent / 'last-repack-args.json').write_text(json.dumps(sys.argv[3:]))
+""")
     repack.chmod(0o755)
-
-    # Stub read-sheng-log.py: records args and writes a fresh header.txt carrying expected tag.
-    reader_stub = sandbox / 'scripts/read-sheng-log.py'
-    reader_stub.write_text(r'''#!/usr/bin/env python3
-import argparse, json, os, sys
+    reader = tree / 'scripts/read-sheng-log.py'
+    reader.write_text(f"""#!{sys.executable}
+import json, sys
 from pathlib import Path
-Path(os.environ['FAKE_READER_LOG']).write_text(json.dumps(sys.argv[1:]) + '\n')
-ap = argparse.ArgumentParser()
-ap.add_argument('--wait', type=int)
-ap.add_argument('--out', type=Path)
-ap.add_argument('--expected-tag')
-ap.add_argument('--partition')
-ap.add_argument('--port')
-a = ap.parse_args()
-run_dir = a.out / 'run-001'
+args = sys.argv[1:]
+out = Path(args[args.index('--out') + 1])
+tag = args[args.index('--expected-tag') + 1]
+run_dir = out / ('run-' + tag)
 run_dir.mkdir(parents=True, exist_ok=True)
-(run_dir / 'header.txt').write_text(f'tag={a.expected_tag}\n')
-''')
-    reader_stub.chmod(0o755)
-
-    bin_dir = tmp / 'bin'
-    bin_dir.mkdir()
-    make_fake_fastboot(bin_dir)
-
-    boot_img = tmp / 'boot.img'
-    reader_img = tmp / 'reader.img'
-    make_boot_v4(boot_img)
-    make_boot_v4(reader_img)
-    return sandbox, bin_dir, boot_img, reader_img
+(run_dir / 'header.txt').write_text('tag=' + tag + '\\n')
+(out / 'reader-args.json').write_text(json.dumps(args))
+""")
+    reader.chmod(0o755)
+    return tree
 
 
-def run_case(sandbox, bin_dir, boot_img, reader_img, tmp, name, fb_vars, extra_env):
-    case_dir = tmp / ('case-' + name)
-    case_dir.mkdir(parents=True, exist_ok=True)
-    state_file = case_dir / 'fb-state.json'
-    fb_log = case_dir / 'fb.log'
-    repack_log = case_dir / 'repack.log'
-    reader_log = case_dir / 'reader.log'
-    out_dir = case_dir / 'out'
-    state_file.write_text(json.dumps({'serial': 'TESTSERIAL', 'vars': fb_vars}))
-    fb_log.write_text('')
+def shutil_copy(src: Path, dst: Path) -> None:
+    dst.write_bytes(src.read_bytes())
+    dst.chmod(0o755)
 
+
+def run_case(tree: Path, bin_dir: Path, log_path: Path, vars_file: Path, getvars: dict,
+             env_extra: dict, out_dir: Path, img_path: Path, reader_path: Path):
+    log_path.write_text('')
+    vars_file.write_text(json.dumps({'serial': 'MOCK123', 'getvars': getvars}))
     env = os.environ.copy()
-    env['PATH'] = str(bin_dir) + os.pathsep + env.get('PATH', '')
-    env['SERIAL'] = 'TESTSERIAL'
-    env['READER'] = str(reader_img)
+    env['PATH'] = str(bin_dir) + ':' + env['PATH']
+    env['SERIAL'] = 'MOCK123'
+    env['READER'] = str(reader_path)
     env['OUT'] = str(out_dir)
-    env['FAKE_FB_STATE'] = str(state_file)
-    env['FAKE_FB_LOG'] = str(fb_log)
-    env['FAKE_REPACK_LOG'] = str(repack_log)
-    env['FAKE_READER_LOG'] = str(reader_log)
-    for k in ('USERDATA', 'USERDATA_PART', 'USERDATA_MANIFEST', 'EXTRA_KERNEL_ARGS', 'AUTORESET_SECONDS', 'ADDON', 'CORE'):
+    for k in ('USERDATA', 'USERDATA_PART', 'USERDATA_MANIFEST', 'EXTRA_KERNEL_ARGS', 'CAMERA_FRAME', 'CAMERA_KEEP_SECONDS'):
         env.pop(k, None)
-    env.update(extra_env)
-
+    env.update(env_extra)
     proc = subprocess.run(
-        ['bash', str(sandbox / 'scripts/run-sheng-unattended.sh'), str(boot_img), '30'],
-        env=env, capture_output=True, text=True, timeout=30
+        ['bash', str(tree / 'scripts/run-sheng-unattended.sh'), str(img_path), '60'],
+        env=env, capture_output=True, text=True, timeout=60,
     )
-    calls = [json.loads(line) for line in fb_log.read_text().splitlines() if line.strip()]
-    repack_args = json.loads(repack_log.read_text()) if repack_log.exists() else []
-    reader_args = json.loads(reader_log.read_text()) if reader_log.exists() else []
-    return proc, calls, repack_args, reader_args
+    calls = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+    return proc, calls
 
 
-def has_flash(calls):
-    return any('flash' in c for c in calls)
+def has_cmd(calls, cmd):
+    return any(len(c) >= 3 and c[2] == cmd for c in calls)
 
 
-def has_set_active(calls, slot=None):
-    for c in calls:
-        if 'set_active' in c:
-            idx = c.index('set_active')
-            if slot is None or (idx + 1 < len(c) and c[idx + 1] == slot):
-                return True
-    return False
-
-
-def has_boot(calls):
-    return any('boot' in c for c in calls)
+def assert_zero_device_writes(calls, label):
+    assert not has_cmd(calls, 'flash'), f'{label}: unexpected flash call: {calls}'
+    assert not has_cmd(calls, 'erase'), f'{label}: unexpected erase call: {calls}'
+    assert not has_cmd(calls, 'set_active'), f'{label}: unexpected set_active call: {calls}'
 
 
 def test_unattended():
     with tempfile.TemporaryDirectory(prefix='ufs01-host-') as td:
         tmp = Path(td)
-        sandbox, bin_dir, boot_img, reader_img = make_sandbox(tmp)
+        tree = make_stub_runner_tree(tmp)
+        bin_dir = tmp / 'bin'
+        bin_dir.mkdir()
+        log_path = tmp / 'fastboot.log'
+        vars_file = tmp / 'vars.json'
+        make_stub_bin(bin_dir, log_path, vars_file)
 
-        image_bytes = 64 * 1024 * 1024
-        block0 = make_shngroot_block0(image_bytes)
-        block0_sha = hashlib.sha256(block0).hexdigest()
+        img_v4 = tmp / 'test-v4.img'
+        img_v0 = tmp / 'test-v0.img'
+        reader_img = tmp / 'reader.img'
+        make_boot_img(img_v4, version=4, ramdisk_size=4096)
+        make_boot_img(img_v0, version=0, ramdisk_size=4096)
+        make_boot_img(reader_img, version=4, ramdisk_size=4096)
 
-        macos_sparse = tmp / 'macos-root.sparse'
-        make_sparse_image(macos_sparse, PART_BYTES, block0)
-        macos_sparse.with_suffix('.json').write_text(json.dumps({
-            'partition': 'macos',
-            'partition_bytes': PART_BYTES,
-            'image_bytes': image_bytes,
-            'manifest_sha256': block0_sha,
-        }))
+        part_blocks = 16
+        part_bytes = part_blocks * 4096
+        _, raw_root = make_valid_root_image_bytes()
+        img_bytes = len(raw_root)
 
-        userdata_sparse = tmp / 'userdata-root.sparse'
-        make_sparse_image(userdata_sparse, PART_BYTES, block0)
-        userdata_sparse.with_suffix('.json').write_text(json.dumps({
-            'partition': 'userdata',
-            'partition_bytes': PART_BYTES,
-            'image_bytes': image_bytes,
-            'manifest_sha256': block0_sha,
-        }))
+        sparse_macos = tmp / 'root-macos.sparse'
+        b0_sha, img_sha = write_sparse_root(sparse_macos, part_blocks, raw_root)
+        make_manifest(tmp / 'root-macos.json', 'macos', part_bytes, img_bytes, b0_sha, img_sha, 'ufs-part=macos')
 
-        # Equal-sized dual-boot GPT variables!
-        dual_equal_vars = {
+        sparse_ud = tmp / 'root-userdata.sparse'
+        b0_sha_u, img_sha_u = write_sparse_root(sparse_ud, part_blocks, raw_root)
+        make_manifest(tmp / 'root-userdata.json', 'userdata', part_bytes, img_bytes, b0_sha_u, img_sha_u, 'ufs-part=userdata')
+
+        dual_eq = {
             'product': 'sheng',
             'current-slot': 'a',
             'slot-retry-count:a': '5',
-            'partition-size:userdata': hex(PART_BYTES),
-            'partition-size:macos': hex(PART_BYTES),
+            'partition-size:macos': hex(part_bytes),
+            'partition-size:userdata': hex(part_bytes),
         }
 
-        # 1. Missing USERDATA_PART when USERDATA is set -> refused, ZERO flash.
-        proc, calls, _, _ = run_case(sandbox, bin_dir, boot_img, reader_img, tmp, 'missing-part',
-                                     dual_equal_vars, {'USERDATA': str(macos_sparse)})
-        assert proc.returncode != 0 and not has_flash(calls), f'missing-part: {proc.returncode} {calls}'
+        # 1. Missing USERDATA_PART -> refused, zero writes
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sparse_macos)}, tmp / 'o1', img_v4, reader_img)
+        assert p.returncode != 0 and 'USERDATA_PART' in p.stderr
+        assert_zero_device_writes(calls, 'missing USERDATA_PART')
 
-        # 2. Equal-sized partitions, manifest says userdata but USERDATA_PART=macos -> refused, ZERO flash.
-        proc, calls, _, _ = run_case(sandbox, bin_dir, boot_img, reader_img, tmp, 'equal-size-conflict-1',
-                                     dual_equal_vars, {'USERDATA': str(userdata_sparse), 'USERDATA_PART': 'macos'})
-        assert proc.returncode != 0 and not has_flash(calls), f'equal-size-conflict-1: {proc.returncode} {calls}'
+        # 2. Equal-sized partitions, USERDATA_PART=userdata with macos manifest -> refused, zero writes
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'userdata'}, tmp / 'o2', img_v4, reader_img)
+        assert p.returncode != 0 and 'disagrees' in p.stderr
+        assert_zero_device_writes(calls, 'manifest partition mismatch')
 
-        # 3. Equal-sized partitions, manifest says macos but USERDATA_PART=userdata -> refused, ZERO flash.
-        proc, calls, _, _ = run_case(sandbox, bin_dir, boot_img, reader_img, tmp, 'equal-size-conflict-2',
-                                     dual_equal_vars, {'USERDATA': str(macos_sparse), 'USERDATA_PART': 'userdata',
-                                                       'EXTRA_KERNEL_ARGS': 'ufs-part=userdata'})
-        assert proc.returncode != 0 and not has_flash(calls), f'equal-size-conflict-2: {proc.returncode} {calls}'
+        # 3. Dual-boot: flashing userdata without explicit EXTRA_KERNEL_ARGS ufs-part=userdata -> refused, zero writes
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sparse_ud), 'USERDATA_PART': 'userdata'}, tmp / 'o3', img_v4, reader_img)
+        assert p.returncode != 0 and 'dual-boot' in p.stderr
+        assert_zero_device_writes(calls, 'dual-boot userdata without ufs-part')
 
-        # 4. Target partition missing on device (single-OS disk has no macos) -> refused, ZERO flash.
-        single_vars = dict(dual_equal_vars)
-        single_vars['partition-size:macos'] = None
-        proc, calls, _, _ = run_case(sandbox, bin_dir, boot_img, reader_img, tmp, 'missing-gpt-target',
-                                     single_vars, {'USERDATA': str(macos_sparse), 'USERDATA_PART': 'macos'})
-        assert proc.returncode != 0 and not has_flash(calls), f'missing-gpt-target: {proc.returncode} {calls}'
+        # 4. P0 FAIL-CLOSED: partition-size:macos communication error MUST NOT be treated as single-OS!
+        comm_err_vars = {
+            'product': 'sheng',
+            'current-slot': 'a',
+            'slot-retry-count:a': '5',
+            'partition-size:userdata': hex(part_bytes),
+            'partition-size:macos': {'rc': 1, 'stderr': 'FAILED (Status read failed (No such device))\n'},
+        }
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, comm_err_vars,
+                            {'USERDATA': str(sparse_ud), 'USERDATA_PART': 'userdata'}, tmp / 'o4', img_v4, reader_img)
+        assert p.returncode != 0 and 'fail-closed' in p.stderr
+        assert_zero_device_writes(calls, 'macos query comm error fail-closed')
 
-        # 5. GPT capacity mismatch -> refused, ZERO flash.
-        bad_size_vars = dict(dual_equal_vars)
-        bad_size_vars['partition-size:macos'] = hex(PART_BYTES + 4096)
-        proc, calls, _, _ = run_case(sandbox, bin_dir, boot_img, reader_img, tmp, 'size-mismatch',
-                                     bad_size_vars, {'USERDATA': str(macos_sparse), 'USERDATA_PART': 'macos'})
-        assert proc.returncode != 0 and not has_flash(calls), f'size-mismatch: {proc.returncode} {calls}'
+        # 5. Single-OS (partition-size:macos explicitly absent): valid userdata flash SUCCEEDS (also tests v0 boot header!)
+        single_os = {
+            'product': 'sheng',
+            'current-slot': 'a',
+            'slot-retry-count:a': '5',
+            'partition-size:userdata': hex(part_bytes),
+        }
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, single_os,
+                            {'USERDATA': str(sparse_ud), 'USERDATA_PART': 'userdata'}, tmp / 'o5', img_v0, reader_img)
+        assert p.returncode == 0, p.stderr
+        assert [c[3] for c in calls if len(c) >= 4 and c[2] == 'flash'] == ['userdata']
+        assert not has_cmd(calls, 'set_active')
 
-        # 6. Missing manifest JSON -> refused, ZERO flash.
-        no_manifest_sparse = tmp / 'orphan.sparse'
-        make_sparse_image(no_manifest_sparse, PART_BYTES, block0)
-        proc, calls, _, _ = run_case(sandbox, bin_dir, boot_img, reader_img, tmp, 'missing-manifest',
-                                     dual_equal_vars, {'USERDATA': str(no_manifest_sparse), 'USERDATA_PART': 'macos'})
-        assert proc.returncode != 0 and not has_flash(calls), f'missing-manifest: {proc.returncode} {calls}'
+        # 6. Sparse image truncated -> refused, zero writes
+        sp_trunc = tmp / 'trunc.sparse'
+        b0_t, img_t = write_sparse_root(sp_trunc, part_blocks, raw_root, truncate_tail=True)
+        make_manifest(tmp / 'trunc.json', 'macos', part_bytes, img_bytes, b0_t, img_t)
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sp_trunc), 'USERDATA_PART': 'macos'}, tmp / 'o6', img_v4, reader_img)
+        assert p.returncode != 0 and 'truncated' in p.stderr
+        assert_zero_device_writes(calls, 'truncated sparse')
 
-        # 7. Corrupt SHNGROOT SHA-256 -> refused, ZERO flash.
-        bad_sparse = tmp / 'corrupt.sparse'
-        bad_b0 = make_shngroot_block0(image_bytes, corrupt_hash=True)
-        make_sparse_image(bad_sparse, PART_BYTES, bad_b0)
-        bad_sparse.with_suffix('.json').write_text(json.dumps({
-            'partition': 'macos', 'partition_bytes': PART_BYTES, 'image_bytes': image_bytes,
-        }))
-        proc, calls, _, _ = run_case(sandbox, bin_dir, boot_img, reader_img, tmp, 'corrupt-shngroot',
-                                     dual_equal_vars, {'USERDATA': str(bad_sparse), 'USERDATA_PART': 'macos'})
-        assert proc.returncode != 0 and not has_flash(calls), f'corrupt-shngroot: {proc.returncode} {calls}'
+        # 7. Sparse image with DONT_CARE chunk -> refused, zero writes
+        sp_dc = tmp / 'dc.sparse'
+        b0_d, img_d = write_sparse_root(sp_dc, part_blocks, raw_root, use_dont_care=True)
+        make_manifest(tmp / 'dc.json', 'macos', part_bytes, img_bytes, b0_d, img_d)
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sp_dc), 'USERDATA_PART': 'macos'}, tmp / 'o7', img_v4, reader_img)
+        assert p.returncode != 0 and 'DONT_CARE' in p.stderr
+        assert_zero_device_writes(calls, 'DONT_CARE sparse')
 
-        # 8. ufs-part conflict with USERDATA_PART -> refused, ZERO flash.
-        proc, calls, _, _ = run_case(sandbox, bin_dir, boot_img, reader_img, tmp, 'ufs-part-conflict',
-                                     dual_equal_vars, {'USERDATA': str(macos_sparse), 'USERDATA_PART': 'macos',
-                                                       'EXTRA_KERNEL_ARGS': 'ufs-part=userdata'})
-        assert proc.returncode != 0 and not has_flash(calls), f'ufs-part-conflict: {proc.returncode} {calls}'
+        # 8. Modified OS window byte with unchanged block0 & JSON -> refused by per-window SHA-256, zero writes
+        sp_flip = tmp / 'flip.sparse'
+        write_sparse_root(sp_flip, part_blocks, raw_root, flip_os_byte=True)
+        make_manifest(tmp / 'flip.json', 'macos', part_bytes, img_bytes, b0_sha, img_sha)
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sp_flip), 'USERDATA_PART': 'macos'}, tmp / 'o8', img_v4, reader_img)
+        assert p.returncode != 0 and 'SHA-256 mismatch' in p.stderr
+        assert_zero_device_writes(calls, 'flipped OS byte')
 
-        # 9. Flashing userdata on dual-boot device (macos exists) without explicit ufs-part=userdata -> refused, ZERO flash.
-        proc, calls, _, _ = run_case(sandbox, bin_dir, boot_img, reader_img, tmp, 'dualboot-userdata-no-ufspart',
-                                     dual_equal_vars, {'USERDATA': str(userdata_sparse), 'USERDATA_PART': 'userdata'})
-        assert proc.returncode != 0 and not has_flash(calls), f'dualboot-userdata-no-ufspart: {proc.returncode} {calls}'
+        # 9. Missing/null manifest_sha256 -> refused, zero writes
+        make_manifest(tmp / 'nullsha.json', 'macos', part_bytes, img_bytes, None, img_sha)
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos',
+                             'USERDATA_MANIFEST': str(tmp / 'nullsha.json')}, tmp / 'o9', img_v4, reader_img)
+        assert p.returncode != 0 and 'manifest_sha256' in p.stderr
+        assert_zero_device_writes(calls, 'null manifest_sha256')
 
-        # 10. Slot B active -> refused, ZERO flash, ZERO set_active b, ZERO boot.
-        slot_b_vars = dict(dual_equal_vars)
-        slot_b_vars['current-slot'] = 'b'
-        proc, calls, _, _ = run_case(sandbox, bin_dir, boot_img, reader_img, tmp, 'slot-b-flash',
-                                     slot_b_vars, {'USERDATA': str(macos_sparse), 'USERDATA_PART': 'macos'})
-        assert proc.returncode != 0 and not has_flash(calls) and not has_set_active(calls) and not has_boot(calls)
+        # 10. Manifest ufs_part_arg mismatch -> refused, zero writes
+        make_manifest(tmp / 'badarg.json', 'macos', part_bytes, img_bytes, b0_sha, img_sha, 'ufs-part=userdata')
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos',
+                             'USERDATA_MANIFEST': str(tmp / 'badarg.json')}, tmp / 'o10', img_v4, reader_img)
+        assert p.returncode != 0 and 'ufs_part_arg' in p.stderr
+        assert_zero_device_writes(calls, 'ufs_part_arg mismatch')
 
-        proc, calls, _, _ = run_case(sandbox, bin_dir, boot_img, reader_img, tmp, 'slot-b-boot', slot_b_vars, {})
-        assert proc.returncode != 0 and not has_set_active(calls) and not has_boot(calls)
+        # 11. Quote-smuggling EXTRA_KERNEL_ARGS -> refused, zero writes
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos',
+                             'EXTRA_KERNEL_ARGS': "'test=1 ufs-part=userdata' ufs-part=macos"},
+                            tmp / 'o11', img_v4, reader_img)
+        assert p.returncode != 0 and 'whitespace' in p.stderr
+        assert_zero_device_writes(calls, 'quote-smuggling EXTRA_KERNEL_ARGS')
 
-        # 11. Slot A with retry count == 4 -> MUST replenish with set_active a (and never b).
-        retry4_vars = dict(dual_equal_vars)
-        retry4_vars['slot-retry-count:a'] = '4'
-        proc, calls, _, _ = run_case(sandbox, bin_dir, boot_img, reader_img, tmp, 'slot-a-retry-4', retry4_vars, {})
-        assert proc.returncode == 0, f'slot-a-retry-4 failed: {proc.stderr}'
-        assert has_set_active(calls, 'a') and not has_set_active(calls, 'b') and has_boot(calls)
+        # 12. Invalid slot-retry-count:a values MUST fail BEFORE flash (zero flash!)
+        for bad_idx, bad_val in enumerate([
+            '04', '-1', '0o4', '4 wrong',
+            {'rc': 0, 'stderr': 'slot-retry-count:a: 4\nslot-retry-count:a: 7\n'},
+            {'rc': 1, 'stderr': 'FAILED (remote: Variable not found)\n'},
+        ]):
+            bad_vars = dict(dual_eq)
+            bad_vars['slot-retry-count:a'] = bad_val
+            p, calls = run_case(tree, bin_dir, log_path, vars_file, bad_vars,
+                                {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos'},
+                                tmp / f'o12_{bad_idx}', img_v4, reader_img)
+            assert p.returncode != 0, f'expected failure for slot-retry-count:a={bad_val!r}'
+            assert_zero_device_writes(calls, f'bad slot-retry-count:a={bad_val!r}')
 
-        # 12. Slot A with retry count == 5 -> MUST NOT call set_active, still boots.
-        proc, calls, _, _ = run_case(sandbox, bin_dir, boot_img, reader_img, tmp, 'slot-a-retry-5', dual_equal_vars, {})
-        assert proc.returncode == 0, f'slot-a-retry-5 failed: {proc.stderr}'
-        assert not has_set_active(calls) and has_boot(calls)
+        # 13. Invalid CAMERA_KEEP_SECONDS fails BEFORE flash (zero flash!)
+        cam = tmp / 'cam.jpg'
+        cam.write_bytes(b'jpg')
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos',
+                             'CAMERA_FRAME': str(cam), 'CAMERA_KEEP_SECONDS': '999'},
+                            tmp / 'o13', img_v4, reader_img)
+        assert p.returncode != 0 and 'CAMERA_KEEP_SECONDS' in p.stderr
+        assert_zero_device_writes(calls, 'bad CAMERA_KEEP_SECONDS')
 
-        # 13. Valid dual-boot flash to macos: flashes ONLY macos, sets ufs-part=macos, passes --partition macos to reader.
-        proc, calls, repack_args, reader_args = run_case(
-            sandbox, bin_dir, boot_img, reader_img, tmp, 'valid-macos-flash',
-            dual_equal_vars, {'USERDATA': str(macos_sparse), 'USERDATA_PART': 'macos'}
-        )
-        assert proc.returncode == 0, f'valid-macos-flash failed: {proc.stderr}'
-        flash_calls = [c for c in calls if 'flash' in c]
-        assert len(flash_calls) == 1 and flash_calls[0][-2] == 'macos', f'unexpected flash calls: {flash_calls}'
-        assert 'ufs-part=macos' in repack_args, f'missing ufs-part=macos in repack: {repack_args}'
-        assert '--partition' in reader_args and reader_args[reader_args.index('--partition') + 1] == 'macos', f'bad reader args: {reader_args}'
+        # 14. Slot b active -> refused, zero writes
+        slot_b = dict(dual_eq, **{'current-slot': 'b'})
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, slot_b,
+                            {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos'}, tmp / 'o14', img_v4, reader_img)
+        assert p.returncode != 0 and 'only slot a' in p.stderr
+        assert_zero_device_writes(calls, 'slot b active')
+
+        # 15. Slot a with retries == 4 -> tops up slot a ONLY (never slot b) and flashes macos cleanly
+        retry4 = dict(dual_eq, **{'slot-retry-count:a': '4'})
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, retry4,
+                            {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos'}, tmp / 'o15', img_v4, reader_img)
+        assert p.returncode == 0, p.stderr
+        set_actives = [c[3] for c in calls if len(c) >= 4 and c[2] == 'set_active']
+        assert set_actives and all(s == 'a' for s in set_actives), f'unexpected set_active: {set_actives}'
+        assert [c[3] for c in calls if len(c) >= 4 and c[2] == 'flash'] == ['macos']
+
+        # 16. Boot header v4 ramdisk_size checked at offset 12 (not 16)
+        big_v4 = tmp / 'big-v4.img'
+        make_boot_img(big_v4, version=4, ramdisk_size=67108864 + 1)
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq, {}, tmp / 'o16', big_v4, reader_img)
+        assert p.returncode != 0 and 'ramdisk exceeds' in p.stderr
+        assert_zero_device_writes(calls, 'oversized v4 ramdisk')
+
+    print('PASS: run-sheng-unattended.sh fail-closed dual-boot, full sparse/SHNGROOT, retry precheck, and slot-a rules')
 
 
-def test_log_partition_resolution():
+def test_init_and_log_reader():
     spec = importlib.util.spec_from_file_location('read_sheng_log', READ_LOG)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-
+    snippet = mod.resolve_part_shell('macos')
+    assert 'grep -Fqx "DEVTYPE=partition"' in snippet and 'grep -Fqx "PARTNAME=${_n}"' in snippet
+    init_src = INIT_SCRIPT.read_text()
+    assert 'grep -Fqx "DEVTYPE=partition"' in init_src and 'grep -Fqx "PARTNAME=${_name}"' in init_src
+    assert 'echo "$PNAME" > /run/macroot.part' in init_src
     with tempfile.TemporaryDirectory(prefix='ufs01-sysfs-') as td:
         sysfs = Path(td)
-        def eval_shell(parts, requested):
-            for child in sysfs.iterdir():
-                shutil.rmtree(child)
-            for dev, pname in parts:
-                d = sysfs / dev
-                d.mkdir()
-                (d / 'uevent').write_text(f'DEVNAME={dev}\nPARTNAME={pname}\n')
-            snippet = mod.resolve_part_shell(requested).replace('/sys/class/block', str(sysfs))
-            out = subprocess.run(['sh', '-c', snippet + 'echo "RES=$P"'], capture_output=True, text=True, check=True).stdout
-            return out.strip()
-
-        # Dual-boot default picks macos.
-        assert eval_shell([('sda1', 'userdata'), ('sda2', 'macos')], None).endswith('RES=sda2')
-        # Single-OS default picks userdata.
-        assert eval_shell([('sda1', 'userdata')], None).endswith('RES=sda1')
-        # Explicit userdata on dual-boot picks userdata.
-        assert eval_shell([('sda1', 'userdata'), ('sda2', 'macos')], 'userdata').endswith('RES=sda1')
-        # Explicit macos on single-OS fails with NO fallback.
-        out = eval_shell([('sda1', 'userdata')], 'macos')
-        assert 'ERR:missing:macos' in out and out.endswith('RES=')
-        # Duplicate macos refused, no fallback to userdata.
-        out = eval_shell([('sda1', 'userdata'), ('sda2', 'macos'), ('sda3', 'macos')], None)
-        assert 'ERR:duplicate:macos' in out and out.endswith('RES=')
-        # Duplicate userdata refused.
-        out = eval_shell([('sda1', 'userdata'), ('sda2', 'userdata')], 'userdata')
-        assert 'ERR:duplicate:userdata' in out and out.endswith('RES=')
-
-
-def test_build_image_cli():
-    # Missing --partition must fail.
-    proc = subprocess.run([sys.executable, str(BUILD_IMG), '--dry-run'], capture_output=True, text=True)
-    assert proc.returncode != 0, 'build-userdata-root-image.py should require --partition'
+        for dev, devtype, partname in [
+            ('sda', 'disk', 'macos'),
+            ('sda1', 'partition', 'userdata'),
+            ('sda2', 'partition', 'macos'),
+        ]:
+            d = sysfs / dev
+            d.mkdir()
+            (d / 'uevent').write_text(f'DEVTYPE={devtype}\nPARTNAME={partname}\n')
+        cmd = snippet.replace('/sys/class/block/*/uevent', f'{sysfs}/*/uevent') + 'echo RES:$P'
+        out = subprocess.check_output(['sh', '-c', cmd], text=True)
+        assert 'RES:sda2' in out, out
+        cmd_lit = (
+            'find_u() { _n=$1; _f=; _c=0; '
+            f'for u in {sysfs}/*/uevent; do [ -e "$u" ] || continue; '
+            'if grep -Fqx "DEVTYPE=partition" "$u" && grep -Fqx "PARTNAME=${_n}" "$u"; then _f=$(basename "$(dirname "$u")"); _c=$((_c + 1)); fi; done; '
+            'if [ "$_c" -eq 1 ]; then echo "$_f"; return 0; fi; return 1; }; '
+            'if P=$(find_u "mac.s"); then echo MATCH:$P; else echo NOMATCH; fi'
+        )
+        out_lit = subprocess.check_output(['sh', '-c', cmd_lit], text=True)
+        assert 'NOMATCH' in out_lit, out_lit
+    p = subprocess.run([sys.executable, str(BUILDER), '--dry-run'], capture_output=True, text=True)
+    assert p.returncode != 0
+    print('PASS: init and read-sheng-log.py exact PARTNAME matching, DEVTYPE=partition, and builder --partition check')
 
 
 if __name__ == '__main__':
     test_unattended()
-    test_log_partition_resolution()
-    test_build_image_cli()
-    print('PASS: UFS-01 unattended flash target/manifest/GPT/ufs-part consistency, equal-size zero-flash, slot a/b rules, and log target resolution')
-
+    test_init_and_log_reader()

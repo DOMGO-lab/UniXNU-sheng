@@ -20,6 +20,7 @@ hashes. See docs/native-ufs.md for the flash command and the GPT checks around i
 import argparse
 import hashlib
 import json
+import shlex
 import os
 from pathlib import Path
 import re
@@ -147,7 +148,7 @@ def main():
               'windows': [{'name': n, 'offset': o, 'size': s, 'sha256': d.hex()} for n, o, s, d in entries],
               'partition': args.partition, 'partition_bytes': partition_bytes, 'userdata_bytes': USERDATA_BYTES,
               'ufs_part_arg': f'ufs-part={args.partition}',
-              'flash_command': f'fastboot flash {args.partition} {args.output.name}'}
+              'flash_command': f'fastboot flash {args.partition} {shlex.quote(args.output.name)}'}
     args.output.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report, indent=2))
 

@@ -42,4 +42,4 @@ size=$(stat -f %z "$IMG")
 (( size <= limit )) || { echo "image is $size bytes, the partition holds $limit" >&2; rm -f "$IMG"; exit 1; }
 echo "BUILT $IMG ($size bytes, partition $limit) sha256 $(shasum -a 256 "$IMG" | cut -d' ' -f1)"
 echo "first test boot, no flash:   fastboot boot $IMG"
-echo "flash to the spare slot:     fastboot flash boot_b $IMG && fastboot set_active b   (slot a keeps the Linux boot as the way back)"
+echo "note: keep slot a active (do not run fastboot set_active b; slot b is reserved for HyperOS/Android)"

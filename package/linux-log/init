@@ -47,7 +47,7 @@ find_unique_part() {
     _count=0
     for u in /sys/class/block/*/uevent; do
         [ -e "$u" ] || continue
-        if grep -q "^PARTNAME=${_name}$" "$u"; then
+        if grep -Fqx "DEVTYPE=partition" "$u" && grep -Fqx "PARTNAME=${_name}" "$u"; then
             _found=$(basename "$(dirname "$u")")
             _count=$((_count + 1))
         fi
@@ -87,9 +87,14 @@ if [ -n "$P" ]; then
     S=$(cat /sys/class/block/$P/size)              # 512-byte sectors
     B=$((S / 8))                                    # 4096-byte blocks
     if [ "$B" -ge 8192 ]; then
-        echo "$PNAME" > /run/macroot.part
-        dd if=/dev/$P of=/run/log.bin bs=4096 skip=$((B - 8192)) count=8192 2>>$L
-        say "macroot=$P part=$PNAME blocks=$B log=$(wc -c < /run/log.bin) bytes magic=$(dd if=/run/log.bin bs=8 count=1 2>/dev/null)"
+        rm -f /run/macroot.part /run/log.bin
+        if dd if=/dev/$P of=/run/log.bin bs=4096 skip=$((B - 8192)) count=8192 2>>$L && [ "$(wc -c < /run/log.bin)" -eq 33554432 ]; then
+            echo "$PNAME" > /run/macroot.part
+            say "macroot=$P part=$PNAME blocks=$B log=$(wc -c < /run/log.bin) bytes magic=$(dd if=/run/log.bin bs=8 count=1 2>/dev/null)"
+        else
+            rm -f /run/macroot.part /run/log.bin
+            say "macroot=$P part=$PNAME dd failed or short"
+        fi
     else
         say "macroot=$P part=$PNAME too small ($B blocks)"
     fi

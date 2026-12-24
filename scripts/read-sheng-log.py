@@ -290,7 +290,7 @@ def resolve_part_shell(partition=None):
     helper = (
         'find_u() { _n=$1; _f=; _c=0; '
         'for u in /sys/class/block/*/uevent; do [ -e "$u" ] || continue; '
-        'if grep -q "^PARTNAME=${_n}$" "$u"; then _f=$(basename "$(dirname "$u")"); _c=$((_c + 1)); fi; done; '
+        'if grep -Fqx "DEVTYPE=partition" "$u" && grep -Fqx "PARTNAME=${_n}" "$u"; then _f=$(basename "$(dirname "$u")"); _c=$((_c + 1)); fi; done; '
         'if [ "$_c" -gt 1 ]; then echo "ERR:duplicate:$_n"; return 2; fi; '
         'if [ "$_c" -eq 1 ]; then echo "$_f"; return 0; fi; return 1; }; '
     )
@@ -312,20 +312,28 @@ def fetch(port_path, out, reboot, retries=6, expected_tag=None, partition=None):
     def pull(path, timeout=120):
         return shell.pull(path, timeout, retries)
 
-    part_cmd = resolve_part_shell(partition)
-    if partition is not None:
-        current = run('cat /run/macroot.part 2>/dev/null || true', 30).decode(errors='replace').strip()
-        if current != partition:
-            dumped = run(
-                part_cmd +
-                f'if [ -z "$P" ]; then echo SHORT:0; else B=$(( $(cat /sys/class/block/$P/size) / 8 )); '
-                f'if [ "$B" -lt {LOG_BLOCKS} ]; then echo ERR:small:$B; else '
-                f'dd if=/dev/$P of=/run/log.bin bs=4096 skip=$((B - {LOG_BLOCKS})) count={LOG_BLOCKS} 2>/dev/null; '
-                f'echo {partition} > /run/macroot.part; wc -c < /run/log.bin; fi; fi', 300
-            ).decode(errors='replace')
-            tokens = dumped.split()
-            if 'ERR:' in dumped or not tokens or not tokens[-1].isdigit() or int(tokens[-1]) != LOG_BLOCKS * BLOCK:
-                raise SystemExit(f'failed to read log window from partition {partition}: {dumped!r}')
+    current = run('cat /run/macroot.part 2>/dev/null || true', 30).decode(errors='replace').strip()
+    effective_partition = partition
+    if effective_partition is None and current in ('userdata', 'macos'):
+        effective_partition = current
+    part_cmd = resolve_part_shell(effective_partition)
+    verified = run(part_cmd + 'if [ -z "$P" ]; then echo ERR:unresolved; else echo OK:$P; fi', 30).decode(errors='replace')
+    if 'ERR:' in verified or 'OK:' not in verified:
+        raise SystemExit(f'failed to resolve unique log partition {effective_partition!r}: {verified!r}')
+    if effective_partition is not None and current != effective_partition:
+        dumped = run(
+            part_cmd +
+            f'if [ -z "$P" ]; then echo ERR:unresolved; else B=$(( $(cat /sys/class/block/$P/size) / 8 )); '
+            f'if [ "$B" -lt {LOG_BLOCKS} ]; then echo ERR:small:$B; else '
+            f'rm -f /run/macroot.part /run/log.bin; '
+            f'if dd if=/dev/$P of=/run/log.bin bs=4096 skip=$((B - {LOG_BLOCKS})) count={LOG_BLOCKS} 2>/dev/null '
+            f'&& [ "$(wc -c < /run/log.bin)" -eq {LOG_BLOCKS * BLOCK} ]; then '
+            f'echo {effective_partition} > /run/macroot.part; wc -c < /run/log.bin; '
+            f'else rm -f /run/macroot.part /run/log.bin; echo ERR:dd; fi; fi; fi', 300
+        ).decode(errors='replace')
+        tokens = dumped.split()
+        if 'ERR:' in dumped or not tokens or not tokens[-1].isdigit() or int(tokens[-1]) != LOG_BLOCKS * BLOCK:
+            raise SystemExit(f'failed to read log window from partition {effective_partition}: {dumped!r}')
 
     data = pull('/run/log.bin')
     (out / 'last-raw.gz').parent.mkdir(parents=True, exist_ok=True)
@@ -342,8 +350,9 @@ def fetch(port_path, out, reboot, retries=6, expected_tag=None, partition=None):
             part_cmd +
             f'if [ -z "$P" ]; then echo SHORT:0; else B=$(( $(cat /sys/class/block/$P/size) / 8 )); '
             f'if [ "$B" -lt $(( {LOG_BLOCKS} + {h["export_below"]} )) ]; then echo ERR:small:$B; else '
-            f'dd if=/dev/$P of=/run/{name}.bin bs=4096 skip=$((B - {LOG_BLOCKS} - {h["export_below"]} + {first})) '
-            f'count={blocks} 2>/dev/null; wc -c < /run/{name}.bin; fi; fi', 300
+            f'rm -f /run/{name}.bin; '
+            f'if dd if=/dev/$P of=/run/{name}.bin bs=4096 skip=$((B - {LOG_BLOCKS} - {h["export_below"]} + {first})) '
+            f'count={blocks} 2>/dev/null; then wc -c < /run/{name}.bin; else rm -f /run/{name}.bin; echo ERR:dd; fi; fi; fi', 300
         ).decode(errors='replace')
         tokens = made.split()
         if 'ERR:' in made or not tokens or not tokens[-1].isdigit() or int(tokens[-1]) != blocks * BLOCK:
