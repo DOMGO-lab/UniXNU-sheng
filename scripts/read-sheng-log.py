@@ -282,11 +282,50 @@ class Shell:
         return bytes(data)
 
 
-def fetch(port_path, out, reboot, retries=6, expected_tag=None):
+def resolve_part_shell(partition=None):
+    """Shell snippet that resolves P to the unique block device for the target root partition.
+    Matches drivers/ShengUfs/RootLayout.h and package/linux-log/init: explicit partition has no fallback,
+    default picks macos if present else userdata, and duplicates are refused.
+    """
+    helper = (
+        'find_u() { _n=$1; _f=; _c=0; '
+        'for u in /sys/class/block/*/uevent; do [ -e "$u" ] || continue; '
+        'if grep -q "^PARTNAME=${_n}$" "$u"; then _f=$(basename "$(dirname "$u")"); _c=$((_c + 1)); fi; done; '
+        'if [ "$_c" -gt 1 ]; then echo "ERR:duplicate:$_n"; return 2; fi; '
+        'if [ "$_c" -eq 1 ]; then echo "$_f"; return 0; fi; return 1; }; '
+    )
+    if partition is not None:
+        if partition not in ('userdata', 'macos'):
+            raise SystemExit(f'unsupported partition name: {partition!r}')
+        return helper + f'P=$(find_u {partition}); rc=$?; [ "$rc" -eq 0 ] || {{ echo "ERR:missing:{partition}:$P"; P=; }}; '
+    return (
+        helper +
+        'P=$(find_u macos); rc=$?; '
+        'if [ "$rc" -eq 2 ]; then echo "$P"; P=; '
+        'elif [ "$rc" -ne 0 ]; then P=$(find_u userdata); rc=$?; [ "$rc" -eq 0 ] || { echo "ERR:missing:default:$P"; P=; }; fi; '
+    )
+
+
+def fetch(port_path, out, reboot, retries=6, expected_tag=None, partition=None):
     shell = Shell(port_path)
     run = shell.run
     def pull(path, timeout=120):
         return shell.pull(path, timeout, retries)
+
+    part_cmd = resolve_part_shell(partition)
+    if partition is not None:
+        current = run('cat /run/macroot.part 2>/dev/null || true', 30).decode(errors='replace').strip()
+        if current != partition:
+            dumped = run(
+                part_cmd +
+                f'if [ -z "$P" ]; then echo SHORT:0; else B=$(( $(cat /sys/class/block/$P/size) / 8 )); '
+                f'if [ "$B" -lt {LOG_BLOCKS} ]; then echo ERR:small:$B; else '
+                f'dd if=/dev/$P of=/run/log.bin bs=4096 skip=$((B - {LOG_BLOCKS})) count={LOG_BLOCKS} 2>/dev/null; '
+                f'echo {partition} > /run/macroot.part; wc -c < /run/log.bin; fi; fi', 300
+            ).decode(errors='replace')
+            tokens = dumped.split()
+            if 'ERR:' in dumped or not tokens or not tokens[-1].isdigit() or int(tokens[-1]) != LOG_BLOCKS * BLOCK:
+                raise SystemExit(f'failed to read log window from partition {partition}: {dumped!r}')
 
     data = pull('/run/log.bin')
     (out / 'last-raw.gz').parent.mkdir(parents=True, exist_ok=True)
@@ -296,16 +335,18 @@ def fetch(port_path, out, reboot, retries=6, expected_tag=None):
     h = header(window)
     if expected_tag and h['tag'].split(b'\0', 1)[0].decode(errors='replace') != expected_tag:
         h['export_bytes'] = h['diag_bytes'] = 0
-    # The export region below the window, read from the macOS root partition on the reader (the same
-    # partition lookup as its init): "macos" when the GPT has it (macOS + HyperOS dual boot), else "userdata".
+    # The export region below the window, read from the same macOS root partition as RootLayout.h and init.
     def region(first, size, name):
         blocks = (size + BLOCK - 1) // BLOCK
-        made = run('P=; for u in /sys/class/block/*/uevent; do grep -q "^PARTNAME=macos$" "$u" && P=$(basename $(dirname "$u")) && break; done; '
-                   'if [ -z "$P" ]; then for u in /sys/class/block/*/uevent; do grep -q "^PARTNAME=userdata$" "$u" && P=$(basename $(dirname "$u")) && break; done; fi; '
-                   'B=$(( $(cat /sys/class/block/$P/size) / 8 )); '
-                   f'dd if=/dev/$P of=/run/{name}.bin bs=4096 skip=$((B - {LOG_BLOCKS} - {h["export_below"]} + {first})) '
-                   f'count={blocks} 2>/dev/null; wc -c < /run/{name}.bin', 300)
-        if int(made.split()[-1]) != blocks * BLOCK:
+        made = run(
+            part_cmd +
+            f'if [ -z "$P" ]; then echo SHORT:0; else B=$(( $(cat /sys/class/block/$P/size) / 8 )); '
+            f'if [ "$B" -lt $(( {LOG_BLOCKS} + {h["export_below"]} )) ]; then echo ERR:small:$B; else '
+            f'dd if=/dev/$P of=/run/{name}.bin bs=4096 skip=$((B - {LOG_BLOCKS} - {h["export_below"]} + {first})) '
+            f'count={blocks} 2>/dev/null; wc -c < /run/{name}.bin; fi; fi', 300
+        ).decode(errors='replace')
+        tokens = made.split()
+        if 'ERR:' in made or not tokens or not tokens[-1].isdigit() or int(tokens[-1]) != blocks * BLOCK:
             raise SystemExit(f'{name} region read short: {made!r}')
         unpack_export(gzip.decompress(pull(f'/run/{name}.bin', 1800))[:size], run_dir, name)
         run(f'rm -f /run/{name}.bin /run/l.gz')
@@ -335,6 +376,7 @@ def main():
     ap.add_argument('--decode', type=Path)
     ap.add_argument('--prev', type=Path, help="kern.unixnu_prev_log output: the previous run's log, copied by the next run")
     ap.add_argument('--expected-tag')
+    ap.add_argument('--partition', choices=('userdata', 'macos'), help='explicit root partition for log and export reads')
     a = ap.parse_args()
     if a.decode:
         decode(a.decode.read_bytes(), a.out, a.expected_tag)
@@ -342,7 +384,7 @@ def main():
     if a.prev:
         decode(prev_window(a.prev.read_bytes()), a.out, a.expected_tag)
         return
-    fetch(a.port or find_port(a.wait), a.out, not a.no_reboot, expected_tag=a.expected_tag)
+    fetch(a.port or find_port(a.wait), a.out, not a.no_reboot, expected_tag=a.expected_tag, partition=a.partition)
 
 
 if __name__ == '__main__':

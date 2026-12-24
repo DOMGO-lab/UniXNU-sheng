@@ -31,19 +31,72 @@ gadget() {
 }
 gadget
 
-# The macOS root partition: "macos" when the GPT has it (macOS + HyperOS dual boot, where userdata is
-# HyperOS's), otherwise "userdata". The log is its last 8192 blocks of 4096 bytes.
+# The macOS root partition: matches drivers/ShengUfs/RootLayout.h.
+# When ufs-part=<name> is on the kernel command line, select ONLY that partition (no fallback).
+# Otherwise select "macos" when present (macOS + HyperOS dual boot), else "userdata".
+# Duplicate partition names are refused rather than guessed.
+REQ=
+for arg in $(cat /proc/cmdline 2>/dev/null); do
+    case "$arg" in
+        ufs-part=*) REQ=${arg#ufs-part=} ;;
+    esac
+done
+find_unique_part() {
+    _name=$1
+    _found=
+    _count=0
+    for u in /sys/class/block/*/uevent; do
+        [ -e "$u" ] || continue
+        if grep -q "^PARTNAME=${_name}$" "$u"; then
+            _found=$(basename "$(dirname "$u")")
+            _count=$((_count + 1))
+        fi
+    done
+    if [ "$_count" -gt 1 ]; then
+        echo "DUPLICATE"
+        return 2
+    fi
+    if [ "$_count" -eq 1 ]; then
+        echo "$_found"
+        return 0
+    fi
+    return 1
+}
 P=
+PNAME=
+PERR=
 for i in $(seq 1 30); do
-    for u in /sys/class/block/*/uevent; do grep -q '^PARTNAME=macos$' "$u" && P=$(basename $(dirname "$u")) && break; done
-    [ -n "$P" ] || for u in /sys/class/block/*/uevent; do grep -q '^PARTNAME=userdata$' "$u" && P=$(basename $(dirname "$u")) && break; done
-    [ -n "$P" ] && break; sleep 1
+    if [ -n "$REQ" ]; then
+        P=$(find_unique_part "$REQ")
+        rc=$?
+        if [ "$rc" -eq 0 ]; then PNAME=$REQ; break; fi
+        if [ "$rc" -eq 2 ]; then P=; PERR="duplicate $REQ partition"; break; fi
+    else
+        P=$(find_unique_part macos)
+        rc=$?
+        if [ "$rc" -eq 0 ]; then PNAME=macos; break; fi
+        if [ "$rc" -eq 2 ]; then P=; PERR="duplicate macos partition"; break; fi
+        P=$(find_unique_part userdata)
+        rc=$?
+        if [ "$rc" -eq 0 ]; then PNAME=userdata; break; fi
+        if [ "$rc" -eq 2 ]; then P=; PERR="duplicate userdata partition"; break; fi
+    fi
+    sleep 1
 done
 if [ -n "$P" ]; then
     S=$(cat /sys/class/block/$P/size)              # 512-byte sectors
     B=$((S / 8))                                    # 4096-byte blocks
-    dd if=/dev/$P of=/run/log.bin bs=4096 skip=$((B - 8192)) count=8192 2>>$L
-    say "macroot=$P blocks=$B log=$(wc -c < /run/log.bin) bytes magic=$(dd if=/run/log.bin bs=8 count=1 2>/dev/null)"
+    if [ "$B" -ge 8192 ]; then
+        echo "$PNAME" > /run/macroot.part
+        dd if=/dev/$P of=/run/log.bin bs=4096 skip=$((B - 8192)) count=8192 2>>$L
+        say "macroot=$P part=$PNAME blocks=$B log=$(wc -c < /run/log.bin) bytes magic=$(dd if=/run/log.bin bs=8 count=1 2>/dev/null)"
+    else
+        say "macroot=$P part=$PNAME too small ($B blocks)"
+    fi
+elif [ -n "$PERR" ]; then
+    say "$PERR"
+elif [ -n "$REQ" ]; then
+    say "requested partition $REQ not found"
 else
     say "macos/userdata partition not found"
 fi
