@@ -42,7 +42,7 @@ if not leave.rindex('nw_wifi_power(1)') < leave.index('clear_suppression_gen(gSl
 leave_main = leave[leave.rindex('gSleepLink = ShengWifiLinkOn;'):]
 if not leave_main.index('power_lock();') < leave_main.index('nw_wifi_power(1);') < leave_main.rindex('power_unlock();'):
     fail('sleep_radio_leave must hold power_lock() across nw_wifi_power(1)')
-enter = net[net.rindex('void sleep_radio_enter() {'):net.rindex('void sleep_radio_leave() {')]
+enter = net[net.rindex('bool sleep_radio_enter() {'):net.rindex('void sleep_radio_leave() {')]
 if not enter.index('power_lock();') < enter.index('nw_wifi_power(0);') < enter.rindex('power_unlock();'):
     fail('sleep_radio_enter must hold power_lock() across nw_wifi_power(0)')
 if 'teardown still pending after 2000 ms' not in enter:
@@ -77,7 +77,8 @@ if not (enter.index('nw_wifi_m3_request(1);') < enter.rindex('power_unlock();'))
 aspm_blk = probe[probe.index('if (gAspmLock) {'):probe.index('for (unsigned i = 0; i < s.count; ++i) s.saved[i]')]
 if not (aspm_blk.index('IOLockLock(gAspmLock);') < aspm_blk.index('s.aspmWasOn =') < aspm_blk.index('IOLockUnlock(gAspmLock);')):
     fail('WifiProbe.cpp must snapshot s.aspmWasOn while holding gAspmLock')
-if not (enter.index('nw_wifi_m3_request(1);') < enter.index('gSleepLink = ShengWifiLinkM3;') < enter.rindex('power_unlock();')):
+m3_pos = enter.index('nw_wifi_m3_request(1);')
+if not (m3_pos < enter.index('gSleepLink = ShengWifiLinkM3;', m3_pos) < enter.rindex('power_unlock();')):
     fail('sleep_radio_enter must set gSleepLink = ShengWifiLinkM3 under power_lock() immediately upon submitting M3')
 if 'if (!gSleepRadioOff)' not in enter or 'gSleepLink == ShengWifiLinkL2' not in enter:
     fail('sleep_radio_enter must support re-entering M3/L2 when gSleepRadioOff is already true after mid-wake abort')
@@ -85,4 +86,8 @@ if not (scan.index('power_lock();') < scan.index('nw_wifi_scan_frequencies(') < 
     fail('kScanReq must re-validate state and submit nw_wifi_scan_frequencies() under power_lock()')
 if 'gAssocEpoch' not in net:
     fail('WifiNet.cpp must order disconnect/connect link notifications with gAssocEpoch')
+if 'gM3ExitUncertain' not in net or 'state < 0 && !abortedByWake' not in enter:
+    fail('sleep_radio_enter must guard uncertain M3 exits and never downgrade gSleepLink on NW_M3_AWAKE')
+if 'schedule_link_state(' not in net or 'drain_link_notifications()' not in net:
+    fail('WifiNet.cpp must serialize non-blocking link notifications via schedule_link_state/drain_link_notifications')
 print('wifi sleep gate wiring: PASS')

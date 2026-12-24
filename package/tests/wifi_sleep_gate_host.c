@@ -29,9 +29,10 @@ static void request(int sleeping)
 {
     if (!sheng_wifi_sleep_gate_request(&gate, sleeping)) return;
     for (;;) {
+        uint32_t seq = sheng_wifi_sleep_gate_seq(&gate);
         uint32_t want = sheng_wifi_sleep_gate_target(&gate);
         apply(want);
-        if (!sheng_wifi_sleep_gate_next(&gate, want)) return;
+        if (!sheng_wifi_sleep_gate_next_seq(&gate, want, seq)) return;
     }
 }
 
@@ -107,6 +108,25 @@ int main(void)
         assert(sheng_wifi_sleep_gate_next_seq(&g, want1, seq1) == 0);
         assert(g.owner == 0u);
         puts("ok rapid 0->1->0 reversal replayed by next_seq");
+    }
+
+    // 6. Rapid 1->0->1 reversal during interrupted sleep entry: next_seq() replays sleep entry so M3/L2 is not skipped.
+    {
+        struct sheng_wifi_sleep_gate g = { 0u, 0u, 0u };
+        assert(sheng_wifi_sleep_gate_request(&g, 1) == 1);
+        uint32_t seq0 = sheng_wifi_sleep_gate_seq(&g);
+        uint32_t want0 = sheng_wifi_sleep_gate_target(&g);
+        assert(want0 == 1u);
+        // Interrupt with wake (0), then immediately re-sleep (1) before owner finishes loop:
+        assert(sheng_wifi_sleep_gate_request(&g, 0) == 0);
+        assert(sheng_wifi_sleep_gate_request(&g, 1) == 0);
+        assert(sheng_wifi_sleep_gate_next_seq(&g, want0, seq0) == 1);
+        uint32_t seq1 = sheng_wifi_sleep_gate_seq(&g);
+        uint32_t want1 = sheng_wifi_sleep_gate_target(&g);
+        assert(want1 == 1u && seq1 != seq0);
+        assert(sheng_wifi_sleep_gate_next_seq(&g, want1, seq1) == 0);
+        assert(g.owner == 0u);
+        puts("ok rapid 1->0->1 reversal replayed by next_seq");
     }
     return 0;
 }

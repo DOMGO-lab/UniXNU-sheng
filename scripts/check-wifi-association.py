@@ -568,7 +568,7 @@ int main() {
     // Regression 11 (R4 Important 5a): A delayed disconnect_user_notify() from an older epoch MUST NOT
     // tear down a newer association's link, while still delivering the cancelled join's kEvAssocDone.
     gPower = true; gHwPowerOn = true; disconnect_queued = false; hold_disconnect = false;
-    gJoinPending = true; gAssocModern = false;
+    gJoinPending = true; gAssocModern = true;
     {
         const uint8_t oldBssid[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01};
         const uint8_t newBssid[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
@@ -592,7 +592,13 @@ int main() {
         assert((if_flags & IFF_RUNNING) != 0); // MUST NOT overwrite newer association's UP link!
         int staleAssocDone = 0;
         for (size_t i = evBefore; i < sent.size(); ++i) {
-            if (sent[i].code == kEvAssocDone) ++staleAssocDone;
+            if (sent[i].code == kEvAssocDone) {
+                ++staleAssocDone;
+                assert(sent[i].data.size() >= sizeof(assoc_event27));
+                assoc_event27 ev{};
+                memcpy(&ev, sent[i].data.data() + (sent[i].data.size() - sizeof ev), sizeof ev);
+                assert(memcmp(ev.join_addr, oldBssid, 6) == 0); // carries old BSSID, not newBssid
+            }
         }
         assert(staleAssocDone == 1); // old cancelled join still got its completion event
     }
