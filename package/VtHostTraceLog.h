@@ -21,12 +21,25 @@
 #endif
 #endif
 
+#if defined(__cplusplus)
+static_assert(VT_HOST_TRACE_CAPACITY == VT_HOST_TRACE_HEAP_CAPACITY ||
+              VT_HOST_TRACE_CAPACITY == VT_HOST_TRACE_MAX_CAPACITY,
+              "VT_HOST_TRACE_CAPACITY must be 8 or 64");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(VT_HOST_TRACE_CAPACITY == VT_HOST_TRACE_HEAP_CAPACITY ||
+               VT_HOST_TRACE_CAPACITY == VT_HOST_TRACE_MAX_CAPACITY,
+               "VT_HOST_TRACE_CAPACITY must be 8 or 64");
+#endif
+
+static inline uint32_t vt_host_trace_is_valid_capacity(uint32_t c) {
+  return c == VT_HOST_TRACE_HEAP_CAPACITY || c == VT_HOST_TRACE_MAX_CAPACITY;
+}
+
 static inline uint32_t vt_host_trace_effective_capacity(const uint32_t *exported_capacity) {
-  if (!exported_capacity || *exported_capacity == 0u) {
-    return VT_HOST_TRACE_CAPACITY;
-  }
-  const uint32_t c = *exported_capacity;
-  return (c == VT_HOST_TRACE_HEAP_CAPACITY || c == VT_HOST_TRACE_MAX_CAPACITY) ? c : 0u;
+  const uint32_t c = (!exported_capacity || *exported_capacity == 0u)
+      ? (uint32_t)VT_HOST_TRACE_CAPACITY
+      : *exported_capacity;
+  return vt_host_trace_is_valid_capacity(c) ? c : 0u;
 }
 
 static inline uint32_t vt_host_trace_oldest_index(uint32_t count, uint32_t ring_capacity) {
