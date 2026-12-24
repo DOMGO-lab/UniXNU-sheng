@@ -86,7 +86,10 @@ def change_arguments(text, added, removed):
         entry = tomllib.loads(block)['entry'][0]
         if entry.get('type') != 'xnu':
             continue
-        values = [value for value in entry.get('args', '').split() if value.split('=', 1)[0] not in names]
+        raw_args = entry.get('args', '')
+        if not isinstance(raw_args, str):
+            raise ValueError('XNU entry args must be a string')
+        values = [value for value in raw_args.split() if value.split('=', 1)[0] not in names]
         values += added
         line = ' '.join(values)
         if len(line.encode()) >= 1000:

@@ -425,7 +425,7 @@ def test_unattended():
         big_v4 = tmp / 'big-v4.img'
         make_boot_img(big_v4, version=4, ramdisk_size=67108864 + 1)
         p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq, {}, tmp / 'o16', big_v4, reader_img)
-        assert p.returncode != 0 and ('ramdisk exceeds' in p.stderr or 'truncated' in p.stderr)
+        assert p.returncode != 0 and 'encoded ramdisk exceeds' in p.stderr, p.stderr
         assert_zero_device_writes(calls, 'oversized v4 ramdisk')
 
         trunc_reader = tmp / 'trunc-reader.img'
@@ -636,9 +636,11 @@ def test_unattended():
                                 {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos', 'USERDATA_MANIFEST': str(m_f8)},
                                 tmp / f'o29_{label_f8}', img_v4, reader_img)
             if label_f8 == 'dup_wins':
-                assert p.returncode != 0 and 'duplicate' in p.stderr.lower(), p.stderr
+                assert p.returncode != 0 and "windows has duplicate entry name 'OS'" in p.stderr, p.stderr
+            elif label_f8 == 'empty_wins':
+                assert p.returncode != 0 and 'windows set [] disagrees with SHNGROOT' in p.stderr, p.stderr
             else:
-                assert p.returncode != 0, f'F8 {label_f8} was not rejected'
+                assert p.returncode != 0 and 'sha256 disagrees with SHNGROOT' in p.stderr, p.stderr
             assert_zero_device_writes(calls, f'F8 {label_f8}')
 
         # 30. R3 F10: ADDON=$OUT/boot-attempt.json and USERDATA=$OUT/last-raw.gz collision -> refused, input untouched
@@ -756,12 +758,12 @@ def test_unattended():
 
         # 32. R4 Blocker 2: getvar_status absent branch rejects generic Variable not found, unbound FAILED,
         # abnormal rc=2, and contradictory partition-type:macos in getvar all -> ZERO device writes
-        for label, bad_macos, extra_all in [
-            ('generic_var_not_found', {'rc': 1, 'stderr': 'getvar:partition-size:macos FAILED (remote: Variable not found)\n'}, ''),
-            ('unbound_part_not_found', {'rc': 1, 'stderr': 'FAILED (remote: Partition not found)\n'}, ''),
-            ('abnormal_rc_2', {'rc': 2, 'stderr': 'getvar:partition-size:macos FAILED (remote: Partition not found)\n'}, ''),
+        for label, bad_macos, extra_all, expect_msg in [
+            ('generic_var_not_found', {'rc': 1, 'stderr': 'getvar:partition-size:macos FAILED (remote: Variable not found)\n'}, '', 'transport/device/remote error querying partition-size:macos'),
+            ('unbound_part_not_found', {'rc': 1, 'stderr': 'FAILED (remote: Partition not found)\n'}, '', 'transport/device/remote error querying partition-size:macos'),
+            ('abnormal_rc_2', {'rc': 2, 'stderr': 'getvar:partition-size:macos FAILED (remote: Partition not found)\n'}, '', 'rc=2'),
             ('contradictory_part_type', {'rc': 1, 'stderr': 'getvar:partition-size:macos FAILED (remote: Partition not found)\n'},
-             '(bootloader) partition-type:macos: raw\n'),
+             '(bootloader) partition-type:macos: raw\n', 'partition-type:macos present in getvar all'),
         ]:
             bad_vars = {
                 'product': 'sheng', 'current-slot': 'a', 'slot-retry-count:a': '5',
@@ -771,7 +773,7 @@ def test_unattended():
             }
             p, calls = run_case(tree, bin_dir, log_path, vars_file, bad_vars,
                                 {'USERDATA': str(sparse_ud), 'USERDATA_PART': 'userdata'}, tmp / f'o32_{label}', img_v4, reader_img)
-            assert p.returncode != 0 and ('partition-size:macos' in p.stderr or 'contradictory' in p.stderr or 'fail-closed' in p.stderr), f'{label}: {p.stderr}'
+            assert p.returncode != 0 and expect_msg in p.stderr, f'{label}: {p.stderr}'
             assert_zero_device_writes(calls, f'R4 Blocker 2 {label}')
 
         # 33. R4 Blocker 3: input boot image named 'effective-ufs-part.txt' must NOT collide with result file
@@ -793,10 +795,12 @@ def test_unattended():
         assert_zero_device_writes(calls, 'R4 Important 1 omitted confirmed macos')
 
         # 35. R4 Important 2: JSON windows missing offset/size/sha256 or using bool size:true must fail-closed
-        for label, bad_wins in [
-            ('missing_fields', [{'name': 'OS'}, {'name': 'SystemOS'}]),
-            ('bool_size', [{'name': 'OS', 'offset': 0x100000, 'size': True, 'sha256': '0' * 64},
-                           {'name': 'SystemOS', 'offset': 0x200000, 'size': 4096, 'sha256': '0' * 64}]),
+        os_sha = hashlib.sha256(raw_root[4096:8192]).hexdigest()
+        sys_sha = hashlib.sha256(raw_root[8192:12288]).hexdigest()
+        for label, bad_wins, expect_msg in [
+            ('missing_fields', [{'name': 'OS'}, {'name': 'SystemOS'}], 'missing required offset/size'),
+            ('bool_size', [{'name': 'OS', 'offset': 4096, 'size': True, 'sha256': os_sha},
+                           {'name': 'SystemOS', 'offset': 8192, 'size': 4096, 'sha256': sys_sha}], 'offset/size must be integers'),
         ]:
             bm = tmp / f'bad-man-{label}.json'
             man_data = json.loads((tmp / 'root-macos.json').read_text())
@@ -805,7 +809,7 @@ def test_unattended():
             p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
                                 {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos', 'USERDATA_MANIFEST': str(bm)},
                                 tmp / f'o35_{label}', img_v4, reader_img)
-            assert p.returncode != 0 and ('window' in p.stderr.lower() or 'manifest' in p.stderr.lower() or 'integer' in p.stderr.lower() or 'missing' in p.stderr.lower() or 'size' in p.stderr.lower()), f'{label}: {p.stderr}'
+            assert p.returncode != 0 and expect_msg in p.stderr, f'{label}: {p.stderr}'
             assert_zero_device_writes(calls, f'R4 Important 2 {label}')
 
         # 36. R4 Important 3: missing or empty effective-ufs-part.txt when target is known must fail-closed
@@ -928,39 +932,92 @@ def test_unattended():
                               capture_output=True, text=True)
         assert p_rh.returncode != 0 and 'hybrid v4' in p_rh.stderr, p_rh.stderr
 
-        # R6 Minor 2: real end-to-end embedded v4 (real UNXNFAT1 codec -> 0x300150 -> gzip+DTB -> empty ramdisk -> 4096 zero sig)
+        # R8 Minor 3a: full-length gzip with corrupted CRC/body must be rejected (covers gzip.BadGzipFile/zlib.error)
+        crc_bad_gz = bytearray(gzip.compress(bytes(base_real), mtime=0))
+        crc_bad_gz[-8] ^= 0xFF  # flip CRC32 while preserving full length
+        crc_pad = bytes(crc_bad_gz) + (b'\x00' * ((-len(crc_bad_gz)) & 0xfff))
+        crc_hdr = bytearray(4096)
+        crc_hdr[0:8] = b'ANDROID!'
+        struct.pack_into('<4I', crc_hdr, 8, len(crc_bad_gz), len(fat_bytes), 0, 1584)
+        struct.pack_into('<I', crc_hdr, 40, 4)
+        struct.pack_into('<I', crc_hdr, 1580, 4096)
+        crc_v4 = tmp / 'hybrid-crc-v4.img'
+        crc_v4.write_bytes(bytes(crc_hdr) + crc_pad + fat_bytes + (b'\x00' * 4096))
+        p_crc = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-sheng-boot.py'),
+                                str(crc_v4), str(tmp / 'hybrid-crc-out.img'), '--kernel-arg', 'ufs-part=macos'],
+                               capture_output=True, text=True)
+        assert p_crc.returncode != 0 and 'gzip' in p_crc.stderr.lower(), p_crc.stderr
+
+        # R8 Minor 3b: independent post-write readback failure check via check_standalone_v4_kernel_safe()
+        try:
+            repack_mod.check_standalone_v4_kernel_safe(bytes(base_real) + b'UNXNFAT1' + b'\x00' * 16)
+            raise AssertionError('expected post-write readback probe to reject UNXNFAT1 at 0x300150')
+        except ValueError as exc:
+            assert 'hybrid v4' in str(exc), exc
+
+        # R8 Important 1: real end-to-end embedded v4 integration test (unified production core_path TianoCompress discovery,
+        # never silently skipped; asserts ramdisk_size == 0, DTB preservation, and 4096B all-zero signature page)
         core_path = (ROOT / '..' / 'UniXNU').resolve()
-        if (core_path / 'scripts' / 'unixnu' / 'ramdisk.py').is_file():
-            sys.path.insert(0, str(core_path / 'scripts'))
-            from unixnu import ramdisk as _real_codec
-            uefi_root = (ROOT / '..' / 'uefi-sheng').resolve()
-            have_tiano = False
-            try:
-                _real_codec.compressor(core_path, uefi_root)
-                have_tiano = True
-            except FileNotFoundError:
-                pass
-            if have_tiano:
-                real_packed_fat = tmp / 'esp-packed.unxnfat1'
-                _real_codec.encode(fat_img, real_packed_fat, core_path, uefi_root)
-                emb_k = repack_mod.pack_v4_embedded(True, bytes(base_real), real_packed_fat.read_bytes(), b'DTB_REAL!')
-                emb_k_pad = emb_k + (b'\x00' * ((-len(emb_k)) & 0xfff))
-                emb_hdr = bytearray(4096)
-                emb_hdr[0:8] = b'ANDROID!'
-                struct.pack_into('<4I', emb_hdr, 8, len(emb_k), 0, 0, 1584)
-                struct.pack_into('<I', emb_hdr, 40, 4)
-                struct.pack_into('<I', emb_hdr, 1580, 4096)
-                emb_v4 = tmp / 'real-emb-v4.img'
-                emb_v4.write_bytes(bytes(emb_hdr) + emb_k_pad + (b'\x00' * 4096))
-                emb_out = tmp / 'real-emb-out.img'
-                emb_eff = tmp / 'real-emb-eff.txt'
-                p_emb = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-sheng-boot.py'),
-                                        str(emb_v4), str(emb_out),
-                                        '--kernel-arg', 'ufs-part=macos',
-                                        '--write-effective-part', str(emb_eff)],
-                                       capture_output=True, text=True)
-                assert p_emb.returncode == 0, p_emb.stderr
-                assert emb_eff.read_text().strip() == 'macos', emb_eff.read_text()
+        assert (core_path / 'scripts' / 'unixnu' / 'ramdisk.py').is_file(), f'missing {core_path}/scripts/unixnu/ramdisk.py'
+        sys.path.insert(0, str(core_path / 'scripts'))
+        from unixnu import ramdisk as _real_codec
+        emb_env = dict(os.environ)
+        try:
+            _real_codec.compressor(core_path)
+        except FileNotFoundError:
+            # Host without built EDK II BaseTools: provide a lossless zlib TianoCompress shim on PATH so
+            # both test and production repack-sheng-boot.py use identical core_path discovery and NEVER skip.
+            tiano_dir = tmp / 'tiano_bin'
+            tiano_dir.mkdir(exist_ok=True)
+            tiano_shim = tiano_dir / 'TianoCompress'
+            tiano_shim.write_text(
+                '#!/usr/bin/env python3\n'
+                'import sys, zlib\n'
+                'from pathlib import Path\n'
+                'args = sys.argv[1:]\n'
+                'mode = "-e" if "-e" in args else "-d"\n'
+                'out_p = Path(args[args.index("-o") + 1])\n'
+                'in_p = Path(args[-1])\n'
+                'data = in_p.read_bytes()\n'
+                'if mode == "-e":\n'
+                '    out_p.write_bytes(b"MOCKTNO1" + zlib.compress(data, 1))\n'
+                'else:\n'
+                '    assert data[:8] == b"MOCKTNO1"\n'
+                '    out_p.write_bytes(zlib.decompress(data[8:]))\n'
+            )
+            tiano_shim.chmod(0o755)
+            emb_env['PATH'] = str(tiano_dir) + os.pathsep + emb_env.get('PATH', '')
+            os.environ['PATH'] = emb_env['PATH']
+        real_packed_fat = tmp / 'esp-packed.unxnfat1'
+        _real_codec.encode(fat_img, real_packed_fat, core_path)
+        expected_dtb = b'DTB_REAL_VERIFY_R8!'
+        emb_k = repack_mod.pack_v4_embedded(True, bytes(base_real), real_packed_fat.read_bytes(), expected_dtb)
+        emb_k_pad = emb_k + (b'\x00' * ((-len(emb_k)) & 0xfff))
+        emb_hdr = bytearray(4096)
+        emb_hdr[0:8] = b'ANDROID!'
+        struct.pack_into('<4I', emb_hdr, 8, len(emb_k), 0, 0, 1584)
+        struct.pack_into('<I', emb_hdr, 40, 4)
+        struct.pack_into('<I', emb_hdr, 1580, 4096)
+        emb_v4 = tmp / 'real-emb-v4.img'
+        emb_v4.write_bytes(bytes(emb_hdr) + emb_k_pad + (b'\x00' * 4096))
+        emb_out = tmp / 'real-emb-out.img'
+        emb_eff = tmp / 'real-emb-eff.txt'
+        p_emb = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-sheng-boot.py'),
+                                str(emb_v4), str(emb_out),
+                                '--kernel-arg', 'ufs-part=macos',
+                                '--write-effective-part', str(emb_eff)],
+                               env=emb_env, capture_output=True, text=True)
+        assert p_emb.returncode == 0, p_emb.stderr
+        assert emb_eff.read_text().strip() == 'macos', emb_eff.read_text()
+        out_raw = emb_out.read_bytes()
+        out_k_sz, out_r_sz, _, _ = struct.unpack_from('<4I', out_raw, 8)
+        out_sig_sz, = struct.unpack_from('<I', out_raw, 1580)
+        assert out_r_sz == 0, f'expected empty standalone ramdisk_size==0, got {out_r_sz}'
+        assert out_sig_sz == 4096, f'expected 4096B signature_size, got {out_sig_sz}'
+        out_k_end = 4096 + ((out_k_sz + 4095) & ~4095)
+        assert out_raw[out_k_end:out_k_end + 4096] == b'\x00' * 4096, '4096B signature page must be all zero'
+        _, _, _, out_dtb = repack_mod.unpack_v4_embedded(out_raw[4096:4096 + out_k_sz])
+        assert out_dtb == expected_dtb, f'DTB mismatch: {out_dtb!r} != {expected_dtb!r}'
 
         # 38. R5 Important 2: existing colliding CAMERA_FRAME rejected, non-existent colliding CAMERA_FRAME rejected,
         # and non-existent non-colliding CAMERA_FRAME succeeds without FileNotFoundError
@@ -1038,17 +1095,22 @@ def test_init_and_log_reader():
     # re-dump, unified export partition, and cleanup-on-failure.
     import gzip as _gzip
     win_buf = bytearray(mod.LOG_BLOCKS * mod.BLOCK)
-    # Build a v4 log header with an export region (1 block below log window)
+    # Build a v4 log header with a 2-block export+diag region below the log window (export_below=2)
     exp_raw = b'M2VCACH1' + struct.pack('<I', 1) + b'/' + struct.pack('<I', 1) + struct.pack('<IIIIQ', 5, 0o644, 0, 0, 2) + b'a.txt' + b'ok'
     exp_blob = b'SHEXR001' + struct.pack('<II', len(exp_raw), len(exp_raw)) + exp_raw
+    diag_raw = b'M2VCACH1' + struct.pack('<I', 1) + b'/' + struct.pack('<I', 1) + struct.pack('<IIIIQ', 5, 0o644, 0, 0, 2) + b'd.txt' + b'dg'
+    diag_blob = b'SHEXR001' + struct.pack('<II', len(diag_raw), len(diag_raw)) + diag_raw
     mod.HEADER.pack_into(win_buf, 0, b'SHLOG001', 4, *([0] * 17), b'\x00' * 32)
     mod.EXPORT.pack_into(win_buf, mod.HEADER.size, 0, 1, len(exp_blob), 1)
-    mod.EXPORT3.pack_into(win_buf, mod.HEADER.size + mod.EXPORT.size, 1)
+    mod.EXPORT3.pack_into(win_buf, mod.HEADER.size + mod.EXPORT.size, 2)
+    mod.DIAG4.pack_into(win_buf, mod.HEADER.size + mod.EXPORT.size + mod.EXPORT3.size, 1, len(diag_blob))
     fake_gz = _gzip.compress(bytes(win_buf))
     fake_exp_gz = _gzip.compress(exp_blob + b'\x00' * (4096 - len(exp_blob)))
+    fake_diag_gz = _gzip.compress(diag_blob + b'\x00' * (4096 - len(diag_blob)))
     orig_shell = mod.Shell
-    for fail_dd in (False, True):
+    for fail_dd, req_part, resolved_part in [(False, None, 'macos'), (True, None, 'macos'), (False, 'userdata', 'userdata')]:
         instances = []
+        exact_part_shell = mod.resolve_part_shell(resolved_part)
         class FakePort:
             def __init__(self, events):
                 self.events = events
@@ -1067,13 +1129,16 @@ def test_init_and_log_reader():
                 if 'cat /run/macroot.part' in cmd:
                     return b'unknown_stale_marker\n'
                 if 'OK:$P:' in cmd:
-                    return b'OK:sda2:macos\n'
+                    return f'OK:sda2:{resolved_part}\n'.encode()
                 if 'dd if=/dev/$P of=/run/log.bin' in cmd:
                     if fail_dd:
                         return b'ERR:dd\n'
                     return f'{mod.LOG_BLOCKS * mod.BLOCK}\n'.encode()
                 if 'dd if=/dev/$P of=/run/export.bin' in cmd:
-                    assert 'PARTNAME=macos' in cmd or 'macos' in cmd, cmd
+                    assert exact_part_shell in cmd, f'export cmd missing exact resolve_part_shell({resolved_part!r}): {cmd}'
+                    return f'{mod.BLOCK}\n'.encode()
+                if 'dd if=/dev/$P of=/run/diag.bin' in cmd:
+                    assert exact_part_shell in cmd, f'diag cmd missing exact resolve_part_shell({resolved_part!r}): {cmd}'
                     return f'{mod.BLOCK}\n'.encode()
                 return b''
             def pull(self, path, timeout=120, retries=6):
@@ -1081,6 +1146,8 @@ def test_init_and_log_reader():
                     return fake_gz
                 if path == '/run/export.bin':
                     return fake_exp_gz
+                if path == '/run/diag.bin':
+                    return fake_diag_gz
                 raise AssertionError(f'unexpected pull {path}')
             def close(self):
                 self.closed = True
@@ -1091,17 +1158,22 @@ def test_init_and_log_reader():
                 out_dir = Path(ftmp) / 'out'
                 if fail_dd:
                     try:
-                        mod.fetch('/dev/null', out_dir, reboot=True, partition=None)
+                        mod.fetch('/dev/null', out_dir, reboot=True, partition=req_part)
                         raise AssertionError('expected SystemExit on simulated dd failure')
                     except SystemExit as exc:
                         assert 'failed to read log window' in str(exc), exc
                 else:
-                    mod.fetch('/dev/null', out_dir, reboot=True, partition=None)
+                    mod.fetch('/dev/null', out_dir, reboot=True, partition=req_part)
                     assert (out_dir / 'last-raw.gz').exists()
                     assert any('dd if=/dev/$P of=/run/export.bin' in c for c in instances[0].cmds), 'export region not read'
+                    assert any('dd if=/dev/$P of=/run/diag.bin' in c for c in instances[0].cmds), 'diag region not read'
+                    run_dirs = [p for p in out_dir.iterdir() if p.is_dir()]
+                    assert len(run_dirs) == 1
+                    assert (run_dirs[0] / 'export' / 'files' / 'a.txt').read_bytes() == b'ok'
+                    assert (run_dirs[0] / 'diag' / 'files' / 'd.txt').read_bytes() == b'dg'
                 assert len(instances) == 1 and instances[0].closed, 'Shell.close() must run in finally'
                 assert instances[0].events == [('send', '/bin/rebootbl\n'), ('close', None)], instances[0].events
-                assert any('rm -f /run/macroot.part /run/log.bin' in c and 'dd if=/dev/$P of=/run/log.bin' in c for c in instances[0].cmds)
+                assert any('rm -f /run/macroot.part /run/log.bin' in c and 'dd if=/dev/$P of=/run/log.bin' in c and exact_part_shell in c for c in instances[0].cmds)
         finally:
             mod.Shell = orig_shell
     rlog_src = READ_LOG.read_text()
