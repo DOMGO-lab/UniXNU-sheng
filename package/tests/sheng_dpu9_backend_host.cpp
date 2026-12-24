@@ -262,6 +262,63 @@ int main() {
     ops->stop(ops->context);
     assert(!gDpu9.started && !native_dpu_ubwc_ready());
 
+    // 5b. Unlatched present -> blank(true) must be refused without overwriting pendingFlushMask.
+    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    assert(ops->pollLatched(ops->context, &confirm)); // complete late latch from prior stop timeout!
+    assert(!ops->scanoutBusy(ops->context, layers[0].surface.first));
+    assert(!ops->scanoutBusy(ops->context, layers[1].surface.first));
+    // Idle poll after retirement must return false and not bump latch count.
+    const uint32_t latchesBeforeIdle = gDpu9.latches;
+    assert(!ops->pollLatched(ops->context, &confirm));
+    assert(gDpu9.latches == latchesBeforeIdle);
+
+    // 5c. Restart while prior stop timed out and CTL_FLUSH still non-zero must preserve mask & slot protection.
+    assert(ops->start(ops->context, 3048u, 2032u, 120u));
+    assert(ops->present(ops->context, layers, 2u, false, &hint));
+    const uint32_t unlatchedMask = gDpu9.pendingFlushMask;
+    assert((unlatchedMask & ~(kCtlFlushLm0 | kCtlFlushLm1)) != 0u);
+    // Blank refused while SSPP flush is still pending.
+    assert(!ops->blank(ops->context, true));
+    assert(gDpu9.pendingFlushMask == unlatchedMask);
+    assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
+    assert(ops->scanoutBusy(ops->context, layers[1].surface.first));
+
+    // Stop while SSPP bit stays set (even if LM bits clear) must accumulate mask and NOT retire slots.
+    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = unlatchedMask & ~(kCtlFlushLm0 | kCtlFlushLm1);
+    ops->stop(ops->context);
+    assert(gDpu9.stopPendingClear);
+    assert((gDpu9.pendingFlushMask & unlatchedMask) == unlatchedMask);
+    assert((gDpu9.pendingFlushMask & (kCtlFlushLm0 | kCtlFlushLm1)) == (kCtlFlushLm0 | kCtlFlushLm1));
+    assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
+    assert(ops->scanoutBusy(ops->context, layers[1].surface.first));
+
+    // Restart while residual SSPP bit is still set: mask & protection must survive restart!
+    assert(ops->start(ops->context, 3048u, 2032u, 120u));
+    assert((gDpu9.pendingFlushMask & unlatchedMask) == unlatchedMask);
+    assert(!ops->pollLatched(ops->context, &confirm));
+    assert(!ops->present(ops->context, layers, 1u, false, &hint));
+    assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
+    assert(ops->scanoutBusy(ops->context, layers[1].surface.first));
+
+    // Once hardware clears CTL_FLUSH, poll retires old slots and new present succeeds.
+    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(!ops->scanoutBusy(ops->context, layers[0].surface.first));
+    assert(!ops->scanoutBusy(ops->context, layers[1].surface.first));
+    assert(!gDpu9.stopPendingClear && gDpu9.pendingFlushMask == 0u);
+
+    // Repeat blank(true) is idempotent.
+    assert(ops->blank(ops->context, false));
+    assert(ops->present(ops->context, layers, 1u, false, &hint));
+    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(ops->blank(ops->context, true));
+    assert(ops->blank(ops->context, true));
+    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+    assert(ops->blank(ops->context, true));
+    assert(!ops->scanoutBusy(ops->context, layers[0].surface.first));
+    ops->stop(ops->context);
+
     // 6. Verify UBWC 4.0 (0x40000000) maps ctrl2=2 (not 3).
     mock.mdss[kMdssUbwcDecHwVer] = 0x40000000u;
     mock.hbb = 16u;
