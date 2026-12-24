@@ -338,6 +338,7 @@ void disconnect_user_notify(const DisconnectPlan &plan) {
   post_link_down(false, 0);
   if (plan.pendingJoin) post_association_result_with(plan.assocModern, plan.assocResult);
 }
+bool sleep_radio_held();
 uint32_t disconnect_user() {
   power_lock();
   const DisconnectPlan plan = disconnect_user_locked(sleep_radio_held());
@@ -361,10 +362,6 @@ int wait_teardown() {
   }
   log(4, "wifi-net: disconnect did not drain within 2000 ms");
   return ETIMEDOUT;
-}
-int drain_disconnect() {
-  disconnect_user();
-  return wait_teardown();
 }
 // The disconnect set off by sleep or by an explicit leave never drained (the worker did not run it, the radio stayed off): after
 // kLinkSuppressedMaxMs the suppression no longer blocks scans, so they do not keep answering EBUSY until a reboot.
