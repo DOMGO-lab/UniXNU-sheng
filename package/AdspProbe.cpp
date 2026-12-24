@@ -479,6 +479,7 @@ template <typename F> bool waitUntil(uint32_t ms, F done) {
 
 // QRTR handlers can allocate and do file I/O. Serialize their state and data
 // callbacks on a dedicated worker. A link transition discards the old inbox.
+[[noreturn]] void routerThread(void *, wait_result_t);
 struct RouterInbox {
     struct Packet { uint32_t length; uint8_t data[SHENG_ADSP_MAX_MESSAGE]; };
     Packet packets[kQueue];
