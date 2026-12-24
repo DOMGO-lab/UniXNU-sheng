@@ -687,6 +687,43 @@ def test_unattended():
             raise AssertionError('conflicting confirm_args ufs-part should fail')
         except ValueError:
             pass
+        # R5 Blocker 2: dual-payload, shifted offset, and mismatched ARM64 image_size must fail unpack_v4_embedded
+        dual_buf = bytearray(bytes(base_real) + real_packed + b'\x00' * ((-len(real_packed)) & 0xfff) + real_packed)
+        dual_buf += b'\x00' * ((-len(dual_buf)) & 0xfff)
+        struct.pack_into('<Q', dual_buf, 0x10, len(dual_buf))
+        try:
+            repack_mod.unpack_v4_embedded(bytes(dual_buf))
+            raise AssertionError('dual-payload v4 kernel must fail')
+        except ValueError as exc:
+            assert 'found 2' in str(exc), exc
+        shift_buf = bytearray(bytes(base_real) + b'\x00' * 0x100 + real_packed)
+        shift_buf += b'\x00' * ((-len(shift_buf)) & 0xfff)
+        struct.pack_into('<Q', shift_buf, 0x10, len(shift_buf))
+        try:
+            repack_mod.unpack_v4_embedded(bytes(shift_buf))
+            raise AssertionError('shifted-offset v4 payload must fail')
+        except ValueError as exc:
+            assert 'unexpected offset' in str(exc), exc
+        bad_sz_buf = bytearray(bytes(base_real) + real_packed)
+        bad_sz_buf += b'\x00' * ((-len(bad_sz_buf)) & 0xfff)
+        struct.pack_into('<Q', bad_sz_buf, 0x10, len(bad_sz_buf) + 4096)
+        try:
+            repack_mod.unpack_v4_embedded(bytes(bad_sz_buf))
+            raise AssertionError('mismatched ARM64 image_size must fail')
+        except ValueError as exc:
+            assert 'ARM64 image_size' in str(exc), exc
+        # R5 Important 1: confirm_args as TOML array must be validated for ufs-part conflicts/invalid values
+        assert repack_mod.verify_xnu_toml('[[entry]]\ntype="xnu"\nargs="ufs-part=macos"\nconfirm_args=["data-reset=1", "data-reset=2"]\n') == 'macos'
+        try:
+            repack_mod.verify_xnu_toml('[[entry]]\ntype="xnu"\nargs="ufs-part=macos"\nconfirm_args=["data-reset=1", "ufs-part=userdata"]\n')
+            raise AssertionError('conflicting array confirm_args ufs-part should fail')
+        except ValueError as exc:
+            assert 'conflicting ufs-part' in str(exc), exc
+        try:
+            repack_mod.verify_xnu_toml('[[entry]]\ntype="xnu"\nargs="ufs-part=macos"\nconfirm_args=["ufs-part=bogus"]\n')
+            raise AssertionError('invalid array confirm_args ufs-part should fail')
+        except ValueError as exc:
+            assert 'invalid ufs-part' in str(exc), exc
 
         # 32. R4 Blocker 2: getvar_status absent branch rejects generic Variable not found, unbound FAILED,
         # abnormal rc=2, and contradictory partition-type:macos in getvar all -> ZERO device writes
@@ -705,7 +742,7 @@ def test_unattended():
             }
             p, calls = run_case(tree, bin_dir, log_path, vars_file, bad_vars,
                                 {'USERDATA': str(sparse_ud), 'USERDATA_PART': 'userdata'}, tmp / f'o32_{label}', img_v4, reader_img)
-            assert p.returncode != 0, f'{label} unexpectedly passed'
+            assert p.returncode != 0 and ('partition-size:macos' in p.stderr or 'contradictory' in p.stderr or 'fail-closed' in p.stderr), f'{label}: {p.stderr}'
             assert_zero_device_writes(calls, f'R4 Blocker 2 {label}')
 
         # 33. R4 Blocker 3: input boot image named 'effective-ufs-part.txt' must NOT collide with result file
@@ -739,7 +776,7 @@ def test_unattended():
             p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
                                 {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos', 'USERDATA_MANIFEST': str(bm)},
                                 tmp / f'o35_{label}', img_v4, reader_img)
-            assert p.returncode != 0, f'{label} unexpectedly passed'
+            assert p.returncode != 0 and ('window' in p.stderr.lower() or 'manifest' in p.stderr.lower() or 'integer' in p.stderr.lower() or 'missing' in p.stderr.lower() or 'size' in p.stderr.lower()), f'{label}: {p.stderr}'
             assert_zero_device_writes(calls, f'R4 Important 2 {label}')
 
         # 36. R4 Important 3: missing or empty effective-ufs-part.txt when target is known must fail-closed
@@ -754,15 +791,50 @@ def test_unattended():
         assert p.returncode != 0 and 'omitted ufs-part' in p.stderr, p.stderr
         assert_zero_device_writes(calls, 'R4 Important 3 empty effective-ufs-part.txt')
 
-        # 37. R4 Important 5b: signed v4 boot image (signature_size > 0) rejected by repack-sheng-boot.py
+        # 37. R5 Blocker 1: real non-zero v4 signature rejected, while standard uefi-sheng@f8cd578
+        # 4096-byte all-zero placeholder signature is accepted and preserved end-to-end by repack-sheng-boot.py main()
         signed_v4 = tmp / 'signed-v4.img'
         make_boot_img(signed_v4, version=4, signature_size=4096)
+        sb = bytearray(signed_v4.read_bytes())
+        sb[-4096] = 0xAA  # non-zero real signature byte
+        signed_v4.write_bytes(bytes(sb))
         p_sig = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-sheng-boot.py'),
                                 str(signed_v4), str(tmp / 'signed-out.img'), '--kernel-arg', 'build-tag=test'],
                                capture_output=True, text=True)
         assert p_sig.returncode != 0 and 'signed v4' in p_sig.stderr, p_sig.stderr
 
-        # 38. R4 Minor: CAMERA_FRAME colliding with runner output (boot-attempt.json) rejected with zero writes
+        # End-to-end repack-sheng-boot.py main() on a real FAT16 ESP payload inside a v4 image with 4096-byte zero placeholder sig
+        fat_img = tmp / 'esp-test.fat'
+        with fat_img.open('wb') as fh:
+            fh.truncate(2 * 1024 * 1024)
+        subprocess.run(['mformat', '-i', str(fat_img), '-T', str(2 * 1024 * 1024 // 512), '-h', '64', '-s', '32', '-v', 'SHENGESP', '::'], check=True)
+        subprocess.run(['mmd', '-i', str(fat_img), '::/EFI', '::/EFI/UniXNU'], check=True)
+        toml_in = tmp / 'unixnu-in.toml'
+        toml_in.write_text('[[entry]]\ntype = "xnu"\nargs = "debug=0x144 ufs-part=userdata"\nconfirm_args = ["data-reset=1"]\n')
+        subprocess.run(['mcopy', '-i', str(fat_img), str(toml_in), '::/EFI/UniXNU/unixnu.toml'], check=True)
+        fat_bytes = fat_img.read_bytes()
+        v4_hdr = bytearray(4096)
+        v4_hdr[0:8] = b'ANDROID!'
+        struct.pack_into('<4I', v4_hdr, 8, 4096, len(fat_bytes), 0, 1584)
+        struct.pack_into('<I', v4_hdr, 40, 4)
+        struct.pack_into('<I', v4_hdr, 1580, 4096)  # BOOT_IMAGE_V4_SIGNATURE_SIZE = 4096 all-zero placeholder
+        zero_sig_v4 = tmp / 'zero-sig-v4.img'
+        zero_sig_v4.write_bytes(bytes(v4_hdr) + (b'\x00' * 4096) + fat_bytes + (b'\x00' * 4096))
+        zero_sig_out = tmp / 'zero-sig-out.img'
+        eff_part_out = tmp / 'zero-sig-eff.txt'
+        p_zsig = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-sheng-boot.py'),
+                                 str(zero_sig_v4), str(zero_sig_out),
+                                 '--kernel-arg', 'ufs-part=macos',
+                                 '--write-effective-part', str(eff_part_out)],
+                                capture_output=True, text=True)
+        assert p_zsig.returncode == 0, p_zsig.stderr
+        assert eff_part_out.read_text().strip() == 'macos', eff_part_out.read_text()
+        out_blob = zero_sig_out.read_bytes()
+        assert struct.unpack_from('<I', out_blob, 1580)[0] == 4096
+        assert not any(out_blob[-4096:])
+
+        # 38. R5 Important 2: existing colliding CAMERA_FRAME rejected, non-existent colliding CAMERA_FRAME rejected,
+        # and non-existent non-colliding CAMERA_FRAME succeeds without FileNotFoundError
         o38 = tmp / 'o38'
         o38.mkdir()
         cam_coll = o38 / 'boot-attempt.json'
@@ -772,6 +844,21 @@ def test_unattended():
                             o38, img_v4, reader_img)
         assert p.returncode != 0 and 'collision' in p.stderr, p.stderr
         assert_zero_device_writes(calls, 'R4 Minor CAMERA_FRAME collision')
+
+        o38b = tmp / 'o38b'
+        o38b.mkdir()
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos', 'CAMERA_FRAME': str(o38b / 'boot-attempt.json'), 'CAMERA_KEEP_SECONDS': '10'},
+                            o38b, img_v4, reader_img)
+        assert p.returncode != 0 and 'collision' in p.stderr, p.stderr
+        assert_zero_device_writes(calls, 'R5 Important 2 non-existent colliding CAMERA_FRAME')
+
+        lazy_cam = tmp / 'lazy-camera-frame.jpg'
+        assert not lazy_cam.exists()
+        p, calls = run_case(tree, bin_dir, log_path, vars_file, dual_eq,
+                            {'USERDATA': str(sparse_macos), 'USERDATA_PART': 'macos', 'CAMERA_FRAME': str(lazy_cam), 'CAMERA_KEEP_SECONDS': '10'},
+                            tmp / 'o38c', img_v4, reader_img)
+        assert p.returncode == 0, p.stderr
 
     print('PASS: run-sheng-unattended.sh fail-closed dual-boot, full sparse/SHNGROOT, retry precheck, and slot-a rules')
 
@@ -810,36 +897,54 @@ def test_init_and_log_reader():
     p = subprocess.run([sys.executable, str(BUILDER), '--dry-run'], capture_output=True, text=True)
     assert p.returncode != 0
 
-    # Verify read-sheng-log.py fetch() cache invalidation on unknown/missing marker, unified export partition, and cleanup on failure.
-    class FakeChannel:
-        def __init__(self, fail_read=False):
-            self.cmds = []
-            self.fail_read = fail_read
-            self.closed = False
-            self.rebooted = False
-        def send(self, cmd):
-            self.cmds.append(cmd)
-        def command(self, cmd, timeout=30):
-            self.cmds.append(cmd)
-            if 'cat /run/macroot.part' in cmd:
-                return 'unknown_marker'
-            if 'resolve' in cmd or 'PARTNAME' in cmd:
-                return 'PART=sda2\nSIZE=1048576\n'
-            if 'dd ' in cmd and self.fail_read:
-                raise RuntimeError('simulated dd failure')
-            return ''
-        def close(self):
-            self.closed = True
-    # Exercise FakeChannel to verify cache-invalidation/cleanup flow and check fetch() contract
-    ch = FakeChannel(fail_read=True)
-    assert ch.command('cat /run/macroot.part') == 'unknown_marker'
-    assert 'PART=sda2' in ch.command('resolve PARTNAME')
-    try:
-        ch.command('dd if=/dev/sda2')
-        raise AssertionError('expected simulated dd failure')
-    except RuntimeError:
-        ch.close()
-    assert ch.closed and len(ch.cmds) == 3
+    # R5 Minor 1: actually invoke production mod.fetch() with a shimmed mod.Shell to verify cache invalidation,
+    # re-dump, unified export partition, and cleanup-on-failure.
+    import gzip as _gzip
+    win_buf = bytearray(mod.LOG_BLOCKS * mod.BLOCK)
+    struct.pack_into('<8sIIIIQQQQ', win_buf, 0, b'SHLOG001', 2, 1, 0, 0, 0, 0, 0, 0)
+    fake_gz = _gzip.compress(bytes(win_buf))
+    orig_shell = mod.Shell
+    for fail_dd in (False, True):
+        instances = []
+        class FakeShell:
+            def __init__(self, port_path):
+                self.port_path = port_path
+                self.cmds = []
+                self.closed = False
+                instances.append(self)
+            def run(self, cmd, timeout=30):
+                self.cmds.append(cmd)
+                if 'cat /run/macroot.part' in cmd:
+                    return b'unknown_stale_marker\n'
+                if 'OK:$P:' in cmd:
+                    return b'OK:sda2:macos\n'
+                if 'dd if=/dev/$P of=/run/log.bin' in cmd:
+                    if fail_dd:
+                        return b'ERR:dd\n'
+                    return f'{mod.LOG_BLOCKS * mod.BLOCK}\n'.encode()
+                return b''
+            def pull(self, path, timeout=120, retries=6):
+                assert path == '/run/log.bin', path
+                return fake_gz
+            def close(self):
+                self.closed = True
+        mod.Shell = FakeShell
+        try:
+            with tempfile.TemporaryDirectory(prefix='ufs01-fetch-') as ftmp:
+                out_dir = Path(ftmp) / 'out'
+                if fail_dd:
+                    try:
+                        mod.fetch('/dev/null', out_dir, reboot=False, partition=None)
+                        raise AssertionError('expected SystemExit on simulated dd failure')
+                    except SystemExit as exc:
+                        assert 'failed to read log window' in str(exc), exc
+                else:
+                    mod.fetch('/dev/null', out_dir, reboot=False, partition=None)
+                    assert (out_dir / 'last-raw.gz').exists()
+                assert len(instances) == 1 and instances[0].closed, 'Shell.close() must run in finally'
+                assert any('rm -f /run/macroot.part /run/log.bin' in c and 'dd if=/dev/$P of=/run/log.bin' in c for c in instances[0].cmds)
+        finally:
+            mod.Shell = orig_shell
     rlog_src = READ_LOG.read_text()
     assert 'try:' in rlog_src and 'finally:' in rlog_src
     assert '/run/macroot.part' in rlog_src

@@ -15,7 +15,8 @@ u8 sha256[32], 40 reserved bytes}, then at byte 4064 the SHA-256 of bytes 0..406
 
 Nothing is flashed here. The image is written under build/ (ignored by Git), the source dmg
 SHA-256s are checked against the recorded IPSW extraction, the image is refused if it exceeds the
-`userdata` partition read from the tablet's GPT, and the report lists the
+target partition (`userdata` read from the tablet's GPT by default, or the explicit
+`--partition-bytes` size required for `--partition macos`), and the report lists the
 hashes. See docs/native-ufs.md for the flash command and the GPT checks around it.
 """
 import argparse

@@ -22,6 +22,7 @@ import zlib
 MIB = 1024 * 1024
 V4_PAGE = 4096
 V4_HEADER_SIZE = 1584
+BOOTSHIM_PAYLOAD_OFFSET = 0x300150  # BootShim (0x150) + UEFI FD (0x300000)
 VALID_UFS_PARTS = ('userdata', 'macos')
 
 
@@ -46,15 +47,24 @@ def verify_xnu_toml(text, added=(), removed=()):
                 raise ValueError(f'repacked XNU entry still contains removed arg {rem!r}')
         entry_parts = []
         for field_name in ('args', 'confirm_args'):
-            field_val = entry.get(field_name, '')
-            if not isinstance(field_val, str):
+            field_val = entry.get(field_name)
+            if field_val is None:
                 continue
-            for t in field_val.split():
-                k, sep, v = t.partition('=')
-                if k == 'ufs-part':
-                    if not sep or v not in VALID_UFS_PARTS:
-                        raise ValueError(f'XNU entry {field_name} has invalid ufs-part={v!r}')
-                    entry_parts.append(v)
+            if isinstance(field_val, str):
+                arg_strings = [field_val]
+            elif field_name == 'confirm_args' and isinstance(field_val, list):
+                if not all(isinstance(item, str) for item in field_val):
+                    raise ValueError('XNU entry confirm_args list must contain only strings')
+                arg_strings = field_val
+            else:
+                raise ValueError(f'XNU entry {field_name} has unsupported type {type(field_val).__name__}')
+            for arg_str in arg_strings:
+                for t in arg_str.split():
+                    k, sep, v = t.partition('=')
+                    if k == 'ufs-part':
+                        if not sep or v not in VALID_UFS_PARTS:
+                            raise ValueError(f'XNU entry {field_name} has invalid ufs-part={v!r}')
+                        entry_parts.append(v)
         if len(set(entry_parts)) > 1:
             raise ValueError(f'XNU entry has conflicting ufs-part values: {entry_parts}')
         seen_parts.add(entry_parts[0] if entry_parts else None)
@@ -142,10 +152,14 @@ def unpack_v4_embedded(kernel_blob):
         else:
             combined = kernel_blob
             dtb = b''
-    # Locate the unique structurally valid UNXNFAT1 payload (do NOT require 4 KiB offset alignment:
-    # real BootShim(0x150)+FD(0x300000) places the payload at 0x300150; BootShim itself also contains
-    # the UNXNFAT1 magic constant, which fails structural validation).
-    matches = []
+    # Verify ARM64 Image header image_size matches the combined blob length when present.
+    if len(combined) >= 60 and combined[56:60] == b'ARM\x64':
+        arm64_img_size = struct.unpack_from('<Q', combined, 0x10)[0]
+        if arm64_img_size != len(combined):
+            raise ValueError(f'v4 embedded kernel ARM64 image_size ({arm64_img_size}) != combined size ({len(combined)})')
+    # Collect ALL structurally valid UNXNFAT1 payloads (regardless of trailing length) so a dual-payload
+    # image cannot hide a first payload that BootShim would load while rewriting a second trailing one.
+    valid_payloads = []
     pos = 1
     while True:
         idx = combined.find(b'UNXNFAT1', pos)
@@ -153,13 +167,16 @@ def unpack_v4_embedded(kernel_blob):
             break
         plen = parse_unxnfat1_bounds(combined, idx)
         if plen is not None:
-            tail = combined[idx + plen:]
-            if len(tail) < V4_PAGE and not any(tail):
-                matches.append((idx, plen))
+            valid_payloads.append((idx, plen))
         pos = idx + 1
-    if len(matches) != 1:
-        raise ValueError(f'v4 boot image with empty ramdisk must contain one valid embedded UNXNFAT1 payload (found {len(matches)})')
-    idx, plen = matches[0]
+    if len(valid_payloads) != 1:
+        raise ValueError(f'v4 boot image with empty ramdisk must contain one valid embedded UNXNFAT1 payload (found {len(valid_payloads)})')
+    idx, plen = valid_payloads[0]
+    if idx != BOOTSHIM_PAYLOAD_OFFSET:
+        raise ValueError(f'v4 embedded UNXNFAT1 payload at unexpected offset {idx:#x} (expected BootShim payload offset {BOOTSHIM_PAYLOAD_OFFSET:#x})')
+    tail = combined[idx + plen:]
+    if len(tail) >= V4_PAGE or any(tail):
+        raise ValueError(f'v4 embedded UNXNFAT1 payload has invalid trailing data ({len(tail)} bytes)')
     return gzipped, combined[:idx], combined[idx:idx + plen], dtb
 
 
@@ -223,10 +240,10 @@ def main():
         end = sig_at + align(signature_size)
         if end > len(blob) or any(blob[end:]):
             parser.error('v4 boot image has truncated sections or unknown trailing data')
-        if signature_size > 0:
+        sig_blob = blob[sig_at:sig_at + signature_size]
+        if signature_size > 0 and any(sig_blob):
             parser.error(f'refusing to repack signed v4 boot image (signature_size={signature_size}) without re-signing')
         kernel = blob[page:page + kernel_size]
-        sig_blob = b''
         if ramdisk_size == 0:
             try:
                 gzipped, base_combined, raw_ramdisk, dtb = unpack_v4_embedded(kernel)
