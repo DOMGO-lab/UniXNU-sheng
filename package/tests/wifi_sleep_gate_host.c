@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host test of package/ShengWifiSleepGate.h: requests that arrive while a transition runs are applied before the owner leaves.
+#include <assert.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include "../ShengWifiSleepGate.h"
+
+// Model of the radio: 1 off (asleep), 0 on (awake). A transition takes a while, as the teardown/M3 waits do.
+static struct sheng_wifi_sleep_gate gate;
+static atomic_int radio_off;
+static atomic_int transitions;
+static atomic_int inside;
+static atomic_int overlap;
+
+static void apply(uint32_t want)
+{
+    if (atomic_fetch_add(&inside, 1) != 0) atomic_store(&overlap, 1);
+    for (volatile int i = 0; i < 2000; i++) {}
+    if ((uint32_t)atomic_load(&radio_off) != want) {
+        atomic_store(&radio_off, (int)want);
+        atomic_fetch_add(&transitions, 1);
+    }
+    atomic_fetch_sub(&inside, 1);
+}
+
+static void request(int sleeping)
+{
+    if (!sheng_wifi_sleep_gate_request(&gate, sleeping)) return;
+    for (;;) {
+        uint32_t want = sheng_wifi_sleep_gate_target(&gate);
+        apply(want);
+        if (!sheng_wifi_sleep_gate_next(&gate, want)) return;
+    }
+}
+
+static void *sleeps(void *arg) { for (int i = 0; i < 20000; i++) { request(1); if (i % 3 == 0) sched_yield(); } (void)arg; return NULL; }
+static void *wakes(void *arg) { for (int i = 0; i < 20000; i++) { request(0); if (i % 2 == 0) sched_yield(); } (void)arg; return NULL; }
+
+int main(void)
+{
+    // Sequential: sleep, sleep again (no second transition), wake, wake again.
+    request(1); assert(atomic_load(&radio_off) == 1);
+    request(1); assert(atomic_load(&transitions) == 1);
+    request(0); assert(atomic_load(&radio_off) == 0);
+    request(0); assert(atomic_load(&transitions) == 2);
+    puts("ok sequential sleep/wake");
+
+    // A wake that arrives while the sleep transition runs is recorded and applied by the owner.
+    {
+        struct sheng_wifi_sleep_gate g = {0, 0};
+        assert(sheng_wifi_sleep_gate_request(&g, 1) == 1);
+        uint32_t want = sheng_wifi_sleep_gate_target(&g);
+        assert(want == 1);
+        assert(sheng_wifi_sleep_gate_request(&g, 0) == 0);   // the wake finds the owner and returns
+        assert(sheng_wifi_sleep_gate_next(&g, want) == 1);   // the owner sees it
+        want = sheng_wifi_sleep_gate_target(&g);
+        assert(want == 0);
+        assert(sheng_wifi_sleep_gate_next(&g, want) == 0);
+        assert(g.owner == 0);
+        // Released: the next caller owns again.
+        assert(sheng_wifi_sleep_gate_request(&g, 1) == 1);
+        puts("ok wake during the sleep transition is replayed");
+    }
+
+    // Concurrent callers: when every caller returned, the radio matches the latest request and transitions never overlap.
+    for (int round = 0; round < 200; round++) {
+        pthread_t a, b;
+        pthread_create(&a, NULL, round % 2 ? sleeps : wakes, NULL);
+        pthread_create(&b, NULL, round % 2 ? wakes : sleeps, NULL);
+        pthread_join(a, NULL);
+        pthread_join(b, NULL);
+        assert(atomic_load(&overlap) == 0);
+        assert(gate.owner == 0);
+        assert((uint32_t)atomic_load(&radio_off) == gate.desired);
+    }
+    puts("ok concurrent sleep/wake requests converge to the latest request (200 rounds)");
+    return 0;
+}

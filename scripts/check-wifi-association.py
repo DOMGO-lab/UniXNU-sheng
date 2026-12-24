@@ -72,6 +72,13 @@ static uint64_t gLinkUpMs;
 static uint64_t continuous_ms() { return mock_now_ms; }
 static constexpr uint32_t kScanReq = 10, kScanTypeCached = 3;
 static bool gPower = true, gLinkSuppressed, gAssocModern, gJoinPending;
+static uint64_t gLinkSuppressedMs;
+static constexpr uint64_t kLinkSuppressedMaxMs = 10000;
+static bool sleep_held, sleeping_now;
+static bool sleep_radio_held() { return sleep_held; }
+static bool system_sleeping() { return sleeping_now; }
+static int sleep_recoveries;
+static void sleep_radio_request(int) { sleep_recoveries++; sleep_held = false; }
 static uint32_t gConnectionId, gLastCleanedConnectionId;
 static uint32_t gVirtualIfState[5];
 static int gAssocResult, calls, connect_error;
