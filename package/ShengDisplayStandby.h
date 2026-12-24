@@ -381,7 +381,9 @@ static inline struct sheng_disp_exit_result sheng_disp_standby_after_exit(
         r.next_state = SHENG_DISP_STATE_FAULTED;
         return r;
     }
-    if (panel_needs_init) {
+    /* Any failed wake (panel cold-init, clock ungate, or DCS/INTF failure) stays ASLEEP for bounded retry
+     * rather than jumping straight to AWAKE with a failed exit or stranding mmio_ready=0. */
+    if (panel_needs_init || !ok) {
         r.next_state = SHENG_DISP_STATE_ASLEEP;
         r.need_retry = 1;
         r.clear_wait_needed = 0;
@@ -418,7 +420,18 @@ enum sheng_disp_wait_action {
 
 static inline uint32_t sheng_disp_wait_awake_plan(uint32_t mode, uint32_t state, int in_system_sleep)
 {
-    if (state == SHENG_DISP_STATE_FAULTED || mode < SHENG_DISP_MODE_SOFT) {
+    /* Transitional states (SLEEPING/WAKING) take precedence over mode < SOFT so a concurrent sysctl
+     * downgrade to OFF/AUDIT cannot let wait_awake() proceed while the worker is executing CLKGATE/DSI. */
+    if (state == SHENG_DISP_STATE_SLEEPING || state == SHENG_DISP_STATE_WAKING) {
+        return in_system_sleep ? SHENG_DISP_WAIT_SKIP_FLIP : SHENG_DISP_WAIT_WAKE;
+    }
+    if (state == SHENG_DISP_STATE_FAULTED) {
+        return SHENG_DISP_WAIT_PROCEED;
+    }
+    if (mode < SHENG_DISP_MODE_SOFT) {
+        if (state == SHENG_DISP_STATE_ASLEEP) {
+            return in_system_sleep ? SHENG_DISP_WAIT_SKIP_FLIP : SHENG_DISP_WAIT_WAKE;
+        }
         return SHENG_DISP_WAIT_PROCEED;
     }
     if (in_system_sleep) {
@@ -584,6 +597,14 @@ static inline int sheng_disp_mmio_ready_state(uint32_t state, int in_system_slee
                                               int clocks_gated, uint32_t audit_mmio_ready) {
     if (in_system_sleep || clocks_gated || !audit_mmio_ready) return 0;
     return (state == SHENG_DISP_STATE_AWAKE || state == SHENG_DISP_STATE_FAULTED) ? 1 : 0;
+}
+
+static inline int sheng_disp_publish_mmio_ready_after_exit(int ok, int need_retry, uint32_t next_state,
+                                                           int in_system_sleep, int clocks_gated,
+                                                           uint32_t audit_mmio_ready) {
+    if (need_retry) return 0;
+    if (!ok && next_state != SHENG_DISP_STATE_FAULTED) return 0;
+    return sheng_disp_mmio_ready_state(next_state, in_system_sleep, clocks_gated, audit_mmio_ready);
 }
 
 bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));

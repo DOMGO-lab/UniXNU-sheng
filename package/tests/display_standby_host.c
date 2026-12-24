@@ -343,6 +343,26 @@ static void test_mmio_ready_and_ungate_failure_contract(void)
     /* Important 4: FAULTED during sleep recovers mmio_ready=1 once sleep clears if clocks are healthy */
     CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_FAULTED, 1, 0, 1u) == 0);
     CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_FAULTED, 0, 0, 1u) == 1);
+
+    /* R7 Blocker 2: SLEEPING/WAKING/ASLEEP must NEVER return PROCEED when mode is downgraded to OFF/AUDIT */
+    CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_OFF, SHENG_DISP_STATE_SLEEPING, 0) == SHENG_DISP_WAIT_WAKE);
+    CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_AUDIT, SHENG_DISP_STATE_SLEEPING, 0) == SHENG_DISP_WAIT_WAKE);
+    CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_OFF, SHENG_DISP_STATE_SLEEPING, 1) == SHENG_DISP_WAIT_SKIP_FLIP);
+    CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_OFF, SHENG_DISP_STATE_WAKING, 0) == SHENG_DISP_WAIT_WAKE);
+    CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_OFF, SHENG_DISP_STATE_ASLEEP, 0) == SHENG_DISP_WAIT_WAKE);
+    CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_OFF, SHENG_DISP_STATE_AWAKE, 0) == SHENG_DISP_WAIT_PROCEED);
+
+    /* R7 Important 3: partial wake failure (ok=0, clocks ungated, panel_needs_init=0) retries cleanly and never strands mmio_ready=0 */
+    er = sheng_disp_standby_after_exit_ex(SHENG_DISP_ACTION_EXIT_CLKGATE, 0, 0, 0, 0u);
+    CHECK(er.next_state == SHENG_DISP_STATE_ASLEEP && er.need_retry == 1 && er.clear_wait_needed == 0);
+    CHECK(sheng_disp_publish_mmio_ready_after_exit(0, er.need_retry, er.next_state, 0, 0, 1u) == 0);
+    /* After exhausting MAX_TIMEOUTS with ungated clocks and passing audit, FAULTED publishes mmio_ready=1 so flips stay consistent */
+    er = sheng_disp_standby_after_exit_ex(SHENG_DISP_ACTION_EXIT_CLKGATE, 0, 0, 0, SHENG_DISP_STANDBY_MAX_TIMEOUTS - 1u);
+    CHECK(er.next_state == SHENG_DISP_STATE_FAULTED && er.need_retry == 0 && er.clear_wait_needed == 1);
+    CHECK(sheng_disp_publish_mmio_ready_after_exit(0, er.need_retry, er.next_state, 0, 0, 1u) == 1);
+    /* If clocks are STILL gated or audit fails, FAULTED publishes mmio_ready=0 */
+    CHECK(sheng_disp_publish_mmio_ready_after_exit(0, 0, SHENG_DISP_STATE_FAULTED, 0, 1, 1u) == 0);
+    CHECK(sheng_disp_publish_mmio_ready_after_exit(0, 0, SHENG_DISP_STATE_FAULTED, 0, 0, 0u) == 0);
 }
 
 int main(void)
