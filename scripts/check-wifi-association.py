@@ -121,7 +121,7 @@ static void nw_wifi_power_mock(int enabled) { power_calls++; last_power = enable
 static void (*sheng_wifi_awdl_radio_power)(int) = nullptr;
 static void sheng_wifi_wake() {}
 static unsigned gScanCursor, gResultsShown, scan_calls;
-static int scan_error;
+static int scan_error; static bool scan_inject_disconnect;
 static void *gCachedScan;
 static constexpr int kMillisecondScale = 1;
 static void cached_scan_done(void *, void *) {}
@@ -132,7 +132,7 @@ static void clock_interval_to_deadline(unsigned, int, uint64_t *value) { *value 
 static void thread_call_enter_delayed(void *, uint64_t) {}
 static void thread_call_enter(void *) {}
 static int nw_wifi_bss_count_mock() { return mock_bss_count; }
-static int nw_wifi_scan_mock(const uint8_t *, size_t length) { assert(length <= 32); scan_calls++; return scan_error; }
+static int nw_wifi_scan_mock(const uint8_t *, size_t length) { assert(length <= 32); scan_calls++; if (scan_inject_disconnect) { disconnect_queued = true; scan_inject_disconnect = false; } return scan_error; }
 #define nw_wifi_bss_count nw_wifi_bss_count_mock
 static int nw_wifi_scan_frequencies_mock(const uint8_t *ssid, size_t length, const uint32_t *, size_t) {
     return nw_wifi_scan_mock(ssid, length);
@@ -321,7 +321,7 @@ int main() {
     // Once asynchronous teardown reaches < NW_STA_AUTH, gLinkSuppressed clears without waiting for kAssociate.
     IOSleep(10); assert(physical.state == NW_STA_IDLE);
     visible_status(visible); assert(visible.state == NW_STA_IDLE && !gLinkSuppressed);
-    sent.clear(); on_link_lost(16);
+    gLinkUpEstablished = true; sent.clear(); on_link_lost(16);
     assert(sent.size() == 4 && sent[1].data[32] == 1 && gAssocResult == 2);
     memcpy(&result, sent[1].data.data() + 36, 4); assert(result == 16);
     uint32_t authentication[4] = {}; apple80211req ar = {sizeof authentication, reinterpret_cast<user_addr_t>(authentication)};
@@ -574,7 +574,7 @@ int main() {
     gJoinPending = true; gAssocModern = true;
     {
         const uint8_t oldBssid[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01};
-        const uint8_t newBssid[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+        const uint8_t newBssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
         memcpy(physical.bssid, oldBssid, 6);
         power_lock();
         const DisconnectPlan stalePlan = disconnect_user_locked();
@@ -643,6 +643,7 @@ int main() {
     gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = true;
     {
         __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
+        gLinkUpEstablished = true;
         on_link_lost(7);
         assert(__atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE) != 0ull);
         uint8_t scanBuf[1600]{};
@@ -718,7 +719,157 @@ int main() {
         assert(gPendingAssocHead == gPendingAssocTail); // drain_link_notifications() drained all 7 owned completions
         supp_unlock();
     }
-        puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise, R7/R8 concurrency regressions, and Apple80211 status IOCTLs");
+    // ---- Round 9 deterministic interleaving regressions (Findings 1..7) ----
+    // R9.1 (Interleaving 1): Fast off/on + stale A authorization for a different SSID/BSSID must be rejected even when B is pending.
+    gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false; connect_error = 0;
+    physical = {}; physical.state = NW_STA_IDLE;
+    {
+        apple80211req arqB = fixture(656, 0, 0);
+        assert(associate(arqB) == 0);
+        physical.state = NW_STA_UP;
+        memcpy(physical.ssid, "WrongNet", 8); physical.ssid_len = 8;
+        sent.clear();
+        on_connect_done(NW_RES_OK);
+        assert(sent.empty() && __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE));
+        memcpy(physical.ssid, "test-net", 8); physical.ssid_len = 8;
+        on_connect_done(NW_RES_OK);
+        assert(!__atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE) && gLinkUpEstablished && (if_flags & IFF_RUNNING));
+    }
+
+    // R9.2 (Interleaving 2): A established UP -> on_link_lost() arrives while B is in-flight -> B's auth is preserved
+    // AND A's DOWN is STILL published (never stranded UP even if a new join fails synchronously).
+    {
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false;
+        physical = {}; physical.state = NW_STA_IDLE;
+        apple80211req arqB = fixture(656, 32, 6);
+        assert(associate(arqB) == 0);
+        supp_lock(); gLinkUpEstablished = true; supp_unlock();
+        if_flags |= IFF_RUNNING;
+        sent.clear();
+        on_link_lost(7);
+        assert(!(if_flags & IFF_RUNNING) && !gLinkUpEstablished);
+        assert(__atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE) && gActiveJoinAllowed && gKeyed);
+        supp_lock();
+        __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
+        gActiveJoinAllowed = false;
+        gLinkUpEstablished = true;
+        supp_unlock();
+        if_flags |= IFF_RUNNING;
+        physical.state = NW_STA_IDLE;
+        apple80211req arqFail = fixture(656, 0, 0);
+        if_flags |= IFF_RUNNING;
+        supp_lock(); gLinkUpEstablished = true; supp_unlock();
+        connect_error = -EINVAL;
+        assert(associate(arqFail) == EINVAL);
+        connect_error = 0;
+        assert(!(if_flags & IFF_RUNNING) && !gLinkUpEstablished);
+    }
+
+    // R9.3 (Interleaving 3): Driver queued DISCONNECT (tdPending=1, gLastDisconnectMs=0, gPowerOnPending=0) before
+    // board callback ran -> kScan MUST return EBUSY (never ACK-only fake scan!) and stamp gLastDisconnectMs.
+    {
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false;
+        physical = {}; physical.state = NW_STA_IDLE;
+        disconnect_queued = true;
+        __atomic_store_n(&gPowerOnPending, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
+        uint8_t sw[128]{}; apple80211req sr = {sizeof sw, reinterpret_cast<user_addr_t>(sw)};
+        unsigned scBefore = scan_calls;
+        assert(scan(sr) == EBUSY);
+        assert(scan_calls == scBefore);
+        assert(__atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE) != 0ull);
+        disconnect_queued = false;
+        __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
+    }
+
+    // R9.4 (Interleaving 4): Driver DISCONNECT lands between teardown pre-check and nw_wifi_scan_frequencies ->
+    // post-submit check avoids falsely stamping gLastPsScanMs!
+    {
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false;
+        __atomic_store_n(&gPowerOnPending, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
+        physical = {}; physical.state = NW_STA_IDLE;
+        gLastPsScanMs = 0;
+        mock_now_ms += 120000;
+        scan_inject_disconnect = true;
+        uint8_t sw[128]{}; apple80211req sr = {sizeof sw, reinterpret_cast<user_addr_t>(sw)};
+        assert(scan(sr) == 0);
+        assert(gLastPsScanMs == 0);
+        assert(__atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE) != 0ull);
+        disconnect_queued = false;
+        __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
+        scan_mark_done();
+    }
+
+    // R9.5 (Interleaving 5): Power-on clears gLastDisconnectMs and sets gPowerOnPending=1; a late stale
+    // on_link_lost() arriving after power-on MUST NOT write gLastDisconnectMs, so scan does not fail with EBUSY!
+    {
+        gPower = false; gHwPowerOn = false; gLinkSuppressed = true;
+        gLinkUpEstablished = false; gActiveJoinAllowed = false;
+        __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
+        physical = {}; physical.state = NW_STA_OFF;
+        uint32_t onReq[6]{}; onReq[2] = 1;
+        apple80211req prOn = {sizeof onReq, reinterpret_cast<user_addr_t>(onReq)};
+        assert(power(prOn) == 0);
+        assert(__atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE) == 0ull);
+        assert(__atomic_load_n(&gPowerOnPending, __ATOMIC_ACQUIRE) == 1u);
+        disconnect_queued = true;
+        physical.state = NW_STA_IDLE;
+        on_link_lost(3);
+        assert(__atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE) == 0ull);
+        mock_now_ms += 120000;
+        uint8_t sw[128]{}; apple80211req sr = {sizeof sw, reinterpret_cast<user_addr_t>(sw)};
+        assert(scan(sr) == 0);
+        disconnect_queued = false;
+        scan_mark_done();
+    }
+
+    // R9.6 (Interleaving 6): Hold drain owner while 7 completions enqueue -> verify ALL 7 are delivered in exact FIFO order once each!
+    {
+        supp_lock();
+        gPendingAssocHead = 0; gPendingAssocTail = 0;
+        gDesiredLinkDirty = false;
+        __atomic_store_n(&gLinkDrainOwner, 1u, __ATOMIC_RELEASE);
+        for (unsigned i = 0; i < kPendingAssocCap - 1u; ++i) {
+            uint8_t bi[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, static_cast<uint8_t>(i + 1u)};
+            enqueue_assoc_done_locked(true, kAssocOk, bi);
+        }
+        supp_unlock();
+        sent.clear();
+        drain_link_notifications();
+        assert(sent.empty());
+        __atomic_store_n(&gLinkDrainOwner, 0u, __ATOMIC_RELEASE);
+        drain_link_notifications();
+        assert(sent.size() == kPendingAssocCap - 1u);
+        for (unsigned i = 0; i < kPendingAssocCap - 1u; ++i) {
+            assert(sent[i].code == kEvAssocDone && sent[i].data.size() >= 16);
+        }
+        supp_lock();
+        assert(gPendingAssocHead == gPendingAssocTail);
+        supp_unlock();
+    }
+
+    // R9.7 (Finding 5): wifi-aj=2 auto-join completion after gUserJoin=true MUST succeed and publish UP without kEvAssocDone!
+    {
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false;
+        __atomic_store_n(&gUserJoin, true, __ATOMIC_RELEASE);
+        supp_lock();
+        __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
+        gActiveJoinAllowed = true;
+        gJoinIsAuto = true;
+        gTargetSsidLen = 7; memcpy(gTargetSsid, "AutoNet", 7); gHasTargetBssid = false;
+        ++gAssocEpoch;
+        supp_unlock();
+        physical = {}; physical.state = NW_STA_UP;
+        memcpy(physical.ssid, "AutoNet", 7); physical.ssid_len = 7;
+        if_flags &= ~IFF_RUNNING;
+        sent.clear();
+        on_connect_done(NW_RES_OK);
+        assert((if_flags & IFF_RUNNING) && gLinkUpEstablished);
+        for (const auto &ev : sent) assert(ev.code != kEvAssocDone);
+    }
+
+        puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise, R7/R8/R9 concurrency regressions, and Apple80211 status IOCTLs");
 }
 '''
 unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + ps_helper + notifications + callbacks + power + power_get + scan + auth + ps_set + cipher_key_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures

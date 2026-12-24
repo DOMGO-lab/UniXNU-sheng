@@ -269,6 +269,12 @@ void post_link_down(bool involuntary, int reason) {
 uint64_t gAssocEpoch = 0;
 uint64_t gJoinAttemptId = 0;
 uint64_t gLastDisconnectMs = 0;
+volatile uint32_t gPowerOnPending = 0;
+bool gJoinIsAuto = false;
+uint8_t gTargetSsid[32]{};
+uint8_t gTargetSsidLen = 0;
+bool gHasTargetBssid = false;
+uint8_t gTargetBssid[6]{};
 // Serialized, non-blocking latest-desired link notification publisher (never blocks worker callbacks).
 uint64_t gDesiredLinkEpoch = 0;
 bool gDesiredLinkUp = false;
@@ -459,7 +465,8 @@ DisconnectPlan disconnect_user_locked(bool skipDriverQueue = false, const uint8_
     memcpy(plan.bssid, snap.bssid, 6);
   }
   plan.assocResult = kAssocFailed;
-  gUserJoin = true;
+  __atomic_store_n(&gUserJoin, true, __ATOMIC_RELEASE);
+  __atomic_store_n(&gPowerOnPending, 0u, __ATOMIC_RELEASE);
   if (!skipDriverQueue) {
     nw_wifi_disconnect();
     const uint64_t discNow = continuous_ms();
@@ -470,6 +477,9 @@ DisconnectPlan disconnect_user_locked(bool skipDriverQueue = false, const uint8_
   gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0; gKeyed = false;
   gLinkUpEstablished = false;
   gActiveJoinAllowed = false;
+  gJoinIsAuto = false;
+  gTargetSsidLen = 0;
+  gHasTargetBssid = false;
   ++gJoinAttemptId;
   plan.pendingJoin = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
   plan.epoch = ++gAssocEpoch;
@@ -546,10 +556,17 @@ void on_scan_done() { scan_mark_done(); gScanCursor = 0; post_event(kEvScanDone,
 thread_call_t gCachedScan;
 void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
 void on_connect_done(int result) {
-  // Atomically check power/suppression, read a FRESH driver snapshot, and claim gJoinPending + epoch under
-  // supp_lock() so a stale callback preempted across power-off -> power-on can never publish a false UP.
+  // Atomically check power/suppression, read a FRESH driver snapshot, verify active attempt & target match,
+  // and claim gJoinPending + epoch under supp_lock() so stale callbacks can never claim an unsubmitted or
+  // different-network join, while both user joins and wifi-aj=2 auto-joins remain authorized.
   supp_lock();
   if (!power_enabled() || gLinkSuppressed) {
+    if (result != NW_RES_OK && nw_wifi_teardown_pending()) {
+      __atomic_store_n(&gPowerOnPending, 0u, __ATOMIC_RELEASE);
+      uint64_t zero = 0;
+      const uint64_t discNow = continuous_ms();
+      (void)__atomic_compare_exchange_n(&gLastDisconnectMs, &zero, discNow ? discNow : 1ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
     supp_unlock();
     log(6, "wifi-net: ignore join completion after explicit disconnect: %d", result);
     return;
@@ -559,18 +576,38 @@ void on_connect_done(int result) {
     supp_unlock();
     log(6, "wifi-net: ignore authorization without an active link"); return;
   }
-  const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
-  if (!pending && !gActiveJoinAllowed && gUserJoin) {
-    // No active user join exists (e.g. superseded by disconnect/power-cycle before this callback ran).
+  const bool pendingBefore = __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE);
+  if (!pendingBefore && !gActiveJoinAllowed) {
+    // No active user or auto join exists (e.g. superseded by disconnect/power-cycle before this callback ran).
+    if (result != NW_RES_OK && nw_wifi_teardown_pending()) {
+      __atomic_store_n(&gPowerOnPending, 0u, __ATOMIC_RELEASE);
+      uint64_t zero = 0;
+      const uint64_t discNow = continuous_ms();
+      (void)__atomic_compare_exchange_n(&gLastDisconnectMs, &zero, discNow ? discNow : 1ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
     supp_unlock();
     log(6, "wifi-net: ignore stale join completion without active attempt: %d", result);
     return;
   }
+  if (result == NW_RES_OK && gTargetSsidLen > 0) {
+    const uint8_t zeroBssid[6]{};
+    const bool hasSnapBssid = memcmp(snapshot.bssid, zeroBssid, 6) != 0;
+    const bool ssidMismatch = snapshot.ssid_len > 0 &&
+        (snapshot.ssid_len != gTargetSsidLen || memcmp(snapshot.ssid, gTargetSsid, gTargetSsidLen) != 0);
+    const bool bssidMismatch = gHasTargetBssid && hasSnapBssid && memcmp(snapshot.bssid, gTargetBssid, 6) != 0;
+    if (ssidMismatch || bssidMismatch) {
+      supp_unlock();
+      log(6, "wifi-net: ignore stale authorization for different network");
+      return;
+    }
+  }
+  const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
   const uint64_t myEpoch = gAssocEpoch;
   const int assocRes = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
   const bool currentEpoch = myEpoch >= gDesiredLinkEpoch;
   const bool assocModern = gAssocModern;
   gActiveJoinAllowed = false;
+  gJoinIsAuto = false;
   if (currentEpoch) {
     gAssocResult = assocRes;
     if (result != NW_RES_OK) {
@@ -578,6 +615,9 @@ void on_connect_done(int result) {
       gExternalEap = false;
       gAuthUpper = 0;
       gKeyed = false;
+      gTargetSsidLen = 0;
+      gHasTargetBssid = false;
+      __atomic_store_n(&gPowerOnPending, 0u, __ATOMIC_RELEASE);
       const uint64_t discNow = continuous_ms();
       __atomic_store_n(&gLastDisconnectMs, discNow ? discNow : 1ull, __ATOMIC_RELEASE);
     } else {
@@ -596,15 +636,25 @@ void on_connect_done(int result) {
 }
 void on_link_lost(int reason) {
   log(6, "wifi-net: link lost: reason %d", reason);
-  const uint64_t discNow = continuous_ms();
-  __atomic_store_n(&gLastDisconnectMs, discNow ? discNow : 1ull, __ATOMIC_RELEASE);
   bool published = false;
   supp_lock();
-  // Never let a stale link_lost callback from an earlier connection clobber an in-flight newer JOIN's
-  // auth state or invalidate its attempt ID / sync-failure rollback.
-  if (!__atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE) && !gActiveJoinAllowed) {
+  // Separate established-link ownership from in-flight JOIN ownership and gate gLastDisconnectMs on
+  // current power/association ownership so stale callbacks after power-on never pollute scan admission.
+  const bool joinInFlight = __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE) || gActiveJoinAllowed;
+  const bool hadLink = gLinkUpEstablished;
+  if (!power_enabled() || gLinkSuppressed || (!hadLink && !joinInFlight)) {
+    supp_unlock();
+    return;
+  }
+  __atomic_store_n(&gPowerOnPending, 0u, __ATOMIC_RELEASE);
+  const uint64_t discNow = continuous_ms();
+  __atomic_store_n(&gLastDisconnectMs, discNow ? discNow : 1ull, __ATOMIC_RELEASE);
+  if (hadLink) {
     gLinkUpEstablished = false;
-    gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0; gKeyed = false;
+    if (!joinInFlight) {
+      gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0; gKeyed = false;
+      gTargetSsidLen = 0; gHasTargetBssid = false;
+    }
     const uint64_t ep = ++gAssocEpoch;
     schedule_link_state_locked(ep, false, true, true, reason);
     published = true;
@@ -1062,7 +1112,7 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true;
+    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; __atomic_store_n(&gUserJoin, true, __ATOMIC_RELEASE);
       if (!next) {
         bool didOff = false;
         DisconnectPlan discPlan{};
@@ -1076,6 +1126,7 @@ int apple80211(bool set, apple80211req &rq) {
         gHwPowerOn = false;
         if (needOff) {
           didOff = true;
+          __atomic_store_n(&gPowerOnPending, 0u, __ATOMIC_RELEASE);
           nw_wifi_power(0);
           if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(0);
           discPlan = disconnect_user_locked(false, raw.bssid);
@@ -1118,6 +1169,7 @@ int apple80211(bool set, apple80211req &rq) {
       if (gPower && (!gHwPowerOn || raw.state == NW_STA_OFF)) {
         gHwPowerOn = true;
         __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPowerOnPending, 1u, __ATOMIC_RELEASE);
         nw_wifi_power(1);
         if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
         didOn = true;
@@ -1127,6 +1179,12 @@ int apple80211(bool set, apple80211req &rq) {
       if (gPower) {
         nw_wifi_status current{}; nw_wifi_status_get(&current);
         supp_lock();
+        if (didOn) {
+          gActiveJoinAllowed = false;
+          gLinkUpEstablished = false;
+          gTargetSsidLen = 0;
+          gHasTargetBssid = false;
+        }
         if (gLinkSuppressed && current.state < NW_STA_AUTH &&
             (!nw_wifi_teardown_pending() || didOn || suppression_expired_at(gLinkSuppressedMs))) {
           gLinkSuppressed = false;
@@ -1206,15 +1264,28 @@ int apple80211(bool set, apple80211req &rq) {
         const bool sExp = sAct && suppression_expired_at(sSince);
         nw_wifi_status cur{}; nw_wifi_status_get(&cur);
         const bool tdPending = nw_wifi_teardown_pending() != 0;
+        if (!tdPending) {
+          __atomic_store_n(&gPowerOnPending, 0u, __ATOMIC_RELEASE);
+        }
         uint64_t lastDiscMs = __atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE);
         if (!tdPending && cur.state < NW_STA_AUTH && lastDiscMs != 0) {
           (void)__atomic_compare_exchange_n(&gLastDisconnectMs, &lastDiscMs, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
           lastDiscMs = __atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE);
         }
+        // If teardown is pending and no radio power-on is pending, the driver has queued a real DISCONNECT
+        // (even if the board callback has not run yet or an earlier failure was ignored). Stamp gLastDisconnectMs
+        // on first observation so we never fall through to an ACK-only scan and always reach ETIMEDOUT after 10s.
+        const bool realTeardown = tdPending && (lastDiscMs != 0 || __atomic_load_n(&gPowerOnPending, __ATOMIC_ACQUIRE) == 0u);
+        if (realTeardown && lastDiscMs == 0) {
+          uint64_t zero = 0;
+          const uint64_t stamp = now ? now : 1ull;
+          (void)__atomic_compare_exchange_n(&gLastDisconnectMs, &zero, stamp, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+          lastDiscMs = __atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE);
+        }
         if (sAct) {
           if (sExp) {
             clear_suppression_gen(sGen);
-            if (tdPending && lastDiscMs != 0) {
+            if (realTeardown) {
               // Real disconnect teardown persisted past kLinkSuppressedMaxMs: fail explicitly with ETIMEDOUT
               // instead of submitting an ACK-only scan that would falsely stamp gAir / gLastPsScanMs.
               power_unlock(); sheng_wifi_wake(); return ETIMEDOUT;
@@ -1222,8 +1293,8 @@ int apple80211(bool set, apple80211req &rq) {
           } else if (cur.state >= NW_STA_AUTH || tdPending) {
             power_unlock(); return EBUSY;
           }
-        } else if (tdPending && lastDiscMs != 0) {
-          if (suppression_expired_at(lastDiscMs)) {
+        } else if (realTeardown) {
+          if (lastDiscMs != 0 && suppression_expired_at(lastDiscMs)) {
             power_unlock(); sheng_wifi_wake(); return ETIMEDOUT;
           }
           // Block only on real disconnect teardown (board or driver-initiated), never on radio.pending from nw_wifi_power(1).
@@ -1234,9 +1305,19 @@ int apple80211(bool set, apple80211req &rq) {
       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
                                             frequencies ? mhz : nullptr, frequencies);
       if (result) scan_mark_done();
+      // Re-check teardown immediately after submission: if a driver DISCONNECT landed between pre-check
+      // and scan submit, do not miscount an ACK-only scan in gAir / gLastPsScanMs.
+      const bool postTeardown = (result == 0) &&
+          (__atomic_load_n(&gPowerOnPending, __ATOMIC_ACQUIRE) == 0u) &&
+          (nw_wifi_teardown_pending() != 0);
+      if (postTeardown) {
+        uint64_t zero = 0;
+        const uint64_t stamp = now ? now : 1ull;
+        (void)__atomic_compare_exchange_n(&gLastDisconnectMs, &zero, stamp, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+      }
       power_unlock();
       if (result) return ENETDOWN;
-      if (!merged) {
+      if (!merged && !postTeardown) {
         sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
         gLastPsScanMs = now;
       }
@@ -1287,8 +1368,11 @@ int apple80211(bool set, apple80211req &rq) {
           if (werr) { zero_secret(pass, sizeof pass); zero_secret(&a, sizeof a); return werr; }
           continue;
         }
-        // Teardown is confirmed drained under power_lock: reserve completion FIFO room and publish join state atomically.
-        gUserJoin = true;
+        // Teardown is confirmed drained under power_lock: reserve completion FIFO room and submit to the driver
+        // BEFORE publishing gJoinPending/gActiveJoinAllowed under supp_lock() so no stale authorization can ever
+        // claim a join that has not yet been submitted to the driver, and synchronous failure needs no racy rollback.
+        __atomic_store_n(&gUserJoin, true, __ATOMIC_RELEASE);
+        bool drainDown = false;
         supp_lock();
         if (!assoc_queue_has_room_locked()) {
           supp_unlock();
@@ -1297,34 +1381,45 @@ int apple80211(bool set, apple80211req &rq) {
           zero_secret(pass, sizeof pass); zero_secret(&a, sizeof a);
           return EBUSY;
         }
-        gLinkSuppressed = false;
-        gLinkUpEstablished = false;
-        gActiveJoinAllowed = true;
-        gKeyed = hasKey || isEnterprise;
-        gAssocResult = kAssocPending;
-        gAssocModern = rq.req_len == sizeof(assoc_request27);
-        gExternalEap = isEnterprise;
-        gAuthUpper = authUpper ? authUpper : (isEnterprise ? 0x04u : (hasKey ? 0x10u : 0u));
-        const uint64_t myAttempt = ++gJoinAttemptId;
-        (void)++gAssocEpoch;
-        __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
-        supp_unlock();
         int r = isEnterprise
             ? (&nw_wifi_connect_enterprise ? nw_wifi_connect_enterprise(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr) : -EOPNOTSUPP)
             : nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
-        if (r) {
-          supp_lock();
-          if (gJoinAttemptId == myAttempt) {
-            __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
-            gActiveJoinAllowed = false;
-            gAssocResult = kAssocFailed;
-            gExternalEap = false;
-            gAuthUpper = 0;
-            gKeyed = false;
+        if (!r) {
+          gLinkSuppressed = false;
+          gActiveJoinAllowed = true;
+          gJoinIsAuto = false;
+          gKeyed = hasKey || isEnterprise;
+          gAssocResult = kAssocPending;
+          gAssocModern = rq.req_len == sizeof(assoc_request27);
+          gExternalEap = isEnterprise;
+          gAuthUpper = authUpper ? authUpper : (isEnterprise ? 0x04u : (hasKey ? 0x10u : 0u));
+          gTargetSsidLen = static_cast<uint8_t>(a.ssid_length);
+          memcpy(gTargetSsid, a.ssid, a.ssid_length);
+          gHasTargetBssid = hasBssid;
+          if (hasBssid) memcpy(gTargetBssid, a.bssid, 6);
+          (void)++gJoinAttemptId;
+          (void)++gAssocEpoch;
+          __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
+        } else {
+          gAssocResult = kAssocFailed;
+          gExternalEap = false;
+          gAuthUpper = 0;
+          gKeyed = false;
+          gTargetSsidLen = 0;
+          gHasTargetBssid = false;
+          if (gLinkUpEstablished) {
+            nw_wifi_status post{}; nw_wifi_status_get(&post);
+            if (post.state < NW_STA_UP) {
+              gLinkUpEstablished = false;
+              const uint64_t downEp = ++gAssocEpoch;
+              schedule_link_state_locked(downEp, false, true, true, 0);
+              drainDown = true;
+            }
           }
-          supp_unlock();
         }
+        supp_unlock();
         power_unlock();
+        if (drainDown) drain_link_notifications();
         log(6, "wifi-net: join: layout %u, ssid length %u, bssid given %d, key length %u cipher %u auth_upper 0x%x",
             rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher, authUpper);
         if (!r) sheng_wifi_wake();
@@ -1683,6 +1778,7 @@ void sleep_radio_leave() {
     if (gPower && !gHwPowerOn && !platform_sleep_active() && !sleep_radio_held()) {
       gHwPowerOn = true;
       __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
+      __atomic_store_n(&gPowerOnPending, 1u, __ATOMIC_RELEASE);
       nw_wifi_power(1);
       if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
       supp_lock();
@@ -1788,6 +1884,7 @@ void sleep_radio_leave() {
   if (wantOn) {
     gHwPowerOn = true;
     __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPowerOnPending, 1u, __ATOMIC_RELEASE);
     nw_wifi_power(1);
     if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
     supp_lock();
@@ -2062,7 +2159,7 @@ void autoJoin(void *, wait_result_t) {
     IOSleep(3000);
     log_busy();
     // wifi-aj=2 keeps joining beside the wireless daemon: an unattended run needs the network before that daemon can join one.
-    if (gUserJoin && !keep) { log(6, "wifi-net: auto join stops: the wireless daemon took over"); break; }
+    if (__atomic_load_n(&gUserJoin, __ATOMIC_ACQUIRE) && !keep) { log(6, "wifi-net: auto join stops: the wireless daemon took over"); break; }
     nw_wifi_status st; nw_wifi_status_get(&st);
     if (st.state == NW_STA_UP) continue;   // the traffic thread logs the address and the packets
     if (st.state >= NW_STA_AUTH) continue;
@@ -2070,8 +2167,34 @@ void autoJoin(void *, wait_result_t) {
     for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i)
       if (!nw_wifi_bss_get(i, &b) && b.ssid_len == sl && !memcmp(b.ssid, ssid, sl)) { found = true; break; }
     log(6, "wifi-net: auto join round %u: %d networks seen, wanted one %s", round, nw_wifi_bss_count(), found ? "found" : "not found");
-    if (found) { gKeyed = hasPsk; const int r = nw_wifi_connect(reinterpret_cast<const uint8_t *>(ssid), sl, nullptr, hasPsk ? psk : nullptr, hasPsk ? pl : 0); log(6, "wifi-net: auto join requested: %d", r); }
-    else nw_wifi_scan(nullptr, 0);
+    if (found) {
+      int r = -EBUSY;
+      power_lock();
+      if (gPower && gHwPowerOn && !sleep_radio_held() && !platform_sleep_active() && !nw_wifi_teardown_pending()) {
+        supp_lock();
+        if (!__atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE) && !gActiveJoinAllowed) {
+          r = nw_wifi_connect(reinterpret_cast<const uint8_t *>(ssid), sl, nullptr, hasPsk ? psk : nullptr, hasPsk ? pl : 0);
+          if (!r) {
+            gLinkSuppressed = false;
+            gActiveJoinAllowed = true;
+            gJoinIsAuto = true;
+            gKeyed = hasPsk;
+            gAuthUpper = hasPsk ? 0x10u : 0u;
+            gExternalEap = false;
+            gAssocResult = kAssocPending;
+            gTargetSsidLen = static_cast<uint8_t>(sl);
+            memcpy(gTargetSsid, ssid, sl);
+            gHasTargetBssid = false;
+            (void)++gJoinAttemptId;
+            (void)++gAssocEpoch;
+          }
+        }
+        supp_unlock();
+      }
+      power_unlock();
+      if (!r) sheng_wifi_wake();
+      log(6, "wifi-net: auto join requested: %d", r);
+    } else nw_wifi_scan(nullptr, 0);
   }
   memset(psk, 0, sizeof psk);
   thread_terminate(current_thread());
@@ -2107,6 +2230,17 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   memcpy(gMac, mac, 6);
   ensure_power_mtx();
   gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);
+  // Pre-allocate async link drain continuation BEFORE exposing any external ioctl/ifnet entry
+  // (sheng_ethernet_wifi_attach / ifnet_attach) and drain any pending notifications once ready.
+  if (!__atomic_load_n(&gLinkDrainAsync, __ATOMIC_ACQUIRE)) {
+    thread_call_t tc = thread_call_allocate(link_drain_async_cb, nullptr);
+    if (!tc) {
+      log(3, "wifi-net: failed to allocate async link drain thread_call");
+    } else {
+      __atomic_store_n(&gLinkDrainAsync, tc, __ATOMIC_RELEASE);
+      drain_link_notifications();
+    }
+  }
   { uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics); gRxProfile = diagnostics != 0; }
   { uint32_t hwCsum = 1; PE_parse_boot_argn("wifi-hw-csum", &hwCsum, sizeof hwCsum); gHwCsum = hwCsum != 0; }
 #if SHENG_WIFI_ETHERNET
@@ -2129,9 +2263,6 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   for (unsigned waited = 0; !(attached = sheng_ethernet_wifi_attach(ethernet_output, request, kernelRequest)) && waited < 30000; waited += 100) IOSleep(100);
   if (!attached) { log(3, "wifi-net: no Ethernet controller (ethernet=1) to carry the module's frames"); return; }
   gIf = sheng_ethernet_ifnet();
-  if (!__atomic_load_n(&gLinkDrainAsync, __ATOMIC_ACQUIRE)) {
-    __atomic_store_n(&gLinkDrainAsync, thread_call_allocate(link_drain_async_cb, nullptr), __ATOMIC_RELEASE);
-  }
   nw_wifi_set_events(&gEvents);
   { uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);
     thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
@@ -2155,9 +2286,6 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   // A driver of its own interface attaches the packet filter itself: the DHCP client sends through it while the interface has no address.
   e = bpf_attach(ifp, DLT_EN10MB, 14, nullptr, nullptr); if (e) log(3, "wifi-net: packet filter attach failed: %d", e);
   gIf = ifp; ifnet_set_flags(ifp, IFF_UP, IFF_UP);
-  if (!__atomic_load_n(&gLinkDrainAsync, __ATOMIC_ACQUIRE)) {
-    __atomic_store_n(&gLinkDrainAsync, thread_call_allocate(link_drain_async_cb, nullptr), __ATOMIC_RELEASE);
-  }
   nw_wifi_set_events(&gEvents);
   publish_registry("en0");
   // Unattended test credentials are used only with an explicit opt-in.
