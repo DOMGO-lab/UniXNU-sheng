@@ -223,16 +223,17 @@ def main():
             subprocess.run([str(exe)], check=True, timeout=20)
             print('PASS:', name)
 
-        # Combination 8: (8, unexported, heap=off) must be rejected at build time by verify_vt_host_trace_contract().
-        plain_cc = ['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', str(ROOT / 'package')]
+        # Combination 8 + R5 N1/N4/N5 contract tests for verify_vt_host_trace_contract().
+        plain_cc = ['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-g', '-I', str(ROOT / 'package')]
         unexp8_o = tmp / 'unexp8.o'
         unexp64_o = tmp / 'unexp64.o'
         exp8_o = tmp / 'exp8.o'
         subprocess.run([*plain_cc, '-DPROD_CAP_8', '-c', str(prod_c), '-o', str(unexp8_o)], check=True, timeout=60)
         subprocess.run([*plain_cc, '-DPROD_CAP_64', '-c', str(prod_c), '-o', str(unexp64_o)], check=True, timeout=60)
         subprocess.run([*plain_cc, '-DPROD_CAP_8', '-DPROD_EXPORT_CAP', '-c', str(prod_c), '-o', str(exp8_o)], check=True, timeout=60)
+
         # Conditional b42b99f-style producer (contains QCOM_IRIS_HEAP_TABLES in source, no capacity export):
-        # non-heap (64-entry) MUST be accepted; heap (8-entry) MUST be rejected.
+        # non-heap (64-entry) MUST be accepted; heap (8-entry) MUST be rejected with DWARF/span error.
         cond_cpp = tmp / 'VtHostCond.cpp'
         cond_cpp.write_text(
             '#ifdef QCOM_IRIS_HEAP_TABLES\n'
@@ -247,57 +248,91 @@ def main():
         subprocess.run(['clang++', '-std=c++17', '-g', '-c', str(cond_cpp), '-o', str(cond64_o)], check=True, timeout=60)
         subprocess.run(['clang++', '-std=c++17', '-g', '-DQCOM_IRIS_HEAP_TABLES', '-c', str(cond_cpp), '-o', str(cond8_o)], check=True, timeout=60)
         verify_contract(cond64_o, cond_cpp, ())
-        try:
-            verify_contract(cond8_o, cond_cpp, ('-DQCOM_IRIS_HEAP_TABLES',))
-        except SystemExit as e:
-            print('PASS: conditional heap 8-entry producer rejected:', e)
-        else:
-            raise AssertionError('conditional heap 8-entry producer was NOT rejected')
-        try:
-            verify_contract(cond8_o, cond_cpp, ())
-        except SystemExit as e:
-            print('PASS: conditional 8-entry producer rejected even without -D flag:', e)
-        else:
-            raise AssertionError('8-entry object was NOT rejected when flags omitted -D')
-
-        # Fail-closed tests: missing vt_host_trace symbol & padded 8-entry array (span >= 7168).
-        missing_c = tmp / 'missing_sym.c'
-        missing_c.write_text('int unrelated_symbol = 1;\n')
-        missing_o = tmp / 'missing_sym.o'
-        subprocess.run([*plain_cc, '-c', str(missing_c), '-o', str(missing_o)], check=True, timeout=60)
-        try:
-            verify_contract(missing_o, missing_c, ())
-        except SystemExit as e:
-            print('PASS: missing vt_host_trace symbol rejected fail-closed:', e)
-        else:
-            raise AssertionError('object missing vt_host_trace was NOT rejected')
-
-        padded_c = tmp / 'padded8.c'
-        padded_c.write_text(
-            'char vt_host_trace[8][112];\n'
-            '__attribute__((aligned(8192))) char sentinel_after = 0;\n'
-        )
-        for debug_flag, label in (([], 'no-dwarf'), (['-g'], 'with-dwarf')):
-            padded_o = tmp / f'padded8_{label}.o'
-            subprocess.run([*plain_cc, *debug_flag, '-c', str(padded_c), '-o', str(padded_o)], check=True, timeout=60)
+        for flg in (('-DQCOM_IRIS_HEAP_TABLES',), ()):
             try:
-                verify_contract(padded_o, padded_c, ())
+                verify_contract(cond8_o, cond_cpp, flg)
             except SystemExit as e:
-                print(f'PASS: padded 8-entry producer ({label}) rejected:', e)
+                assert '< 7168' in str(e) or 'DWARF declares' in str(e), str(e)
             else:
-                raise AssertionError(f'padded 8-entry producer ({label}) was NOT rejected')
+                raise AssertionError(f'conditional heap 8-entry producer was NOT rejected with flags {flg}')
+        print('PASS: conditional b42b99f-style 64-entry accepted and 8-entry rejected')
+
+        # R5 N4: Legacy fixed [64][112] producer (like d037ff9/5d78a21) MUST still be accepted even if
+        # inherited compile flags contain -DQCOM_IRIS_HEAP_TABLES, because its proven DWARF type is char[64][112].
+        legacy_fixed_cpp = tmp / 'VtHostLegacy64.cpp'
+        legacy_fixed_cpp.write_text('char vt_host_trace[64][112];\nunsigned vt_host_trace_count;\n')
+        legacy_fixed_o = tmp / 'legacy_fixed64.o'
+        subprocess.run(['clang++', '-std=c++17', '-g', '-DQCOM_IRIS_HEAP_TABLES', '-c', str(legacy_fixed_cpp), '-o', str(legacy_fixed_o)], check=True, timeout=60)
+        verify_contract(legacy_fixed_o, legacy_fixed_cpp, ('-DQCOM_IRIS_HEAP_TABLES',))
+        print('PASS: R5 N4 legacy fixed [64][112] producer accepted under inherited -DQCOM_IRIS_HEAP_TABLES')
+
+        # R5 N1 & N5: Unproven section span (no DWARF) MUST be rejected even when span == 7168!
+        no_dwarf_64_o = tmp / 'nodwarf64.o'
+        subprocess.run(['clang++', '-std=c++17', '-c', str(legacy_fixed_cpp), '-o', str(no_dwarf_64_o)], check=True, timeout=60)
+        try:
+            verify_contract(no_dwarf_64_o, legacy_fixed_cpp, ())
+        except SystemExit as e:
+            assert 'unproven section span' in str(e), str(e)
+            print('PASS: R5 N1 unproven span == 7168 without DWARF rejected:', e)
+        else:
+            raise AssertionError('unproven section span without DWARF was NOT rejected')
+
+        # R5 N5: Deterministic metadata tests via shimmed nm/otool/dwarfdump covering:
+        # (a) missing symbol, (b) span is None, (c) padded span == 7168 without DWARF, (d) padded span > 7168 without DWARF.
+        import os
+        shim_dir = tmp / 'shim_bin'
+        shim_dir.mkdir()
+        fake_obj = tmp / 'fake.o'
+        fake_obj.write_bytes(b'')
+        def run_with_shim(nm_gu, nm_nm, otool_l, expect_substr):
+            (shim_dir / 'nm').write_text(
+                f'#!{sys.executable}\nimport sys\n'
+                f'if "-gU" in sys.argv: print({nm_gu!r})\n'
+                f'else: print({nm_nm!r})\n'
+            )
+            (shim_dir / 'otool').write_text(f'#!{sys.executable}\nprint({otool_l!r})\n')
+            (shim_dir / 'dwarfdump').write_text(f'#!{sys.executable}\nimport sys; sys.exit(1)\n')
+            for tool in ('nm', 'otool', 'dwarfdump'):
+                (shim_dir / tool).chmod(0o755)
+            old_path = os.environ['PATH']
+            os.environ['PATH'] = f'{shim_dir}:{old_path}'
+            try:
+                verify_contract(fake_obj, cond_cpp, ())
+            except SystemExit as e:
+                assert expect_substr in str(e), f'expected {expect_substr!r} in {str(e)!r}'
+            else:
+                raise AssertionError(f'expected rejection containing {expect_substr!r}')
+            finally:
+                os.environ['PATH'] = old_path
+
+        run_with_shim('_unrelated', '0000000000000000 (__DATA,__bss) external _unrelated', '', 'does not define vt_host_trace')
+        run_with_shim('_vt_host_trace', '0000000000000400 (__DATA,__bss) external _vt_host_trace', '', 'could not determine span')
+        run_with_shim(
+            '_vt_host_trace\n_after',
+            '0000000000000400 (__DATA,__bss) external _vt_host_trace\n0000000000002000 (__DATA,__bss) external _after',
+            '',
+            'unproven section span 7168',
+        )
+        run_with_shim(
+            '_vt_host_trace\n_after',
+            '0000000000000000 (__DATA,__bss) external _vt_host_trace\n0000000000002000 (__DATA,__bss) external _after',
+            '',
+            'unproven section span 8192',
+        )
+        print('PASS: R5 N5 deterministic metadata checks (missing sym, span is None, padded 7168, padded 8192)')
 
         dummy_cpp = tmp / 'VtHost.cpp'
         dummy_cpp.write_text('// dummy\n')
         try:
             verify_contract(unexp8_o, dummy_cpp, ())
         except SystemExit as e:
+            assert '< 7168' in str(e), str(e)
             print('PASS: 8_unexp8_reader_default rejected at build time:', e)
         else:
             raise AssertionError('unexported 8-entry producer was NOT rejected by verify_vt_host_trace_contract()')
         verify_contract(unexp64_o, dummy_cpp, ())
         verify_contract(exp8_o, dummy_cpp, ('-DQCOM_IRIS_HEAP_TABLES',))
-        print('PASS: verify_vt_host_trace_contract accepts legacy/conditional 64-entry and exported 8-entry producers')
+        print('PASS: verify_vt_host_trace_contract accepts proven 64-entry and exported 8-entry producers')
 
         # Invalid compile-time VT_HOST_TRACE_CAPACITY override must fail _Static_assert.
         bad_c = tmp / 'bad_cap.c'

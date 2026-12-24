@@ -937,58 +937,12 @@ iris_flags = ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str
               '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'), '-I', str(ROOT / 'kits/Sm8550Platform'), '-I', str(ROOT / 'kits/ArmSmmu4K'))
 
 def verify_vt_host_trace_contract(vt_host_obj: Path, vt_host_cpp: Path, extra_flags=()) -> None:
-    """Fail-closed check: reject any VtHost.o without vt_host_trace_capacity unless proven 64x112 bytes."""
-    _ = vt_host_cpp  # Capacity is verified from effective compile flags and compiled object metadata, never raw source text.
+    """Fail-closed check: reject any VtHost.o without vt_host_trace_capacity unless proven char[64][112]."""
+    _ = (vt_host_cpp, extra_flags)  # Proof comes from compiled object symbols + DWARF exact array type, never raw source text or heuristic span alone.
     nm_out = subprocess.check_output(['nm', '-gU', str(vt_host_obj)], text=True)
     defined_syms = {line.split()[-1] for line in nm_out.splitlines() if line.strip()}
     if '_vt_host_trace_capacity' in defined_syms or 'vt_host_trace_capacity' in defined_syms:
         return
-    # Evaluate effective QCOM_IRIS_HEAP_TABLES macro state from actual compile flags (-D / -U in order).
-    heap_macro_on = False
-    flags_list = [str(f) for f in extra_flags]
-    fi = 0
-    while fi < len(flags_list):
-        tok = flags_list[fi]
-        if tok == '-D' and fi + 1 < len(flags_list):
-            macro = flags_list[fi + 1].split('=', 1)[0]
-            if macro == 'QCOM_IRIS_HEAP_TABLES':
-                heap_macro_on = True
-            fi += 2
-            continue
-        if tok == '-U' and fi + 1 < len(flags_list):
-            if flags_list[fi + 1] == 'QCOM_IRIS_HEAP_TABLES':
-                heap_macro_on = False
-            fi += 2
-            continue
-        if tok.startswith('-D'):
-            macro = tok[2:].split('=', 1)[0]
-            if macro == 'QCOM_IRIS_HEAP_TABLES':
-                heap_macro_on = True
-        elif tok.startswith('-U') and tok[2:] == 'QCOM_IRIS_HEAP_TABLES':
-            heap_macro_on = False
-        fi += 1
-    if heap_macro_on:
-        raise SystemExit(
-            f'VT-05 contract violation: {vt_host_obj} built with QCOM_IRIS_HEAP_TABLES '
-            f'must export vt_host_trace_capacity'
-        )
-    # If DWARF debug info is present, verify the exact declared array dimensions ([64][112]).
-    dwarf_proven_64 = False
-    try:
-        dw = subprocess.run(['dwarfdump', '--name=vt_host_trace', '--show-children', str(vt_host_obj)],
-                            capture_output=True, text=True, timeout=30)
-        if dw.returncode == 0 and 'DW_AT_type' in dw.stdout:
-            for line in dw.stdout.splitlines():
-                if 'DW_AT_type' in line and 'char[' in line:
-                    if 'char[64][112]' in line:
-                        dwarf_proven_64 = True
-                    else:
-                        raise SystemExit(
-                            f'VT-05 contract violation: {vt_host_obj} DWARF declares {line.strip()} '
-                            f'(expected char[64][112]) without exporting vt_host_trace_capacity'
-                        )
-    except FileNotFoundError:
-        pass
 
     # Parse Mach-O section (seg, sect) -> (addr, size) from otool -l.
     otool_out = subprocess.check_output(['otool', '-l', str(vt_host_obj)], text=True)
@@ -1030,11 +984,13 @@ def verify_vt_host_trace_contract(vt_host_obj: Path, vt_host_cpp: Path, extra_fl
     found_sym = False
     span = None
     sym_name = None
+    is_common = False
     for idx, (addr, sec_key, name) in enumerate(syms):
         if name in ('_vt_host_trace', 'vt_host_trace'):
             found_sym = True
             sym_name = name
-            span = addr if sec_key == ('__COMMON__', '__COMMON__') else None
+            is_common = (sec_key == ('__COMMON__', '__COMMON__'))
+            span = addr if is_common else None
             if span is None:
                 for nxt_addr, nxt_sec, _ in syms[idx + 1:]:
                     if nxt_sec == sec_key and nxt_addr > addr:
@@ -1061,10 +1017,43 @@ def verify_vt_host_trace_contract(vt_host_obj: Path, vt_host_cpp: Path, extra_fl
             f'VT-05 contract violation: {vt_host_obj} defines {sym_name} with span {span} bytes (< 7168) '
             f'without exporting vt_host_trace_capacity'
         )
-    if not dwarf_proven_64 and span != 64 * 112:
+
+    # Require exact DWARF type proof char[64][112] (or exact Mach-O common size == 7168).
+    # Ordinary section address spans (even == 7168) can include alignment padding and are NOT proof on their own.
+    # Evaluating actual compiled type also preserves compatibility for legacy fixed [64][112] producers
+    # even when inherited build flags define QCOM_IRIS_HEAP_TABLES.
+    dwarf_proven_64 = False
+    try:
+        dw = subprocess.run(['dwarfdump', '--name=vt_host_trace', str(vt_host_obj)],
+                            capture_output=True, text=True, timeout=30)
+        if dw.returncode == 0:
+            in_var = False
+            name_matched = False
+            for raw_line in dw.stdout.splitlines():
+                s = raw_line.strip()
+                if 'DW_TAG_variable' in s:
+                    in_var = True
+                    name_matched = False
+                elif s.startswith('0x') and 'DW_TAG_' in s:
+                    in_var = False
+                    name_matched = False
+                elif in_var and 'DW_AT_name' in s and '("vt_host_trace")' in s:
+                    name_matched = True
+                elif in_var and name_matched and 'DW_AT_type' in s:
+                    if '"char[64][112]"' in s:
+                        dwarf_proven_64 = True
+                    else:
+                        raise SystemExit(
+                            f'VT-05 contract violation: {vt_host_obj} DWARF declares {s} '
+                            f'(expected "char[64][112]") without exporting vt_host_trace_capacity'
+                        )
+    except FileNotFoundError:
+        pass
+
+    if not dwarf_proven_64 and not (is_common and span == 64 * 112):
         raise SystemExit(
-            f'VT-05 contract violation: {vt_host_obj} defines {sym_name} with ambiguous span {span} bytes '
-            f'(!= 7168, possible alignment padding) without DWARF proof or exported vt_host_trace_capacity'
+            f'VT-05 contract violation: {vt_host_obj} defines {sym_name} with unproven section span {span} bytes '
+            f'without DWARF char[64][112] proof or exported vt_host_trace_capacity'
         )
 
 for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp',
