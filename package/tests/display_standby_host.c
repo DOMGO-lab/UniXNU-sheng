@@ -286,5 +286,16 @@ int main(void)
     test_vblank_constants();
     test_panel_init_recovery_and_late_frame_interleavings();
     printf("display_standby_host: %u checks PASS\n", g_checks);
+        /* sheng_disp_mmio_ready_state() contract: false during sleep, entering, asleep, exiting, gated clocks, or bad audit */
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_AWAKE, 0, 0, 1u) == 1);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_FAULTED, 0, 0, 1u) == 1);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_AWAKE, 1, 0, 1u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_AWAKE, 0, 1, 1u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_AWAKE, 0, 0, 0u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_SLEEPING, 0, 0, 1u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_ASLEEP, 0, 0, 1u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_WAKING, 0, 0, 1u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_ASLEEP, 0, 1, 1u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_WAKING, 0, 1, 1u) == 0);
     return 0;
 }
