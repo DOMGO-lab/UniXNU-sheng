@@ -97,7 +97,8 @@ static inline int sheng_adsp_msg_tag_valid(const ShengAdspMsgMeta *m, uint64_t p
          * coalesced sleep->wake advances pm_gen and invalidates stale pre-sleep normal writes! */
         const uint64_t msg_gen = m->tag & gen_mask;
         if (want_sleep != 0u) return 0;
-        if (msg_gen != 0u && msg_gen != pm_gen) return 0;
+        /* I8-4: strict generation match including gen 0 so pre-sleep gen 0 writes cannot cross first sleep/wake! */
+        if (msg_gen != pm_gen) return 0;
         return 1;
     }
     /* Sleep-tagged packet: valid ONLY while PM still wants sleep for this exact generation. */

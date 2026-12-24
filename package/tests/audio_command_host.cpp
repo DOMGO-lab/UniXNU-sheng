@@ -16,11 +16,22 @@ static uint64_t clockMs;
 static uint64_t nowMs() { return clockMs++; }
 static void IOSimpleLockLock(void *) {}
 static void IOSimpleLockUnlock(void *) {}
-static void IOLockLock(void *) {}
-static void IOLockUnlock(void *) {}
-static void IOLockWakeup(void *, void *, bool) {}
+static uint32_t threadWakeups = 0u;
+static void thread_wakeup(void *) { threadWakeups++; }
+static uint64_t pendingWaitDeadline = 0u;
+static void assert_wait_deadline(void *, int, uint64_t deadline) { pendingWaitDeadline = deadline; }
+static void thread_block(void *) {
+    if (clockMs < pendingWaitDeadline) clockMs = pendingWaitDeadline;
+}
+static int current_thread() { return 1; }
+static void clear_wait(int, int) {}
+#ifndef THREAD_CONTINUE_NULL
+#define THREAD_CONTINUE_NULL ((void *)0)
+#endif
+#ifndef THREAD_AWAKENED
+#define THREAD_AWAKENED 0
+#endif
 static void clock_interval_to_deadline(uint32_t ms, int, uint64_t *deadline) { *deadline = clockMs + ms; }
-static void IOLockSleepDeadline(void *, void *, uint64_t deadline, int) { clockMs = deadline; }
 static struct {
     void *lock, *ringLock, *channel;
     struct RingSlot { uint32_t length; uint32_t gen; uint8_t data[kMessage]; };
@@ -28,7 +39,7 @@ static struct {
     RingSlot *ring;
     uint32_t ringHead, ringCount, token, handle, rxRejected, rxOverflow, serving;
     volatile uint32_t up;
-    uint32_t channelGen;
+    uint32_t channelGen, lastObservedGen, wakeSeq;
     uint64_t sessionEpoch;
     struct {uint32_t endpoint;} playback, capture;
 } gAudio;
@@ -294,6 +305,18 @@ int main() {
         gAudio.channelGen = 6u;
         ArAnswer staleAns{};
         CHECK(!nextAnswer(staleAns, 5));
+        /* T8-4: failed fresh AR_OP_MEM_MAP clears sessionEpoch so dead epoch is NOT permanently pinned! */
+        reset();
+        mockEpoch = 7u;
+        auto failMap = request(AR_OP_MEM_MAP, 35);
+        replies = {basic(AR_OP_MEM_MAP, 35, AR_APM_IID, 5)};
+        CHECK(!command((uint32_t)failMap.size(), failMap.data(), AR_OP_MEM_MAP));
+        CHECK(gAudio.sessionEpoch == 0u);
+        /* T8-4 + I8-10: real dspReceive uses non-blocking thread_wakeup & increments wakeSeq! */
+        const uint32_t prevWake = gAudio.wakeSeq;
+        const uint32_t prevTw = threadWakeups;
+        dspReceive(nullptr, staleReply.data(), (uint32_t)staleReply.size());
+        CHECK(gAudio.wakeSeq == prevWake + 1u && threadWakeups == prevTw + 1u);
     }
     std::printf("PASS audio command: %u checks\n", checks);
 }

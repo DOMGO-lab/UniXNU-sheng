@@ -113,6 +113,8 @@ typedef struct {
     uint8_t smart_chg_get_late;
     uint8_t thermal_get_drain_hit, fcc_get_drain_hit, temp_get_drain_hit, smart_chg_get_drain_hit;
     uint8_t thermal_get_lost_strikes, fcc_get_lost_strikes, temp_get_lost_strikes, smart_chg_get_lost_strikes;
+    /* B8-2: latched when >=2 consecutive drain-hit timeouts indicate likely wire loss (never clears *_get_late!). */
+    uint8_t get_resync_needed;
     /* M6-2: prevent double-counting late_pending when mark_ambiguous precedes timeout. */
     uint8_t thermal_in_flight_ambig, fcc_in_flight_ambig;
     /* B7-1 / I7-1 / I7-3: separate manual user limit from auto 60% thermal bypass; freeze enable in sleep. */
@@ -178,6 +180,13 @@ void sheng_battmgr_clear_charge_limit_fault(ShengBattmgr *b);
 /* I5-6D: rebuild smart_chg disable SET after reconnect preserving saved_mode (1=NAV, 2=GLOBAL),
  * without overriding an active manual user charge_limit_pct or wiping hardware-unknown fault. */
 void sheng_battmgr_force_clear_smart_chg(ShengBattmgr *b, uint8_t saved_mode);
+/* M8-1: reconnect recovery variant preserving remaining bypass retry budget & clear stage. */
+void sheng_battmgr_force_clear_smart_chg_budget(ShengBattmgr *b, uint8_t saved_mode,
+                                                uint8_t tries_used, uint8_t clear_stage);
+/* I8-2B: policy cancel of an unsubmitted in-flight request (SHENG_ADSP_CANCEL_REMOVED) without burning retry budget. */
+int sheng_battmgr_policy_cancel_in_flight(ShengBattmgr *b);
+/* B8-2: non-zero when repeated drain-hit GET timeouts indicate channel resync is needed. */
+int sheng_battmgr_needs_resync(const ShengBattmgr *b);
 /* B5-3: mark an in-flight MsgSending SET/GET conservatively ambiguous when cancel hit MsgSending. */
 void sheng_battmgr_mark_in_flight_ambiguous(ShengBattmgr *b);
 /* Cancel any queued (unsent) thermal-level/FCC writes and pending verifications. */

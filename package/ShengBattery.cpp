@@ -1041,6 +1041,12 @@ class ShengBattery : public IOPMPowerSource {
                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
                 self->lastChargeFaulted = false;
                 sheng_battmgr_init(&self->bm);
+                /* B8-1 + I8-2A: preserve sleep freeze & current user manual charge-limit source across re-init! */
+                self->bm.sleep_freeze_enable = self->sleepState.sleeping ? 1u : 0u;
+                {
+                    const uint32_t uLim = sheng_power_read_charge_limit();
+                    if (uLim != 0u) sheng_battmgr_set_charge_limit_source(&self->bm, uLim, 1u);
+                }
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
@@ -1074,6 +1080,9 @@ class ShengBattery : public IOPMPowerSource {
                 self->lastChargeFaulted = false;
             }
         }
+        /* B8-1: synchronize current user charge-limit source BEFORE sync_pm() so coalesced
+         * manual-limit removal + WillSleep (or manual-limit set while disconnected) never sees stale state! */
+        self->syncChargeLimit();
         /* Always synchronize PM sleep/wake state BEFORE replaying GLINK reconnect so a coalesced
          * HasPoweredOn/WillNotSleep prevents emitting a stale sleep release on the new channel. */
         uint64_t cancelledGen = 0;
@@ -1089,7 +1098,7 @@ class ShengBattery : public IOPMPowerSource {
             sheng_adsp_cancel_other_tags(self->channel, keepTag, self->inFlightReqId, &curCancelled);
             if (curCancelled == SHENG_ADSP_CANCEL_REMOVED) {
                 self->inFlightReqId = 0u;
-                sheng_battmgr_send_failed(&self->bm);
+                sheng_battmgr_policy_cancel_in_flight(&self->bm);
             } else if (curCancelled == SHENG_ADSP_CANCEL_IN_FLIGHT) {
                 sheng_battmgr_mark_in_flight_ambiguous(&self->bm);
             }
@@ -1220,6 +1229,10 @@ class ShengBattery : public IOPMPowerSource {
                 continue;
             }
             if (sheng_charge_auth_receive(&self->auth, data, length, chargeNowMs())) {
+                /* I8-6A: retire any still-queued ADSP packet for this auth reqId! */
+                if (self->inFlightReqId != 0u && self->channel && (&sheng_adsp_cancel_req_id))
+                    (void)sheng_adsp_cancel_req_id(self->channel, self->inFlightReqId);
+                self->inFlightReqId = 0u;
                 self->request->cancelTimeout();
                 if (self->auth.state == ChargeDiagnostics && !self->auth.diagnostic_cursor)
                     sheng_battmgr_refresh(&self->bm, 1);
@@ -1248,11 +1261,26 @@ class ShengBattery : public IOPMPowerSource {
             if (onlineReply && (result == BmAnswer || result == BmCycleDone) && (self->bm.valid >> BmUsbOnline) & 1) {
                 self->usbDisconnected = self->bm.value[BmUsbOnline] == 0;
                 if (self->usbDisconnected) {
+                    const int wasAuthPending = self->auth.pending;
                     sheng_charge_auth_observe(&self->auth, 0, 0, chargeNowMs());
                     self->authTimer->cancelTimeout();
+                    /* I8-6B: revoke queued ADSP auth packet immediately when USB policy cancels auth! */
+                    if (wasAuthPending && self->inFlightReqId != 0u && self->channel && (&sheng_adsp_cancel_req_id)) {
+                        const int cr = sheng_adsp_cancel_req_id(self->channel, self->inFlightReqId);
+                        if (cr == SHENG_ADSP_CANCEL_REMOVED) {
+                            self->inFlightReqId = 0u;
+                            self->request->cancelTimeout();
+                        }
+                    }
                 }
             }
-            if (result == BmAnswer || result == BmCycleDone) { self->inFlightReqId = 0u; self->request->cancelTimeout(); }
+            if (result == BmAnswer || result == BmCycleDone) {
+                /* I8-6A: retire any still-queued ADSP packet for this reqId so a late reply cannot orphan it! */
+                if (self->inFlightReqId != 0u && self->channel && (&sheng_adsp_cancel_req_id))
+                    (void)sheng_adsp_cancel_req_id(self->channel, self->inFlightReqId);
+                self->inFlightReqId = 0u;
+                self->request->cancelTimeout();
+            }
             self->handle(result);
         }
     }

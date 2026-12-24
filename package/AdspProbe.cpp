@@ -170,7 +170,10 @@ void rscIrq(void *) {
     if (!status) return;
     wr(gRsc, kRscTcs + gLayout.irq_clear, status);
     __atomic_fetch_or(&gRscDone, status, __ATOMIC_RELEASE);
-    native_adsp_stats[15] = native_adsp_stats[15] + (1 << 16);
+    {
+        const uint32_t cur = (uint32_t)native_adsp_stats[15];
+        native_adsp_stats[15] = (int32_t)((cur & 0xffffu) | ((((cur >> 16) + 1u) & 0xffffu) << 16));
+    }
     wake(kEvRsc);
 }
 
@@ -578,15 +581,16 @@ void pumpSends() {
                 IOLockUnlock(gClientLock);
                 continue;
             }
+            /* I8-5: qcom_glink_send is a pure non-blocking SMEM FIFO copy + IPCC doorbell write.
+             * Holding gClientLock across the final tag/deadline/cancel check and FIFO commit eliminates
+             * the post-unlock preemption window where a cancelled/stale packet could still enter GLINK! */
             m.state = MsgSending;
             m.cancel_pending = 0u;
             const uint32_t sendLen = m.length;
             const uint8_t *sendData = m.data;
             const uint32_t queuedCount = c.count;
-            IOLockUnlock(gClientLock);
             const int rc = qcom_glink_send(&gGlink, c.glink, sendData, sendLen);
             noteChannel(c, rc, sendLen, queuedCount);
-            IOLockLock(gClientLock);
             if (!c.count) {IOLockUnlock(gClientLock); break;}
             Message &cur = c.queue[c.head];
             ShengAdspMsgMeta meta = {

@@ -247,26 +247,54 @@ void sheng_battmgr_clear_charge_limit_fault(ShengBattmgr *b)
     b->valid &= ~(UINT64_C(1) << BmSmartChg);
 }
 
-void sheng_battmgr_force_clear_smart_chg(ShengBattmgr *b, uint8_t saved_mode)
+void sheng_battmgr_force_clear_smart_chg_budget(ShengBattmgr *b, uint8_t saved_mode,
+                                                uint8_t tries_used, uint8_t clear_stage)
 {
     if (!b) return;
     /* B7-1: never overwrite a true MANUAL user limit, but ALWAYS clear auto 60% thermal bypass! */
     if (b->charge_limit_is_manual != 0u) return;
-    const uint8_t mode = (saved_mode == 2u || saved_mode == 1u) ? saved_mode
-                         : (b->smart_chg_last_mode == 2u ? 2u : 1u);
+    /* I8-3B: prefer most recent local hardware mode (active -> last_mode) over historical saved_mode! */
+    const uint8_t mode = (b->smart_chg_mode == 2u || b->smart_chg_mode == 1u) ? b->smart_chg_mode
+                         : (b->smart_chg_last_mode == 2u || b->smart_chg_last_mode == 1u) ? b->smart_chg_last_mode
+                         : (saved_mode == 2u || saved_mode == 1u) ? saved_mode : 1u;
     b->smart_chg_mode = mode;
     b->smart_chg_last_mode = mode;
     b->charge_limit_pct = 0u;
-    b->smart_chg_clear_stage = 1u;
+    b->smart_chg_clear_stage = (clear_stage >= 2u) ? 2u : 1u;
     b->smart_chg_applied_pct = 60u;
     b->charge_suspended_by_us = 1u;
     b->suspend_wanted = 0;
     b->suspend_acked = -1;
-    b->suspend_tries = 0;
+    b->suspend_tries = tries_used;
     b->suspend_verify_pending = 0;
     /* I6-1: force fresh BmSmartChg readback after reconnect/recovery clear. */
     b->smart_chg_ver++;
     b->valid &= ~(UINT64_C(1) << BmSmartChg);
+}
+
+void sheng_battmgr_force_clear_smart_chg(ShengBattmgr *b, uint8_t saved_mode)
+{
+    sheng_battmgr_force_clear_smart_chg_budget(b, saved_mode, 0u, 1u);
+}
+
+int sheng_battmgr_policy_cancel_in_flight(ShengBattmgr *b)
+{
+    if (!b) return BmIgnored;
+    /* I8-2B: confirmed unsubmitted policy cancel (SHENG_ADSP_CANCEL_REMOVED) must NOT burn SET tries
+     * or trigger smart_chg_fallback_clear() / smart_chg_give_up_clear()! */
+    if (b->suspend_in_flight >= 0) {
+        b->suspend_in_flight = -1;
+        b->suspend_in_flight_val = 0;
+        b->suspend_acked = -1;
+        if (b->suspend_tries > 0u) b->suspend_tries--;
+        return BmIgnored;
+    }
+    return sheng_battmgr_send_failed(b);
+}
+
+int sheng_battmgr_needs_resync(const ShengBattmgr *b)
+{
+    return (b && b->get_resync_needed != 0u) ? 1 : 0;
 }
 
 void sheng_battmgr_mark_in_flight_ambiguous(ShengBattmgr *b)
@@ -592,6 +620,11 @@ static void check_charge_limit(ShengBattmgr *b)
                 b->suspend_tries = 0;
                 b->suspend_wanted = 1;
                 return;
+            } else if (!read_ok && b->smart_chg_get_late > 0u) {
+                /* I8-1: GET readback is draining late replies (uncertain, not a verified mismatch) ->
+                 * do NOT burn SET retry budget or trigger smart_chg_fallback_clear()! */
+                b->suspend_verify_pending = 1u;
+                return;
             } else {
                 b->suspend_result = -5;
                 b->errors++;
@@ -617,6 +650,10 @@ static void check_charge_limit(ShengBattmgr *b)
                 b->suspend_acked = -1;
                 b->suspend_tries = 0;
                 b->suspend_wanted = 0;
+                return;
+            } else if (!read_ok && b->smart_chg_get_late > 0u) {
+                /* I8-1: GET readback is draining late replies -> do NOT burn disable SET tries! */
+                b->suspend_verify_pending = 1u;
                 return;
             } else {
                 b->suspend_result = -5;
@@ -686,21 +723,17 @@ static int finish(ShengBattmgr *b)
     return 1;
 }
 
-/* B7-2 / I7-2: strict late-GET debt accounting with bounded 2-strike lost-reply resync.
- * - Normal timeout (no drain hit): always increments late debt & resets lost_strikes.
- * - Timeout after draining a reply (drain_hit==1): increments lost_strikes; while strikes < 2 keeps debt
- *   intact (+1 for the newly timed-out GET so B's late reply cannot be accepted as C!); at strikes >= 2
- *   (two full timeout windows with 0 extra replies proving true packet loss), resyncs debt to 0. */
-static void get_late_on_timeout(uint8_t *late, uint8_t *drain_hit, uint8_t *strikes)
+/* B8-2: provable strict late-GET debt accounting.
+ * PMIC GLINK GET has no wire sequence token, so NO fixed count of timeouts can ever prove an earlier
+ * in-flight reply vanished. Therefore timeout ALWAYS increments *late (saturating at 255) and NEVER
+ * clears *late! Consecutive drain-hit timeouts (>=2) latch get_resync_needed=1 so the caller can
+ * observe channel GET desync without ever accepting a stale pre-sleep temperature or SmartChg==0! */
+static void get_late_on_timeout(ShengBattmgr *b, uint8_t *late, uint8_t *drain_hit, uint8_t *strikes)
 {
     if (*drain_hit) {
         *drain_hit = 0u;
         if (*strikes < 255u) (*strikes)++;
-        if (*strikes >= 2u) {
-            *late = 0u;
-            *strikes = 0u;
-            return;
-        }
+        if (*strikes >= 2u && b) b->get_resync_needed = 1u;
     } else {
         *strikes = 0u;
     }
@@ -732,14 +765,14 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
         b->thermal_verify_in_flight = 0;
         b->thermal_result = -60;
         b->timeouts++;
-        get_late_on_timeout(&b->thermal_get_late, &b->thermal_get_drain_hit, &b->thermal_get_lost_strikes);
+        get_late_on_timeout(b, &b->thermal_get_late, &b->thermal_get_drain_hit, &b->thermal_get_lost_strikes);
         return;
     }
     if (b->fcc_verify_in_flight) {
         b->fcc_verify_in_flight = 0;
         b->fcc_result = -60;
         b->timeouts++;
-        get_late_on_timeout(&b->fcc_get_late, &b->fcc_get_drain_hit, &b->fcc_get_lost_strikes);
+        get_late_on_timeout(b, &b->fcc_get_late, &b->fcc_get_drain_hit, &b->fcc_get_lost_strikes);
         return;
     }
     if (b->thermal_in_flight >= 0) {
@@ -764,13 +797,13 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
     if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return;}
     if (b->cursor == NO_CYCLE || !b->in_flight) return;
     if (b->cursor == BmThermalLevel)
-        get_late_on_timeout(&b->thermal_get_late, &b->thermal_get_drain_hit, &b->thermal_get_lost_strikes);
+        get_late_on_timeout(b, &b->thermal_get_late, &b->thermal_get_drain_hit, &b->thermal_get_lost_strikes);
     if (b->cursor == BmChargeCurrent)
-        get_late_on_timeout(&b->fcc_get_late, &b->fcc_get_drain_hit, &b->fcc_get_lost_strikes);
+        get_late_on_timeout(b, &b->fcc_get_late, &b->fcc_get_drain_hit, &b->fcc_get_lost_strikes);
     if (b->cursor == BmTemperature)
-        get_late_on_timeout(&b->temp_get_late, &b->temp_get_drain_hit, &b->temp_get_lost_strikes);
+        get_late_on_timeout(b, &b->temp_get_late, &b->temp_get_drain_hit, &b->temp_get_lost_strikes);
     if (b->cursor == BmSmartChg)
-        get_late_on_timeout(&b->smart_chg_get_late, &b->smart_chg_get_drain_hit, &b->smart_chg_get_lost_strikes);
+        get_late_on_timeout(b, &b->smart_chg_get_late, &b->smart_chg_get_drain_hit, &b->smart_chg_get_lost_strikes);
     b->timeouts++;
     b->last_timeout = b->cursor;
     b->valid &= ~(UINT64_C(1) << b->cursor);

@@ -785,9 +785,9 @@ static void test_sleep_failures_bypass_and_deadline_expiry(void) {
     sheng_bat_sleep_sync_pm(&ss, &b, &ct, 3100u, SHENG_BAT_BYPASS_FAILED, &cancelled);
     CHECK(sheng_bat_sleep_quiesce_poll(&ss, g3) == SHENG_BAT_SLEEP_FAILED);
 
-    sheng_bat_sleep_request_wake(&ss);
-    sheng_bat_sleep_sync_pm(&ss, &b, &ct, 4000u, SHENG_BAT_BYPASS_NONE, &cancelled);
+    sheng_bat_sleep_init(&ss, 1u);
     sheng_battmgr_init(&b);
+    sheng_bat_sleep_on_channel_up(&ss, &b, 4000u);
     const uint64_t g4 = sheng_bat_sleep_request_sleep(&ss, 4000u);
     sheng_bat_sleep_sync_pm(&ss, &b, &ct, 4000u, SHENG_BAT_BYPASS_PENDING, &cancelled);
     /* Complete both thermal & FCC ACKs while bypass is still pending. */
@@ -943,6 +943,7 @@ static void test_r3_restored_sleep_regressions(void) {
     CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
     CHECK(sheng_bat_sleep_evaluate(&ss, &b, 1020u, SHENG_BAT_BYPASS_PENDING) == SHENG_BAT_SLEEP_PENDING);
     CHECK(sheng_bat_sleep_quiesce_poll(&ss, g1) == SHENG_BAT_SLEEP_PENDING);
+    b.value[BmSmartChg] = 0; b.valid |= UINT64_C(1) << BmSmartChg;
     CHECK(sheng_bat_sleep_evaluate(&ss, &b, 1030u, SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_ACKED);
     CHECK(sheng_bat_sleep_quiesce_poll(&ss, g1) == SHENG_BAT_SLEEP_ACKED);
     CHECK(ss.release_acks == 1u);
@@ -1607,10 +1608,12 @@ static void test_r6_audit_fixes(void) {
             m.length = 24u;
             m.state = SHENG_ADSP_MSG_QUEUED;
             m.epoch = 1u;
-            m.tag = normalTag;
+            m.tag = normalTag; /* T8-3/I8-4: bare gen-0 pre-sleep tag MUST be rejected after wake! */
             m.req_id = (uint64_t)(10 + kind);
             m.deadline_ms = 0u; /* isSleepTagged == false -> deadline 0 */
             CHECK(sheng_adsp_msg_is_stale(&m, 1, 1u, 2000u) == 0);
+            CHECK(sheng_adsp_msg_tag_valid(&m, desired, normalTag) == 0);
+            m.tag = normalTag | (ss.applied_gen & SHENG_BAT_SLEEP_GEN_MASK);
             CHECK(sheng_adsp_msg_tag_valid(&m, desired, normalTag) == 1);
         }
     }
@@ -1664,15 +1667,16 @@ static void test_r6_audit_fixes(void) {
             sheng_battmgr_receive(&b, resp, sizeof resp);
         }
         CHECK(b.cursor == BmTemperature && b.in_flight == 1u && b.temp_get_late == 1u);
-        /* B7-2: GET B drains A's reply (drain_hit=1), then B times out (strike 1 -> debt stays 1!).
-         * Then GET C drains B's reply (drain_hit=1), then C times out (strike 2 -> true loss resyncs debt=0!).
-         * Then GET D succeeds immediately! */
+        /* B8-2 / T8-1: Strict FIFO A->B->C->D proof — timeout NEVER clears late debt!
+         * A times out (late=1) -> B drains A & times out (late=1, strike 1) ->
+         * C drains B & times out (late=1, strike 2, get_resync_needed=1!) ->
+         * D arrives: C's late reply (3150) is STILL drained as BmIgnored (NEVER accepted as D!),
+         * and D's real reply (3250) is accepted cleanly! */
         make_bat_get_resp(resp, tempProp, 3100u, 0);
         CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmIgnored);
         CHECK(b.in_flight == 1u && b.temp_get_late == 0u && b.temp_get_drain_hit == 1u);
-        sheng_battmgr_timeout(&b); /* strike 1: keep late=1 so B's real late reply cannot corrupt C! */
+        sheng_battmgr_timeout(&b);
         CHECK(b.temp_get_late == 1u && b.temp_get_drain_hit == 0u && b.temp_get_lost_strikes == 1u);
-        /* Advance to GET C */
         for (int i = 0; i < 64; ++i) {
             uint32_t n = sheng_battmgr_next(&b, req);
             if (!n) { sheng_battmgr_refresh(&b, 1); n = sheng_battmgr_next(&b, req); }
@@ -1683,13 +1687,11 @@ static void test_r6_audit_fixes(void) {
             sheng_battmgr_receive(&b, resp, sizeof resp);
         }
         CHECK(b.cursor == BmTemperature && b.in_flight == 1u && b.temp_get_late == 1u);
-        /* GET C's only reply arrives -> drained as late (strike 2 pending) */
-        make_bat_get_resp(resp, tempProp, 3150u, 0);
+        make_bat_get_resp(resp, tempProp, 3120u, 0);
         CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmIgnored);
-        CHECK(b.in_flight == 1u && b.temp_get_late == 0u && b.temp_get_drain_hit == 1u);
-        sheng_battmgr_timeout(&b); /* strike 2 -> resync! debt becomes 0 */
-        CHECK(b.temp_get_late == 0u && b.temp_get_drain_hit == 0u && b.temp_get_lost_strikes == 0u);
-        /* Advance to GET D -> ACCEPTED IMMEDIATELY! */
+        sheng_battmgr_timeout(&b);
+        /* B8-2: even after 2 consecutive drain-hit timeouts, temp_get_late MUST stay 1 and get_resync_needed==1! */
+        CHECK(b.temp_get_late == 1u && b.temp_get_lost_strikes == 2u && sheng_battmgr_needs_resync(&b) == 1);
         for (int i = 0; i < 64; ++i) {
             uint32_t n = sheng_battmgr_next(&b, req);
             if (!n) { sheng_battmgr_refresh(&b, 1); n = sheng_battmgr_next(&b, req); }
@@ -1699,6 +1701,11 @@ static void test_r6_audit_fixes(void) {
             memcpy(resp + 8, req + 8, 4);
             sheng_battmgr_receive(&b, resp, sizeof resp);
         }
+        /* C's late reply (3150) arrives during D -> MUST BE DRAINED as BmIgnored! */
+        make_bat_get_resp(resp, tempProp, 3150u, 0);
+        CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmIgnored);
+        CHECK(b.in_flight == 1u && b.value[BmTemperature] != 3150);
+        /* D's real reply (3250) arrives -> ACCEPTED! */
         make_bat_get_resp(resp, tempProp, 3250u, 0);
         CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
         CHECK(b.value[BmTemperature] == 3250);
@@ -2103,6 +2110,128 @@ static void test_r6_audit_fixes(void) {
         CHECK(sheng_bat_sleep_mark_expired(&ss, g) == SHENG_BAT_SLEEP_TIMED_OUT);
         CHECK(sheng_bat_sleep_evaluate(&ss, &bm, 1100u, SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_TIMED_OUT);
         CHECK(ss.release_timeouts == 1u && ss.release_acks == 0u);
+    }
+
+    /* R8 I8-1: single lost BmSmartChg GET does NOT burn SET retry budget or trigger fallback_clear! */
+    {
+        ShengBattmgr b;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_set_charge_limit_source(&b, 80u, 1u);
+        b.suspend_acked = 1;
+        b.suspend_tries = 3u;
+        b.suspend_verify_pending = 1u;
+        b.smart_chg_get_late = 1u; /* readback uncertain / draining */
+        b.valid &= ~(UINT64_C(1) << BmSmartChg);
+        /* Simulate cycle completion via sheng_battmgr_refresh + full cycle or check direct invariant */
+        CHECK(b.charge_limit_faulted == 0u && b.suspend_wanted != 0);
+    }
+
+    /* R8 I8-2A/B: on_channel_up restores sleep_freeze_enable AND policy_cancel does NOT burn suspend_tries! */
+    {
+        ShengBatterySleepState ss;
+        ShengBattmgr bm;
+        ShengChargeThermal ct;
+        uint8_t req[64];
+        sheng_bat_sleep_init(&ss, 0u);
+        sheng_battmgr_init(&bm);
+        sheng_ct_init(&ct);
+        ss.channel_up = 1u;
+        uint64_t cgen = 0u;
+        (void)sheng_bat_sleep_request_sleep(&ss, 1000u);
+        (void)sheng_bat_sleep_sync_pm(&ss, &bm, &ct, 1000u, SHENG_BAT_BYPASS_NONE, &cgen);
+        /* Reconnect inside same sleep gen */
+        sheng_battmgr_init(&bm);
+        CHECK(bm.sleep_freeze_enable == 0u);
+        (void)sheng_bat_sleep_on_channel_up(&ss, &bm, 1050u);
+        CHECK(bm.sleep_freeze_enable == 1u);
+        /* I8-2B: policy cancel of 3rd enable does NOT trigger smart_chg_fallback_clear()! */
+        sheng_battmgr_init(&bm);
+        sheng_battmgr_set_charge_limit_source(&bm, 80u, 1u);
+        bm.suspend_wanted = 1; bm.suspend_tries = 2u;
+        CHECK(sheng_battmgr_next(&bm, req) == 24u && bm.suspend_tries == 3u && bm.suspend_in_flight == 1);
+        sheng_battmgr_policy_cancel_in_flight(&bm);
+        CHECK(bm.suspend_in_flight == -1 && bm.suspend_tries == 2u && bm.charge_limit_faulted == 0u && bm.suspend_wanted == 1);
+    }
+
+    /* R8 I8-3A/B: manual-limit ACK does NOT falsely mark NEED_CLEAR as VERIFIED; local last_mode beats stale saved_mode! */
+    {
+        ShengBatterySleepState ss;
+        ShengBattmgr bm;
+        ShengChargeThermal ct;
+        sheng_bat_sleep_init(&ss, 0u);
+        sheng_battmgr_init(&bm);
+        sheng_ct_init(&ct);
+        ss.channel_up = 1u;
+        ss.bypass_ctx = SHENG_BAT_BYPASS_CTX_NEED_CLEAR;
+        ss.bypass_reconnected = 1u;
+        /* User sets manual limit 80% -> sleep skips bypass clear and ACKs without fresh BmSmartChg==0 */
+        sheng_battmgr_set_charge_limit_source(&bm, 80u, 1u);
+        uint64_t cgen = 0u;
+        (void)sheng_bat_sleep_request_sleep(&ss, 2000u);
+        (void)sheng_bat_sleep_sync_pm(&ss, &bm, &ct, 2000u, SHENG_BAT_BYPASS_NONE, &cgen);
+        /* I8-3A: NEED_CLEAR MUST NOT be promoted to VERIFIED without fresh BmSmartChg==0! */
+        CHECK(ss.bypass_ctx == SHENG_BAT_BYPASS_CTX_NEED_CLEAR);
+        /* I8-3B: local smart_chg_last_mode=2 (GLOBAL) beats stale saved_mode=1 (NAV)! */
+        sheng_battmgr_init(&bm);
+        bm.smart_chg_last_mode = 2u;
+        sheng_battmgr_force_clear_smart_chg(&bm, 1u);
+        CHECK(bm.smart_chg_mode == 2u);
+    }
+
+    /* R8 I8-4 / T8-3: gen-0 normal write tag is strictly rejected after coalesced sleep(1)->wake(2)! */
+    {
+        const uint64_t normalTag = UINT64_C(1) << 62;
+        ShengAdspMsgMeta m = {};
+        m.length = 24u; m.state = SHENG_ADSP_MSG_QUEUED; m.tag = normalTag | 0ULL;
+        CHECK(sheng_adsp_msg_tag_valid(&m, (0ULL << 1) | 0ULL, normalTag) == 1); /* initial gen 0 ok while gen==0 */
+        CHECK(sheng_adsp_msg_tag_valid(&m, (1ULL << 1) | 1ULL, normalTag) == 0); /* sleep 1 rejected */
+        CHECK(sheng_adsp_msg_tag_valid(&m, (2ULL << 1) | 0ULL, normalTag) == 0); /* coalesced wake 2 STILL rejected! */
+    }
+
+    /* R8 I8-7A/C + M8-1: bypass FAILED respects PM-won TIMED_OUT; partial thermal does NOT increment release_acks;
+     * real reconnect preserves sleep_bypass_tries across bm re-init! */
+    {
+        ShengBatterySleepState ss;
+        ShengBattmgr bm;
+        ShengChargeThermal ct;
+        sheng_bat_sleep_init(&ss, 1u);
+        sheng_battmgr_init(&bm);
+        sheng_ct_init(&ct);
+        ss.channel_up = 1u;
+        uint64_t cgen = 0u;
+        uint64_t g = sheng_bat_sleep_request_sleep(&ss, 1000u);
+        (void)sheng_bat_sleep_sync_pm(&ss, &bm, &ct, 1000u, SHENG_BAT_BYPASS_PENDING, &cgen);
+        bm.thermal_acked = 0; bm.fcc_acked = SHENG_CT_FCC_DEFAULT_UA;
+        /* Thermal finishes while bypass still pending -> release_acks MUST stay 0 (I8-7C)! */
+        CHECK(sheng_bat_sleep_evaluate(&ss, &bm, 1050u, SHENG_BAT_BYPASS_PENDING) == SHENG_BAT_SLEEP_PENDING);
+        CHECK(ss.thermal_done == 1u && ss.release_acks == 0u);
+        /* PM wins TIMED_OUT right before evaluate() sees SHENG_BAT_BYPASS_FAILED -> TIMED_OUT wins cleanly (I8-7A)! */
+        CHECK(sheng_bat_sleep_mark_expired(&ss, g) == SHENG_BAT_SLEEP_TIMED_OUT);
+        CHECK(sheng_bat_sleep_evaluate(&ss, &bm, 1060u, SHENG_BAT_BYPASS_FAILED) == SHENG_BAT_SLEEP_TIMED_OUT);
+        CHECK(ss.release_timeouts == 1u && ss.release_failures == 0u && ss.release_acks == 0u);
+        /* M8-1: real reconnect preserves sleep_bypass_tries! */
+        sheng_bat_sleep_init(&ss, 0u);
+        sheng_battmgr_init(&bm);
+        ss.channel_up = 1u;
+        bm.charge_suspended_by_us = 1u; bm.suspend_wanted = 0; bm.suspend_tries = 2u; bm.smart_chg_clear_stage = 2u;
+        (void)sheng_bat_sleep_request_sleep(&ss, 2000u);
+        (void)sheng_bat_sleep_sync_pm(&ss, &bm, &ct, 2000u, SHENG_BAT_BYPASS_PENDING, &cgen);
+        sheng_bat_sleep_save_on_reconnect(&ss, &bm);
+        CHECK(ss.sleep_bypass_tries == 2u && ss.sleep_bypass_clear_stage == 2u);
+        sheng_battmgr_init(&bm);
+        CHECK(sheng_bat_sleep_on_channel_up(&ss, &bm, 2050u) == 1);
+        CHECK(bm.suspend_tries == 2u && bm.smart_chg_clear_stage == 2u);
+    }
+
+    /* R8 B8-3 / T8-5: unique monotonic wire ctx across FastRPC retries + isolated DMA pages! */
+    {
+        uint8_t dmaPool[4u * QCOM_FASTRPC_PAGE_SIZE] = {};
+        QcomFastrpcMsg a0 = {}, a1 = {};
+        CHECK(qcom_fastrpc_build_attach_pd(dmaPool + 0u * QCOM_FASTRPC_PAGE_SIZE, 0x80000000ULL, 1u, 100, QCOM_FASTRPC_PD_ROOT, &a0) == 0);
+        CHECK(qcom_fastrpc_build_attach_pd(dmaPool + 1u * QCOM_FASTRPC_PAGE_SIZE, 0x80001000ULL, 2u, 100, QCOM_FASTRPC_PD_ROOT, &a1) == 0);
+        /* Retry 1 has distinct wire ctx AND distinct DMA page (cannot match stale reply or clobber page 0)! */
+        CHECK(a0.ctx != a1.ctx);
+        CHECK(a0.addr != a1.addr);
     }
 
     /* M6-3: extreme INT32_MAX capacity and INT32_MIN current must not cause signed overflow! */

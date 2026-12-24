@@ -60,6 +60,9 @@ static uint8_t dma[kBufferBytes];
 static int16_t playbackRing[kRingFrames*2],captureRing[kRingFrames];
 static struct {
     uint32_t token,handle,captureHandle,up,want,serving;
+    uint32_t statOutStarts,statOutStops,statInStarts,statInStops;
+    uint32_t channelGen,lastObservedGen;
+    uint64_t sessionEpoch;
     uintptr_t ampReset;
     uint64_t dspAddr;
     uint8_t *bufferVa;
