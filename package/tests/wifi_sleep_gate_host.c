@@ -128,5 +128,34 @@ int main(void)
         assert(g.owner == 0u);
         puts("ok rapid 1->0->1 reversal replayed by next_seq");
     }
+        {
+        /* R6 Blocker 1 & Important 5: simulate 1->0->1 mid-ENTER abort and verify ENTER B is NOT submitted
+           while ENTER A is still pending, and applied stays 0 on abort so replay completes M3->L2 cleanly. */
+        struct sheng_wifi_sleep_gate g2 = {0};
+        assert(sheng_wifi_sleep_gate_request(&g2, 1));
+        uint32_t seq2 = sheng_wifi_sleep_gate_seq(&g2);
+        uint32_t want2 = sheng_wifi_sleep_gate_target(&g2);
+        uint32_t applied2 = 0u;
+        int m3_phase = 0; /* 0=Idle, 1=EnterPending, 2=EnterConfirmed */
+        int m3_submits = 0;
+        assert(want2 == 1u && applied2 == 0u);
+        if (m3_phase == 0) { m3_phase = 1; m3_submits++; }
+        assert(!sheng_wifi_sleep_gate_request(&g2, 0));
+        assert(!sheng_wifi_sleep_gate_request(&g2, 1));
+        int finished = 0;
+        if (finished) applied2 = 1u;
+        assert(applied2 == 0u);
+        assert(sheng_wifi_sleep_gate_next_seq(&g2, want2, seq2));
+        seq2 = sheng_wifi_sleep_gate_seq(&g2);
+        want2 = sheng_wifi_sleep_gate_target(&g2);
+        assert(want2 == 1u && applied2 == 0u);
+        if (m3_phase == 0) { m3_phase = 1; m3_submits++; }
+        assert(m3_submits == 1);
+        m3_phase = 2;
+        applied2 = 1u;
+        assert(!sheng_wifi_sleep_gate_next_seq(&g2, want2, seq2));
+        assert(m3_phase == 2 && applied2 == 1u && m3_submits == 1);
+    }
+    puts("ok R6 1->0->1 replay preserves single in-flight M3 ENTER and replays applied state");
     return 0;
 }

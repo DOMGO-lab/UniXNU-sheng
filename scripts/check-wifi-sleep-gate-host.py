@@ -32,7 +32,7 @@ for marker in ('ShengWifiSleepGate.h', 'sheng_wifi_sleep_gate_request(&gSleepGat
     if marker not in net:
         fail(f'WifiNet.cpp missing {marker!r}')
 leave = net[net.rindex('void sleep_radio_leave() {'):net.rindex('void sleep_radio_request(')]
-for marker in ('clear_suppression_gen(gSleepSuppressedGen)', 'post_event(kEvPowerChanged, nullptr, 0);', 'post_link(false);',
+for marker in ('clear_suppression_gen(gSleepSuppressedGen)', 'post_event(kEvPowerChanged, nullptr, 0);', 'schedule_link_state_fresh(false, false, false, 0);',
                'applying deferred user power-on after wake'):
     if marker not in leave:
         fail(f'the wake must clear the disconnect suppression and post the state again: missing {marker!r}')
@@ -86,7 +86,7 @@ if not (scan.index('power_lock();') < scan.index('nw_wifi_scan_frequencies(') < 
     fail('kScanReq must re-validate state and submit nw_wifi_scan_frequencies() under power_lock()')
 if 'gAssocEpoch' not in net:
     fail('WifiNet.cpp must order disconnect/connect link notifications with gAssocEpoch')
-if 'gM3ExitUncertain' not in net or 'state < 0 && !abortedByWake' not in enter:
+if 'ShengM3ExitUncertain' not in net or 'gM3Phase == ShengM3Idle' not in enter:
     fail('sleep_radio_enter must guard uncertain M3 exits and never downgrade gSleepLink on NW_M3_AWAKE')
 if 'schedule_link_state(' not in net or 'drain_link_notifications()' not in net:
     fail('WifiNet.cpp must serialize non-blocking link notifications via schedule_link_state/drain_link_notifications')
