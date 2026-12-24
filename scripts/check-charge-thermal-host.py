@@ -22,6 +22,8 @@ REQUIRED_BATTERY_TOKENS = (
     'charge-thermal',
     'chargeThermalTimer',
     'kIOMessageSystemWillSleep',
+    'kIOMessageSystemWillNotSleep',
+    'sheng_battmgr_thermal_write_pending',
 )
 
 battery_src = (PACKAGE / 'ShengBattery.cpp').read_text()

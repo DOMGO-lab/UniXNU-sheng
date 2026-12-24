@@ -149,6 +149,8 @@ void sheng_battmgr_set_thermal_level(ShengBattmgr *b, int level);
 void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua);
 /* Non-zero while any request (read or write) is awaiting an ADSP reply. */
 int sheng_battmgr_busy(const ShengBattmgr *b);
+/* Non-zero while a thermal-level or FCC write is queued (with retries left) or in flight. Safe to poll across threads. */
+int sheng_battmgr_thermal_write_pending(const ShengBattmgr *b);
 /* The notification enable request (sent once the channel is up). */
 uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES]);
 /* Starts a refresh cycle (no effect while one runs: it is remembered and runs after). slow: also the fields that hardly change. */

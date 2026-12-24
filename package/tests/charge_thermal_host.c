@@ -461,6 +461,95 @@ static void test_thermal_bypass_v2(void) {
     CHECK(st.active == 0u && st.hot_pending == 0u);
 }
 
+static void test_sleep_release_and_quiesce_pending(void) {
+    ShengBattmgr b;
+    uint8_t req[SHENG_BATTMGR_REQUEST_BYTES];
+    uint8_t resp[24];
+    sheng_battmgr_init(&b);
+
+    /* Freshly initialized: no thermal/FCC writes pending. */
+    CHECK(sheng_battmgr_thermal_write_pending(&b) == 0);
+
+    /* Simulate active throttling before sleep: level 10, FCC 1000 mA. */
+    sheng_battmgr_set_thermal_level(&b, 10);
+    sheng_battmgr_set_fcc_ua(&b, 1000000u);
+    CHECK(sheng_battmgr_thermal_write_pending(&b) == 1);
+
+    /* Drain and ACK both throttled writes. */
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 16) == SHENG_BATTMGR_PROP_THERMAL_LEVEL && le32_u(req + 20) == 10u);
+    CHECK(sheng_battmgr_thermal_write_pending(&b) == 1);
+    put32_u(resp, SHENG_BATTMGR_OWNER);
+    put32_u(resp + 4, SHENG_BATTMGR_TYPE_REQUEST);
+    put32_u(resp + 8, SHENG_BATTMGR_OP_BATTERY_SET);
+    put32_u(resp + 12, SHENG_BATTMGR_PROP_THERMAL_LEVEL);
+    put32_u(resp + 16, 10u);
+    put32_u(resp + 20, 0u);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(sheng_battmgr_thermal_write_pending(&b) == 1); /* FCC still queued */
+
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT && le32_u(req + 20) == 1000000u);
+    CHECK(sheng_battmgr_thermal_write_pending(&b) == 1);
+    put32_u(resp + 12, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+    put32_u(resp + 16, 1000000u);
+    put32_u(resp + 20, 0u);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(sheng_battmgr_thermal_write_pending(&b) == 0);
+
+    /* Entering sleep: release throttling to level=0, FCC=22 A and verify quiesce stays pending until both ACK. */
+    sheng_battmgr_set_thermal_level(&b, 0);
+    sheng_battmgr_set_fcc_ua(&b, SHENG_CT_FCC_DEFAULT_UA);
+    CHECK(sheng_battmgr_thermal_write_pending(&b) == 1);
+
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 16) == SHENG_BATTMGR_PROP_THERMAL_LEVEL && le32_u(req + 20) == 0u);
+    CHECK(sheng_battmgr_thermal_write_pending(&b) == 1);
+    put32_u(resp + 12, SHENG_BATTMGR_PROP_THERMAL_LEVEL);
+    put32_u(resp + 16, 0u);
+    put32_u(resp + 20, 0u);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(sheng_battmgr_thermal_write_pending(&b) == 1);
+
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT && le32_u(req + 20) == SHENG_CT_FCC_DEFAULT_UA);
+    CHECK(sheng_battmgr_thermal_write_pending(&b) == 1);
+    put32_u(resp + 12, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+    put32_u(resp + 16, SHENG_CT_FCC_DEFAULT_UA);
+    put32_u(resp + 20, 0u);
+    CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
+    CHECK(sheng_battmgr_thermal_write_pending(&b) == 0);
+
+    /* Already at (0, 22 A) and ACKed: re-issuing sleep release is a no-op and does not stall quiesce. */
+    sheng_battmgr_set_thermal_level(&b, 0);
+    sheng_battmgr_set_fcc_ua(&b, SHENG_CT_FCC_DEFAULT_UA);
+    CHECK(sheng_battmgr_thermal_write_pending(&b) == 0);
+    CHECK(sheng_battmgr_next(&b, req) == 0u);
+
+    /* Timeout exhaustion stops quiesce from stalling indefinitely. */
+    sheng_battmgr_set_thermal_level(&b, 5);
+    CHECK(sheng_battmgr_thermal_write_pending(&b) == 1);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(sheng_battmgr_next(&b, req) == 24u);
+        CHECK(sheng_battmgr_thermal_write_pending(&b) == 1);
+        sheng_battmgr_timeout(&b);
+    }
+    CHECK(sheng_battmgr_thermal_write_pending(&b) == 0);
+
+    /* Resetting ShengChargeThermal on sleep ensures waking while still hot re-emits write_due. */
+    ShengChargeThermal ct;
+    ShengCtInput in = {};
+    ShengCtOutput out = {};
+    sheng_ct_init(&ct);
+    in.external = 1u;
+    in.panel_off = 0u;
+    in.dt_ms = SHENG_CT_POLL_MS;
+    in.max_level = 15u;
+    in.battery_mc = 43000;
+    in.usb_mc = SHENG_CT_TEMP_NONE;
+    sheng_ct_step(&ct, &in, &out);
+    CHECK(out.write_due == 1u && out.thermal_level > 0u);
+    sheng_ct_init(&ct);
+    sheng_ct_step(&ct, &in, &out);
+    CHECK(out.write_due == 1u && out.thermal_level > 0u);
+}
+
 int main(void) {
     test_adc5_find_and_scale();
     test_virtual_sensor_and_glitch_filter();
@@ -468,6 +557,7 @@ int main(void) {
     test_sic_bat_pid_all_profiles_and_jeita();
     test_battmgr_op_battery_set();
     test_thermal_bypass_v2();
+    test_sleep_release_and_quiesce_pending();
     printf("PASS %u charge-thermal checks\n", g_checks);
     return 0;
 }

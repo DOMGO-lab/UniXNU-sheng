@@ -179,7 +179,8 @@ class ShengBattery : public IOPMPowerSource {
         if (message == kIOMessageSystemWillSleep) {
             __atomic_store_n(&self->sleepPending, 1u, __ATOMIC_RELEASE);
             self->inbox->interruptOccurred(nullptr, nullptr, 0);
-        } else if (message == kIOMessageSystemHasPoweredOn) {
+        } else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) {
+            __atomic_store_n(&self->sleepPending, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&self->wakePending, 1u, __ATOMIC_RELEASE);
             self->inbox->interruptOccurred(nullptr, nullptr, 0);
         }
@@ -907,6 +908,16 @@ class ShengBattery : public IOPMPowerSource {
         if (__atomic_exchange_n(&self->sleepPending, 0u, __ATOMIC_ACQ_REL)) {
             self->systemSleeping = true;
             self->updateChargeThermalTimer(false);
+            self->lastCtMs = 0;
+            sheng_ct_init(&self->chargeThermal);
+            if (self->wasUp && self->chargeThermalEnabled) {
+                sheng_battmgr_set_thermal_level(&self->bm, 0);
+                sheng_battmgr_set_fcc_ua(&self->bm, SHENG_CT_FCC_DEFAULT_UA);
+                self->lastCtLevel = 0;
+                self->lastCtFccMa = SHENG_CT_FCC_DEFAULT_UA / 1000u;
+                self->recordChargeThermalStats();
+                self->pump();
+            }
         }
         if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {
             self->systemSleeping = false;
@@ -1068,7 +1079,12 @@ public:
         return true;
     }
     bool hasPendingThermalClear() const {
-        if (!__atomic_load_n(&wasUp, __ATOMIC_ACQUIRE) || sheng_power_read_charge_limit() != 0u) return false;
+        if (!__atomic_load_n(&wasUp, __ATOMIC_ACQUIRE)) return false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (__atomic_load_n(&sleepPending, __ATOMIC_ACQUIRE) != 0u) return true;
+#endif
+        if (chargeThermalEnabled && sheng_battmgr_thermal_write_pending(&bm)) return true;
+        if (sheng_power_read_charge_limit() != 0u) return false;
         return __atomic_load_n(&thermalBypassState.active, __ATOMIC_ACQUIRE) != 0u ||
                __atomic_load_n(&bm.charge_suspended_by_us, __ATOMIC_ACQUIRE) != 0u ||
                __atomic_load_n(&bm.suspend_wanted, __ATOMIC_ACQUIRE) == 0 ||

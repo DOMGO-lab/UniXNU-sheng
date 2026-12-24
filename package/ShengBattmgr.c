@@ -177,6 +177,22 @@ int sheng_battmgr_busy(const ShengBattmgr *b)
            b->suspend_in_flight >= 0 || b->thermal_in_flight >= 0 || b->fcc_in_flight != 0u;
 }
 
+int sheng_battmgr_thermal_write_pending(const ShengBattmgr *b)
+{
+    if (!b) return 0;
+    const int8_t tif = __atomic_load_n(&b->thermal_in_flight, __ATOMIC_ACQUIRE);
+    const int8_t tw = __atomic_load_n(&b->thermal_wanted, __ATOMIC_ACQUIRE);
+    const int8_t ta = __atomic_load_n(&b->thermal_acked, __ATOMIC_ACQUIRE);
+    const uint8_t tt = __atomic_load_n(&b->thermal_tries, __ATOMIC_ACQUIRE);
+    if (tif >= 0 || (tw >= 0 && tw != ta && tt < 3u)) return 1;
+    const uint32_t fif = __atomic_load_n(&b->fcc_in_flight, __ATOMIC_ACQUIRE);
+    const uint32_t fw = __atomic_load_n(&b->fcc_wanted, __ATOMIC_ACQUIRE);
+    const uint32_t fa = __atomic_load_n(&b->fcc_acked, __ATOMIC_ACQUIRE);
+    const uint8_t ft = __atomic_load_n(&b->fcc_tries, __ATOMIC_ACQUIRE);
+    if (fif != 0u || (fw != 0u && fw != fa && ft < 3u)) return 1;
+    return 0;
+}
+
 uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES])
 {
     header(out, SHENG_BATTMGR_OP_REQUEST_NOTIFICATION);
