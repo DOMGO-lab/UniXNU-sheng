@@ -52,7 +52,7 @@ static void rx_advance(QcomGlinkFifo *f, uint32_t count)
 }
 
 /* Writes header and payload as one message (padded to 8 bytes); the caller checked the room. */
-static void tx_write(QcomGlink *g, const uint8_t *header, uint32_t header_length, const uint8_t *data, uint32_t data_length)
+static int tx_write(QcomGlink *g, const uint8_t *header, uint32_t header_length, const uint8_t *data, uint32_t data_length)
 {
     QcomGlinkFifo *f = &g->tx;
     uint32_t head = *f->head;
@@ -61,16 +61,18 @@ static void tx_write(QcomGlink *g, const uint8_t *header, uint32_t header_length
     head = align8(head);
     if (head >= f->length) head -= f->length;
     barrier();
+    if (header[0] == QCOM_GLINK_TX_DATA && g->allow_publish && !g->allow_publish(g->publish_context))
+        return QcomGlinkNotOpen;
     *f->head = head;
     g->tx_messages++;
     g->kick_pending = 1;
+    return QcomGlinkOk;
 }
 
 static int tx(QcomGlink *g, const uint8_t *header, uint32_t header_length, const uint8_t *data, uint32_t data_length)
 {
     if (align8(header_length + data_length) > qcom_glink_tx_avail(&g->tx)) return QcomGlinkAgain;
-    tx_write(g, header, header_length, data, data_length);
-    return QcomGlinkOk;
+    return tx_write(g, header, header_length, data, data_length);
 }
 
 static int command(QcomGlink *g, uint16_t cmd, uint16_t param1, uint32_t param2)
@@ -170,6 +172,17 @@ static void reset_channel(QcomGlinkChannel *c)
     for (unsigned i = 0; i < QCOM_GLINK_MAX_REMOTE_INTENTS; ++i) c->remote[i].valid = 0;
 }
 
+int qcom_glink_reopen(QcomGlink *g, QcomGlinkChannel *c)
+{
+    if (!c || !c->up || g->broken || !g->next_lcid) return QcomGlinkNotOpen;
+    if (command(g, QCOM_GLINK_CLOSE, c->lcid, 0)) return QcomGlinkAgain;
+    c->closing = 1;
+    c->peer_closed = 0;
+    c->up = 0;
+    if (c->client.state) c->client.state(c->context, c, 0);
+    return QcomGlinkOk;
+}
+
 /* Channel bring-up and our intents: whatever is due and fits in the FIFO now. */
 static void progress(QcomGlink *g)
 {
@@ -181,6 +194,12 @@ static void progress(QcomGlink *g)
     for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) {
         QcomGlinkChannel *c = &g->channel[i];
         if (!c->used) continue;
+        if (c->closing) {
+            if (c->closing != 2 || !c->peer_closed || !g->next_lcid) continue;
+            c->closing = c->peer_closed = 0;
+            c->lcid = g->next_lcid++;
+            c->open_sent = 0;
+        }
         if (c->open_sent == 0 || (c->open_sent == 2 && c->remote_open)) {
             if (send_open(g, c)) return;
         }
@@ -219,7 +238,7 @@ static int handle_data(QcomGlink *g, uint16_t cmd, uint32_t rcid, uint32_t liid,
             if (!left) {
                 c->local[index].busy = 1;
                 g->rx_data++;
-                if (c->client.receive) c->client.receive(c->context, c, c->storage + (size_t)index * c->intent_size, fill);
+                if (!c->closing && c->client.receive) c->client.receive(c->context, c, c->storage + (size_t)index * c->intent_size, fill);
                 c->local[index].busy = 0;
                 fill = 0;
                 /* The intent is ours again once the remote knows it is done; with reuse it stays advertised. */
@@ -302,7 +321,10 @@ static int receive_one(QcomGlink *g)
             note_unknown(g, name);
         } else {
             if (c->remote_open && c->up && c->client.state) c->client.state(c->context, c, 0);
-            if (c->remote_open) reset_channel(c);
+            if (c->remote_open) {
+                if (c->closing) c->peer_closed = 1; /* peer replaced the old endpoint */
+                reset_channel(c);
+            }
             if (command(g, QCOM_GLINK_OPEN_ACK, param1, 0)) return 0;
             c->rcid = param1;
             c->remote_open = 1;
@@ -318,12 +340,14 @@ static int receive_one(QcomGlink *g)
         if (command(g, QCOM_GLINK_CLOSE_ACK, param1, 0)) return 0;
         if ((c = by_rcid(g, param1))) {
             const int was = c->up;
-            if (c->open_sent == 1 && command(g, QCOM_GLINK_CLOSE, c->lcid, 0)) return 0;
+            if (c->closing) c->peer_closed = 1;
+            if (!c->closing && c->open_sent == 1 && command(g, QCOM_GLINK_CLOSE, c->lcid, 0)) return 0;
             reset_channel(c);
             if (was && c->client.state) c->client.state(c->context, c, 0);
         }
         break;
     case QCOM_GLINK_CLOSE_ACK:
+        if ((c = by_lcid(g, param1)) && c->closing) c->closing = 2;
         break;
     case QCOM_GLINK_INTENT: {
         if (param2 > (g->rx.length - 8) / 8) return QcomGlinkCorrupt;
@@ -436,7 +460,9 @@ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_
     put32(h + 4, c->remote[best].id);
     put32(h + 8, length);
     put32(h + 12, 0);
-    if (tx(g, h, 16, (const uint8_t *)data, length)) {
+    const int rc = tx(g, h, 16, (const uint8_t *)data, length);
+    if (rc != QcomGlinkOk && rc != QcomGlinkAgain) return rc;
+    if (rc == QcomGlinkAgain) {
         /* Ask the remote to ring us once it has read, so the owner retries then. */
         const uint32_t head = *g->tx.head, tail = *g->tx.tail;
         if (!g->notify_sent && head < g->tx.length && tail < g->tx.length) {

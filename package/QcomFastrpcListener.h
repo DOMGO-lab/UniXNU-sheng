@@ -76,7 +76,6 @@ typedef struct {
     FlisListDirCb   list_dir_cb;
     FlisLogCb       log_cb;
     void           *cb_ctx;
-    uint32_t        seq;
     uint32_t        calls;
     uint32_t        out0_off;
     FlisFile        files[FLIS_MAX_FILES];
@@ -95,7 +94,6 @@ static inline void qcom_flis_init(QcomFastrpcListener *l,
     l->list_dir_cb = dcb;
     l->log_cb      = lcb;
     l->cb_ctx      = ctx;
-    l->seq         = 10u;
 }
 
 static inline void qcom_flis_set_write_cb(QcomFastrpcListener *l, FlisWriteFileCb wcb)
@@ -146,11 +144,11 @@ static inline void qcom_flis_w64(uint8_t *p, uint64_t v)
 
 static inline int qcom_flis_build_next2(
     QcomFastrpcListener *l, uint8_t *heap_va, uint64_t heap_pa,
-    int32_t client_id, uint32_t pd,
+    int32_t client_id, uint32_t pd, uint32_t seq,
     uint32_t prev_ctx, int32_t prev_res, uint32_t prev_len,
     QcomFastrpcMsg *out_msg)
 {
-    if (!l || !heap_va || !heap_pa || prev_len > FLIS_PREV_CAP || !out_msg) return -1;
+    if (!seq || !l || !heap_va || !heap_pa || prev_len > FLIS_PREV_CAP || !out_msg) return -1;
     uint8_t *meta = heap_va + FLIS_META_OFF;
     for (uint32_t i = 0; i < QCOM_FASTRPC_PAGE_SIZE; ++i) meta[i] = 0;
 
@@ -189,11 +187,10 @@ static inline int qcom_flis_build_next2(
     prim_in[3] = FLIS_IN_CAP;
 
     l->out0_off = off2;
-    l->seq++;
 
     out_msg->client_id = client_id;
     out_msg->tid       = client_id;
-    out_msg->ctx       = ((uint64_t)l->seq << 16) | (uint64_t)(pd & 0x3u);
+    out_msg->ctx       = ((uint64_t)seq << 16) | (uint64_t)(pd & 0x3u);
     out_msg->handle    = 3u; /* built-in adsp_listener handle */
     out_msg->sc        = QCOM_FASTRPC_SCALARS(4u, 2u, 2u); /* mid=4 next2 */
     out_msg->addr      = iova_meta;

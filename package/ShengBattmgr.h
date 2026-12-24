@@ -109,7 +109,7 @@ typedef struct {
     uint32_t fcc_sets;
     int32_t fcc_result;
     uint8_t temp_get_late;
-    /* B7-2 / I7-2 / I7-4: strict late-GET debt + bounded 2-strike lost-reply resync across all 4 props. */
+    /* Unresolved GETs survive until a reply drains them or GLINK replaces the endpoint. */
     uint8_t smart_chg_get_late;
     uint8_t thermal_get_drain_hit, fcc_get_drain_hit, temp_get_drain_hit, smart_chg_get_drain_hit;
     uint8_t thermal_get_lost_strikes, fcc_get_lost_strikes, temp_get_lost_strikes, smart_chg_get_lost_strikes;
@@ -122,7 +122,9 @@ typedef struct {
     uint8_t sleep_freeze_enable;
     uint8_t smart_chg_last_mode;
     /* I6-1: versioned BmSmartChg readback so stale pre-enable zeros never satisfy clear verification. */
-    uint32_t smart_chg_ver, smart_chg_get_ver;
+    uint32_t smart_chg_ver, smart_chg_get_ver, suspend_in_flight_ver;
+    uint8_t smart_chg_confirmed_mode, smart_chg_unknown, smart_chg_clear_verified;
+    uint8_t smart_verify_in_flight, smart_verify_retries, thermal_verify_retries, fcc_verify_retries;
 } ShengBattmgr;
 
 /* What a power source shows. Temperatures are hundredths of a degree Celsius, as the firmware reports them. The charge comes from the
@@ -159,6 +161,9 @@ enum {BmAcDebounceStable = 0, BmAcDebouncePending = 1};
 enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4};
 
 void sheng_battmgr_init(ShengBattmgr *b);
+void sheng_battmgr_submitted(ShengBattmgr *b);
+int sheng_battmgr_clear_verified(const ShengBattmgr *b);
+void sheng_battmgr_reconnect(ShengBattmgr *b);
 /* Queue the latest cover state. Calls are serialized by the battery work loop. */
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
 /* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */

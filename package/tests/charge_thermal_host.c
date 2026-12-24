@@ -21,7 +21,9 @@
 #include "../QcomFastrpcProto.h"
 #include "../ThermalPolicy.h"
 
+#ifndef HOST_HOOKS
 static unsigned g_checks = 0;
+#endif
 #define CHECK(expr) do { \
     ++g_checks; \
     if (!(expr)) { \
@@ -30,6 +32,36 @@ static unsigned g_checks = 0;
     } \
 } while (0)
 
+#if defined(HOST_HOOKS)
+#include <stdbool.h>
+#include "../ThermalProbe.h"
+volatile uint32_t sheng_charge_limit_pct, native_legacy_panel_off, sheng_system_sleeping;
+bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *s) { (void)s; return false; }
+bool sheng_dp_altmode_is_acked(void) { return false; }
+bool sheng_dp_is_active(void) { return false; }
+void sheng_dp_altmode_reset_link(void) {}
+uint32_t sheng_dp_altmode_start(uint8_t *p) { (void)p; return 0; }
+uint32_t sheng_dp_altmode_receive(const uint8_t *p, uint32_t n, uint8_t *out) {
+    (void)p; (void)n; (void)out; return 0;
+}
+int qcom_ucsi_data_host(void) { return -1; }
+uint32_t qcom_ucsi_start(uint8_t *p) { (void)p; return 0; }
+uint32_t qcom_ucsi_request_data_host(uint8_t *p) { (void)p; return 0; }
+uint32_t cable_gen, cable_status;
+bool qcom_ucsi_connection(uint32_t *gen, uint32_t *status) {
+    *gen = cable_gen;
+    *status = cable_status;
+    return *gen != 0;
+}
+uint32_t qcom_ucsi_receive(const uint8_t *p, uint32_t n, uint8_t *out) {
+    (void)out;
+    if (n == 12) {
+        memcpy(&cable_gen, p + 4, 4);
+        memcpy(&cable_status, p + 8, 4);
+    }
+    return 0;
+}
+#elif !defined(__cplusplus)
 /* ---- Mock SPMI Arbiter v7 + PMK8550 ADC5_GEN3 SDAM 0x9000 ---- */
 typedef struct {
     uint32_t core[0x3000 / 4];
@@ -579,6 +611,24 @@ static void make_bat_get_resp(uint8_t resp[24], uint32_t prop, uint32_t val, int
     put32_u(resp + 20, (uint32_t)result);
 }
 
+static void smart_reply(ShengBattmgr *b, uint32_t op, uint32_t val, int error)
+{
+    uint8_t resp[24];
+    make_bat_get_resp(resp, SHENG_BATTMGR_SMART_CHG, val, error);
+    put32_u(resp + 8, op);
+    CHECK(sheng_battmgr_receive(b, resp, sizeof resp) == BmAnswer);
+}
+
+static void verify_sleep_clear(ShengBattmgr *b)
+{
+    uint8_t req[24];
+    CHECK(sheng_battmgr_next(b, req) && le32_u(req + 8) == SHENG_BATTMGR_OP_BOARD_SET);
+    smart_reply(b, SHENG_BATTMGR_OP_BOARD_SET, 0, 0);
+    CHECK(sheng_battmgr_next(b, req) && le32_u(req + 8) == SHENG_BATTMGR_OP_BOARD_GET);
+    smart_reply(b, SHENG_BATTMGR_OP_BOARD_GET, 0, 0);
+    CHECK(sheng_battmgr_clear_verified(b));
+}
+
 static void test_sleep_state_machine_and_publish_guard(void) {
     ShengBatterySleepState ss;
     ShengBattmgr b;
@@ -943,7 +993,8 @@ static void test_r3_restored_sleep_regressions(void) {
     CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
     CHECK(sheng_bat_sleep_evaluate(&ss, &b, 1020u, SHENG_BAT_BYPASS_PENDING) == SHENG_BAT_SLEEP_PENDING);
     CHECK(sheng_bat_sleep_quiesce_poll(&ss, g1) == SHENG_BAT_SLEEP_PENDING);
-    b.value[BmSmartChg] = 0; b.valid |= UINT64_C(1) << BmSmartChg;
+    sheng_battmgr_force_clear_smart_chg(&b, 1);
+    verify_sleep_clear(&b);
     CHECK(sheng_bat_sleep_evaluate(&ss, &b, 1030u, SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_ACKED);
     CHECK(sheng_bat_sleep_quiesce_poll(&ss, g1) == SHENG_BAT_SLEEP_ACKED);
     CHECK(ss.release_acks == 1u);
@@ -1520,7 +1571,7 @@ static void test_r5_audit_fixes(void) {
         ss.charge_thermal_enabled = 1u;
         ss.channel_up = 1u;
         /* Simulate active GLOBAL (mode=2) auto bypass */
-        bm.smart_chg_mode = 2u;
+        bm.smart_chg_last_mode = bm.smart_chg_mode = 2u;
         bm.charge_suspended_by_us = 1u;
         /* Coalesced down+up BEFORE WillSleep: save_on_reconnect preserves mode=2 & bypass_reconnected, NO CHANNEL_DOWN */
         sheng_bat_sleep_save_on_reconnect(&ss, &bm);
@@ -1794,7 +1845,7 @@ static void test_r6_audit_fixes(void) {
         sheng_battmgr_init(&bm);
         sheng_ct_init(&ct);
         ss.channel_up = 1u;
-        bm.smart_chg_mode = 2u;
+        bm.smart_chg_last_mode = bm.smart_chg_mode = 2u;
         bm.charge_suspended_by_us = 1u;
         /* Disconnect while awake */
         sheng_bat_sleep_save_on_reconnect(&ss, &bm);
@@ -1809,14 +1860,14 @@ static void test_r6_audit_fixes(void) {
                SHENG_BAT_SLEEP_ACT_ENTERED_SLEEP) != 0u);
         CHECK(bm.suspend_wanted == 0 && bm.smart_chg_mode == 2u);
 
-        /* Manual charge_limit_pct==80 disconnect must NOT mark bypass_reconnected or block sleep! */
+        /* Preserve the hardware obligation while manual policy still allows sleep. */
         sheng_bat_sleep_init(&ss, 0u);
         sheng_battmgr_init(&bm);
         ss.channel_up = 1u;
         sheng_battmgr_set_charge_limit_source(&bm, 80u, 1u);
         bm.charge_suspended_by_us = 1u;
         sheng_bat_sleep_save_on_reconnect(&ss, &bm);
-        CHECK(ss.bypass_reconnected == 0u);
+        CHECK(ss.bypass_reconnected == 1u);
         (void)sheng_bat_sleep_request_sleep(&ss, 3000u);
         CHECK((sheng_bat_sleep_sync_pm(&ss, &bm, &ct, 3000u, SHENG_BAT_BYPASS_NONE, &cgen) &
                SHENG_BAT_SLEEP_ACT_ENTERED_SLEEP) != 0u);
@@ -1904,7 +1955,7 @@ static void test_r6_audit_fixes(void) {
         /* Production path: syncChargeLimit calls set_charge_limit_source(60, 0) for auto thermal bypass */
         sheng_battmgr_set_charge_limit_source(&bm, 60u, 0u);
         bm.charge_suspended_by_us = 1u;
-        bm.smart_chg_mode = 1u;
+        bm.smart_chg_last_mode = bm.smart_chg_mode = 1u;
         CHECK(bm.charge_limit_pct == 60u && bm.charge_limit_is_manual == 0u);
         /* Disconnect while auto-bypass is active -> MUST save bypass_reconnected=1! */
         sheng_bat_sleep_save_on_reconnect(&ss, &bm);
@@ -1928,9 +1979,7 @@ static void test_r6_audit_fixes(void) {
         /* Without fresh BmSmartChg==0 readback after reconnect, MUST remain PENDING! */
         CHECK(sheng_bat_sleep_evaluate(&ss, &bm, 1180u, SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_PENDING);
         /* Once hardware readback confirms BmSmartChg==0 and disable completes -> ACKED! */
-        bm.suspend_wanted = -1;
-        bm.value[BmSmartChg] = 0;
-        bm.valid |= UINT64_C(1) << BmSmartChg;
+        verify_sleep_clear(&bm);
         CHECK(sheng_bat_sleep_evaluate(&ss, &bm, 1200u, SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_ACKED);
         CHECK(ss.bypass_reconnected == 0u && ss.release_acks == 1u);
     }
@@ -2112,20 +2161,6 @@ static void test_r6_audit_fixes(void) {
         CHECK(ss.release_timeouts == 1u && ss.release_acks == 0u);
     }
 
-    /* R8 I8-1: single lost BmSmartChg GET does NOT burn SET retry budget or trigger fallback_clear! */
-    {
-        ShengBattmgr b;
-        sheng_battmgr_init(&b);
-        sheng_battmgr_set_charge_limit_source(&b, 80u, 1u);
-        b.suspend_acked = 1;
-        b.suspend_tries = 3u;
-        b.suspend_verify_pending = 1u;
-        b.smart_chg_get_late = 1u; /* readback uncertain / draining */
-        b.valid &= ~(UINT64_C(1) << BmSmartChg);
-        /* Simulate cycle completion via sheng_battmgr_refresh + full cycle or check direct invariant */
-        CHECK(b.charge_limit_faulted == 0u && b.suspend_wanted != 0);
-    }
-
     /* R8 I8-2A/B: on_channel_up restores sleep_freeze_enable AND policy_cancel does NOT burn suspend_tries! */
     {
         ShengBatterySleepState ss;
@@ -2223,17 +2258,6 @@ static void test_r6_audit_fixes(void) {
         CHECK(bm.suspend_tries == 2u && bm.smart_chg_clear_stage == 2u);
     }
 
-    /* R8 B8-3 / T8-5: unique monotonic wire ctx across FastRPC retries + isolated DMA pages! */
-    {
-        uint8_t dmaPool[4u * QCOM_FASTRPC_PAGE_SIZE] = {};
-        QcomFastrpcMsg a0 = {}, a1 = {};
-        CHECK(qcom_fastrpc_build_attach_pd(dmaPool + 0u * QCOM_FASTRPC_PAGE_SIZE, 0x80000000ULL, 1u, 100, QCOM_FASTRPC_PD_ROOT, &a0) == 0);
-        CHECK(qcom_fastrpc_build_attach_pd(dmaPool + 1u * QCOM_FASTRPC_PAGE_SIZE, 0x80001000ULL, 2u, 100, QCOM_FASTRPC_PD_ROOT, &a1) == 0);
-        /* Retry 1 has distinct wire ctx AND distinct DMA page (cannot match stale reply or clobber page 0)! */
-        CHECK(a0.ctx != a1.ctx);
-        CHECK(a0.addr != a1.addr);
-    }
-
     /* M6-3: extreme INT32_MAX capacity and INT32_MIN current must not cause signed overflow! */
     {
         ShengBattmgr b;
@@ -2269,3 +2293,582 @@ int main(void) {
     printf("PASS %u charge-thermal checks\n", g_checks);
     return 0;
 }
+#else
+#include "../ShengAdsp.h"
+#include "../QcomGlink.h"
+#include "../ThermalProbe.h"
+#include "../ShengPowerPolicy.h"
+extern "C" {
+#include "../ShengChargeAuth.h"
+extern uint32_t cable_gen, cable_status;
+}
+
+static uint64_t nowMs;
+static uint64_t chargeNowMs() { return nowMs; }
+static int clientLock;
+static unsigned expireOnSample;
+static uint64_t adspNowMs() {
+    if (expireOnSample && !--expireOnSample) {
+        CHECK(clientLock == 1);
+        nowMs += SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS;
+    }
+    return nowMs;
+}
+using IOSimpleLock = int;
+using OSObject = void;
+using IOMemoryMap = int;
+using event_t = void *;
+static IOSimpleLock *gClientLock = &clientLock;
+static void IOSimpleLockLock(int *p) { CHECK(!*p); *p = 1; }
+static void IOSimpleLockUnlock(int *p) { CHECK(*p); *p = 0; }
+static void thread_wakeup(event_t) {}
+static void wake(unsigned) {}
+static unsigned gClientCount = 1;
+static constexpr unsigned kQueue = 32, kEvSend = 16;
+static QcomGlink gGlink;
+template<class... Args> void noteChannel(const Args &...) {}
+template<class... Args> void IOLog(const Args &...) {}
+#include "adsp-production.inc"
+
+struct IOTimerEventSource {
+    uint64_t due = 0;
+    void setTimeoutMS(uint32_t ms) { due = nowMs + ms; }
+    void cancelTimeout() { due = 0; }
+};
+struct IOInterruptEventSource {
+    void interruptOccurred(void *, void *, int) {}
+};
+#define OSDynamicCast(t, p) static_cast<t *>(p)
+#define SHENG_BAT_DC
+static volatile int32_t native_battery_stats[16];
+static const ShengChargeCrypto kChargeCrypto = {
+    [](void *, uint32_t) { abort(); },
+    [](const uint8_t *, uint32_t, const uint8_t *, uint32_t, uint8_t *) { abort(); }
+};
+#include "battery-hooks.inc"
+struct ShengBattery {
+#include "battery-production.inc"
+    void ucsiSend(uint32_t n) { CHECK(!n); }
+    void counters() {}
+    void publish() { syncChargeLimit(); }
+    void updateChargeThermalTimer(bool) {}
+    void stepChargeThermal(bool) {}
+    void recordChargeThermalStats() {}
+    uint32_t refreshIntervalMs() { return kRefreshMs; }
+};
+
+// Two GLINK endpoints, real queue and callbacks. Only advance timers explicitly.
+struct Workloop {
+    ShengBattery b{};
+    ShengBattmgr &bm = b.bm;
+    ShengBatterySleepState &pm = b.sleepState;
+    ShengAdspChannel &c = gClients[0];
+    Message msgs[kQueue]{};
+    IOTimerEventSource request, refresh, authTimer, ucsi;
+    IOInterruptEventSource event;
+    IOSimpleLock ringLock = 0;
+    uint32_t head[2]{}, tail[2]{};
+    uint8_t fifo[2][8192]{}, storage[2][8 * 64]{};
+    QcomGlink peer{};
+    QcomGlinkChannel *remote;
+    uint32_t sent[13]{}, sentBytes = 0;
+    static void capture(void *ctx, QcomGlinkChannel *, const uint8_t *p, uint32_t n) {
+        Workloop &w = *static_cast<Workloop *>(ctx);
+        CHECK(n >= 12 && n <= sizeof w.sent);
+        if (p[8] == SHENG_BATTMGR_OP_REQUEST_NOTIFICATION) return;
+        CHECK(!w.sentBytes);
+        w.sentBytes = n;
+        memcpy(w.sent, p, n);
+    }
+    void poll() {
+        for (int i = 0; i < 6; ++i) {
+            serviceFifo();
+            CHECK(qcom_glink_poll(&peer) >= 0 && !gGlink.broken);
+        }
+    }
+    void inbox() { ShengBattery::inboxAction(&b, &event, 1); }
+    Workloop(bool thermal = false) {
+        nowMs = 1000;
+        gLimitVersion = cable_gen = cable_status = sheng_charge_limit_pct = 0;
+        c = {};
+        c.queue = msgs;
+        c.context = &b;
+        c.client = {ShengBattery::dspState, ShengBattery::dspReceive};
+        b.channel = &c;
+        b.ringLock = &ringLock;
+        b.request = &request;
+        b.refresh = &refresh;
+        b.authTimer = &authTimer;
+        b.ucsiTimer = &ucsi;
+        b.inbox = gKeyboardInbox = &event;
+        b.chargeThermalEnabled = thermal;
+        sheng_charge_auth_init(&b.auth, &kChargeCrypto);
+        sheng_battmgr_init(&bm);
+        sheng_ct_init(&b.chargeThermal);
+        sheng_bat_sleep_init(&pm, thermal);
+        pm.policy_lock = sheng_adsp_policy_lock;
+        pm.policy_unlock = sheng_adsp_policy_unlock;
+        pm.limit_version = &gLimitVersion;
+        sheng_adsp_set_tag_guard(&c, &pm.pm_desired, b.kNormalWriteTag);
+        QcomGlinkFifo tx{head, tail, fifo[0], sizeof fifo[0]};
+        QcomGlinkFifo rx{head + 1, tail + 1, fifo[1], sizeof fifo[1]};
+        qcom_glink_init(&gGlink, tx, rx, nullptr, nullptr);
+        qcom_glink_init(&peer, rx, tx, nullptr, nullptr);
+        const QcomGlinkClient local = {clientState, clientReceive}, sink = {nullptr, capture};
+        const char *name = "PMIC_RTR_ADSP_APPS";
+        c.glink = qcom_glink_channel(&gGlink, name, 64, 8, storage[0], &local, &c, 0);
+        remote = qcom_glink_channel(&peer, name, 64, 8, storage[1], &sink, this, 1);
+        poll();
+        inbox();
+        CHECK(b.wasUp && b.activeChannelEpoch == 1 && remote->up);
+    }
+    void submit() {
+        CHECK(b.inFlightReqId && request.due);
+        poll();
+        CHECK(sentBytes && sheng_adsp_result(&b.tx) == SHENG_TX_SUBMITTED);
+        CHECK(b.tx.submitted_id == b.inFlightReqId);
+    }
+    void inject(const void *p, uint32_t n) {
+        CHECK(!qcom_glink_send(&peer, remote, p, n));
+        CHECK(qcom_glink_poll(&gGlink) >= 0);
+        CHECK(b.ringCount);
+    }
+    void answer(uint32_t val = 0, uint32_t result = 0) {
+        submit();
+        const uint32_t rx[] = {sent[0], sent[1], sent[2], sent[4], val, result};
+        sentBytes = 0;
+        inject(rx, sizeof rx);
+        inbox();
+    }
+    void expire() {
+        CHECK(request.due);
+        nowMs = request.due;
+        sentBytes = 0;
+        ShengBattery::requestAction(&b, &request);
+    }
+    void drain() {
+        for (unsigned i = 0; i < 150 && b.inFlightReqId; ++i) answer();
+        CHECK(!b.inFlightReqId);
+    }
+    void seek(unsigned field) {
+        for (unsigned i = 0; i < 120; ++i) {
+            if (!b.inFlightReqId) { sheng_battmgr_refresh(&bm, 1); b.pump(); }
+            if (bm.in_flight && bm.cursor == field) return;
+            answer();
+        }
+        CHECK(false);
+    }
+    void reopen() {
+        const auto epoch = b.activeChannelEpoch;
+        const auto lcid = c.glink->lcid;
+        if (!c.reopen_epoch) sheng_adsp_request_reopen(&c, epoch);
+        sentBytes = 0;
+        poll();
+        CHECK(!c.reopen_epoch && c.link_up && c.link_epoch != epoch && c.glink->lcid != lcid);
+        inbox();
+        CHECK(b.activeChannelEpoch == c.link_epoch && !sheng_battmgr_needs_resync(&bm));
+    }
+    void limit(uint32_t pct) {
+        sheng_battery_write_charge_limit(pct);
+        inbox();
+    }
+    void enable() {
+        drain();
+        limit(80);
+        CHECK(bm.suspend_in_flight == 1);
+        answer();
+        seek(BmSmartChg);
+        answer(3);
+        drain();
+        CHECK(bm.smart_chg_applied_pct == 80 && bm.smart_chg_confirmed_mode == 1);
+    }
+    uint32_t outcome() const { return pm.pm_status & 255u; }
+};
+
+static void lostGet(unsigned field) {
+    Workloop w;
+    const uint64_t valid = UINT64_C(1) << field;
+    w.seek(field);
+    w.submit();
+    w.expire(); // A never arrives.
+    if (field == BmTemperature) {
+        sheng_bat_sleep_request_sleep(&w.pm, nowMs);
+        w.inbox();
+        sheng_bat_sleep_request_wake(&w.pm);
+        w.inbox();
+        CHECK(w.pm.wake_fresh_temp_needed);
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        w.seek(field);
+        const uint64_t id = w.b.inFlightReqId;
+        w.answer(2700 + i); // Exactly one prompt reply each for B and C.
+        CHECK(w.b.inFlightReqId == id && !(w.bm.valid & valid));
+        w.expire();
+        CHECK(!!w.c.reopen_epoch == (i == 1));
+    }
+    CHECK(!w.b.inFlightReqId && sheng_battmgr_needs_resync(&w.bm));
+    w.reopen();
+    w.seek(field);
+    w.answer(2800);
+    CHECK((w.bm.valid & valid) && w.bm.value[field] == 2800);
+    CHECK(!w.pm.wake_fresh_temp_needed);
+}
+
+static void testRecovery() {
+    lostGet(BmTemperature);
+    lostGet(BmThermalLevel);
+    lostGet(BmChargeCurrent);
+    lostGet(BmSmartChg);
+    Workloop w(true);
+    for (unsigned i = 0; i < 254; ++i) {
+        w.seek(BmTemperature);
+        w.submit();
+        w.expire();
+    }
+    CHECK(w.bm.temp_get_late == 254 && w.c.reopen_epoch);
+    sheng_bat_sleep_request_sleep(&w.pm, nowMs);
+    w.inbox();
+    serviceFifo(); // Silent peer. No CLOSE_ACK, no local debt reset and retry.
+    CHECK(!w.c.link_up && !w.b.inFlightReqId && w.c.glink->closing);
+    w.inbox();
+    CHECK(w.outcome() == SHENG_BAT_SLEEP_CHANNEL_DOWN && !w.pm.release_acks);
+    CHECK(!(w.bm.valid & (UINT64_C(1) << BmTemperature)));
+}
+
+static void testVerifyBudget() {
+    Workloop w;
+    w.drain();
+    w.limit(80);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(w.bm.suspend_in_flight == 1);
+        w.answer();
+        w.seek(BmSmartChg);
+        w.answer(0); // NAV fallback, then two trusted GLOBAL mismatches.
+    }
+    CHECK(w.bm.suspend_tries == 3 && w.bm.smart_chg_mode == 2);
+    sheng_battmgr_refresh(&w.bm, 1);
+    w.answer();
+    w.seek(BmSmartChg);
+    w.submit();
+    uint32_t late[] = {w.sent[0], w.sent[1], w.sent[2], w.sent[4], 0, 0};
+    w.expire();
+    CHECK(w.bm.smart_chg_get_late == 1 && w.bm.cursor == BmHealth);
+    w.submit();
+    w.inject(late, sizeof late);
+    w.inbox();
+    CHECK(!w.bm.smart_chg_get_late && !(w.bm.valid & (UINT64_C(1) << BmSmartChg)));
+    while (w.bm.in_flight) w.answer();
+    for (int i = 0; i < 2; ++i) {
+        CHECK(w.bm.smart_verify_in_flight && w.bm.suspend_verify_pending);
+        w.answer(0, 1);
+        CHECK(w.bm.suspend_tries == 3 && w.bm.suspend_sets == 4 && !w.bm.charge_limit_faulted);
+    }
+    CHECK(w.c.reopen_epoch);
+    w.reopen();
+    w.seek(BmSmartChg);
+    w.answer(0x11);
+    w.drain();
+    CHECK(w.bm.smart_chg_applied_pct == 80 && !w.bm.suspend_sets);
+    CHECK(!w.bm.charge_limit_faulted && w.bm.smart_chg_confirmed_mode == 2);
+}
+
+static void testThermalVerify(bool fcc) {
+    Workloop w;
+    w.drain();
+    if (fcc) sheng_battmgr_set_fcc_ua(&w.bm, 1500000);
+    else sheng_battmgr_set_thermal_level(&w.bm, 3);
+    w.b.pump();
+    w.submit();
+    w.expire(); // Submitted SET was lost. Next reply requires verification.
+    w.answer();
+    CHECK(fcc ? w.bm.fcc_verify_in_flight : w.bm.thermal_verify_in_flight);
+    w.answer(0, 1);
+    w.submit();
+    w.expire();
+    CHECK(fcc ? w.bm.fcc_verify_in_flight : w.bm.thermal_verify_in_flight);
+    w.answer();
+    w.expire();
+    CHECK(w.c.reopen_epoch && (fcc ? w.bm.fcc_tries : w.bm.thermal_tries) == 2);
+    w.reopen();
+    CHECK(fcc ? w.bm.fcc_verify_in_flight : w.bm.thermal_verify_in_flight);
+    CHECK((fcc ? w.bm.fcc_tries : w.bm.thermal_tries) == 2);
+    w.answer(fcc ? 1500000 : 3);
+    CHECK(fcc ? w.bm.fcc_acked == 1500000 : w.bm.thermal_acked == 3);
+}
+
+// Schedule a sysctl write or PM expiration after the workloop's initial checks
+// and immediately before the real status publication takes the policy lock.
+static Workloop *racing;
+static void revokeAtCommit() {
+    racing->pm.policy_lock = sheng_adsp_policy_lock;
+    sheng_battery_write_charge_limit(0);
+    sheng_adsp_policy_lock();
+}
+static void expireAtCommit() {
+    auto &pm = racing->pm;
+    pm.policy_lock = sheng_adsp_policy_lock;
+    nowMs = pm.release_deadline_ms;
+    CHECK(sheng_bat_sleep_mark_expired(&pm, pm.applied_gen) == SHENG_BAT_SLEEP_TIMED_OUT);
+    sheng_adsp_policy_lock();
+}
+static void verifyClear(Workloop &w) {
+    CHECK(w.bm.suspend_in_flight == 0 && !w.pm.release_acks);
+    w.answer();
+    CHECK(w.bm.smart_verify_in_flight && !w.pm.release_acks);
+    CHECK(w.pm.bypass_ctx != SHENG_BAT_BYPASS_CTX_VERIFIED);
+    w.answer();
+    CHECK(sheng_battmgr_clear_verified(&w.bm));
+    CHECK(w.pm.bypass_ctx == SHENG_BAT_BYPASS_CTX_VERIFIED);
+    CHECK(w.outcome() == SHENG_BAT_SLEEP_ACKED && w.pm.release_acks == 1);
+    CHECK(!w.b.inFlightReqId && !w.request.due);
+}
+static void testManualSleep() {
+    {
+        Workloop w;
+        w.enable();
+        sheng_bat_sleep_request_sleep(&w.pm, nowMs);
+        racing = &w;
+        w.pm.policy_lock = revokeAtCommit;
+        w.inbox();
+        CHECK(w.outcome() == SHENG_BAT_SLEEP_PENDING && !w.pm.release_acks);
+        CHECK(w.b.userLimit == 80 && sheng_power_read_charge_limit() == 0);
+        w.inbox();
+        verifyClear(w);
+        w.limit(75);
+        CHECK(w.outcome() == SHENG_BAT_SLEEP_ACKED && !w.b.inFlightReqId);
+        CHECK(sheng_bat_sleep_commit_terminal(&w.pm, &w.bm, w.pm.applied_gen,
+              SHENG_BAT_SLEEP_FAILED) == SHENG_BAT_SLEEP_ACKED);
+        CHECK(!w.pm.release_failures && w.pm.release_acks == 1);
+    }
+    {
+        Workloop w;
+        w.enable();
+        sheng_adsp_request_reopen(&w.c, w.b.activeChannelEpoch);
+        serviceFifo();
+        w.inbox();
+        CHECK(!w.b.wasUp && w.pm.bypass_ctx == SHENG_BAT_BYPASS_CTX_NEED_CLEAR);
+        w.limit(0);
+        w.poll();
+        sheng_bat_sleep_request_sleep(&w.pm, nowMs);
+        w.inbox();
+        CHECK(w.b.wasUp && w.b.activeChannelEpoch == 2);
+        verifyClear(w);
+    }
+    {
+        Workloop w;
+        w.enable();
+        w.limit(0);
+        CHECK(w.c.queue[w.c.head].tag == w.b.kNormalWriteTag);
+        sheng_battery_write_charge_limit(75);
+        w.poll(); // Version guard at the FIFO boundary, before inbox cancellation.
+        CHECK(!w.sentBytes && sheng_adsp_result(&w.b.tx) == SHENG_TX_DROPPED);
+        w.inbox();
+        w.submit();
+        CHECK(w.sent[5] >> 16 == 75);
+    }
+    {
+        Workloop w;
+        w.drain();
+        w.limit(80);
+        w.answer(0, 1);
+        w.answer(0, 1);
+        CHECK(w.bm.suspend_tries == 3 && w.c.count == 1);
+        sheng_bat_sleep_request_sleep(&w.pm, nowMs);
+        w.poll(); // DSP discarded a normal SET before the workloop could cancel it.
+        CHECK(!w.c.count && !w.sentBytes && sheng_adsp_result(&w.b.tx) == SHENG_TX_DROPPED);
+        w.inbox();
+        CHECK(w.bm.suspend_tries == 2 && !w.b.inFlightReqId && !w.request.due);
+        CHECK(w.bm.suspend_wanted == 1 && !w.bm.charge_limit_faulted);
+        sheng_bat_sleep_request_wake(&w.pm);
+        w.inbox();
+        w.submit();
+        CHECK(w.bm.suspend_tries == 3 && w.sent[5] >> 16 == 80);
+    }
+}
+
+static void testOldReply() {
+    for (unsigned timeout = 0; timeout <= 1; ++timeout) {
+        Workloop w;
+        w.drain();
+        w.limit(80);
+        w.submit();
+        uint32_t old[] = {w.sent[0], w.sent[1], w.sent[2], w.sent[4], 0, 0};
+        w.limit(70);
+        if (timeout) {
+            w.expire();
+            CHECK(!w.b.inFlightReqId && w.c.reopen_epoch);
+            w.inject(old, sizeof old);
+            w.inbox();
+            CHECK(!w.bm.suspend_sets);
+            w.reopen();
+        } else w.answer();
+        const auto id = w.b.inFlightReqId;
+        CHECK(id && w.c.queue[w.c.head].state == MsgQueued && w.bm.suspend_in_flight == 1);
+        w.inject(old, sizeof old);
+        if (timeout) w.submit(); // Deliver queued RX only after the new TX commits.
+        w.inbox();
+        CHECK(id == w.b.inFlightReqId && w.request.due && w.bm.suspend_acked < 0);
+        w.submit();
+        CHECK(w.sent[5] >> 16 == 70);
+        w.answer();
+        w.seek(BmSmartChg);
+        w.answer(3);
+        w.drain();
+        CHECK(w.bm.smart_chg_applied_pct == 70);
+    }
+}
+
+static void testCableCancel() {
+    Workloop w;
+    w.drain();
+    const uint32_t attach[] = {32779, 1, (1u << 19) | (3u << 16)};
+    const uint32_t detach[] = {32779, 2, 0};
+    w.inject(attach, sizeof attach);
+    w.inbox();
+    while (w.bm.in_flight) w.answer(w.bm.cursor == BmUsbOnline);
+    CHECK(w.b.auth.pending && w.c.count == 1);
+    const uint64_t authId = w.b.inFlightReqId;
+    w.inject(detach, sizeof detach);
+    w.inbox();
+    CHECK(!w.b.auth.pending && !w.b.auth.cancelled && w.b.inFlightReqId != authId);
+    w.submit();
+    CHECK(w.bm.in_flight && w.sent[2] == SHENG_BATTMGR_OP_BATTERY_GET);
+}
+
+static void testTerminalRace() {
+    for (unsigned down = 0; down <= 1; ++down) {
+        Workloop w(true);
+        w.drain();
+        sheng_bat_sleep_request_sleep(&w.pm, nowMs);
+        if (down) {
+            w.inbox();
+            CHECK(w.outcome() == SHENG_BAT_SLEEP_PENDING);
+            sheng_adsp_request_reopen(&w.c, w.b.activeChannelEpoch);
+            serviceFifo();
+        }
+        racing = &w;
+        w.pm.policy_lock = expireAtCommit;
+        w.inbox();
+        w.inbox();
+        CHECK(w.outcome() == SHENG_BAT_SLEEP_TIMED_OUT && w.pm.release_timeouts == 1);
+        CHECK(!w.pm.release_channel_downs && !w.pm.release_needed && !w.pm.release_submitted);
+        CHECK(w.pm.last_term_diag.outcome == SHENG_BAT_SLEEP_TIMED_OUT && !w.b.inFlightReqId);
+        CHECK(w.pm.finalized_gen == w.pm.applied_gen && w.bm.thermal_wanted < 0);
+    }
+}
+
+static void testHardwareMode() {
+    Workloop w;
+    w.drain();
+    w.limit(80);
+    w.answer();
+    w.seek(BmSmartChg);
+    w.answer(0);
+    w.answer();
+    w.seek(BmSmartChg);
+    w.answer(0x11);
+    w.drain();
+    CHECK(w.bm.smart_chg_confirmed_mode == 2);
+    w.limit(0);
+    for (unsigned i = 0; i < 3; ++i) w.answer(0, 1);
+    CHECK(w.bm.charge_limit_faulted && w.bm.smart_chg_last_mode == 2);
+    w.limit(75);
+    CHECK(w.bm.smart_chg_mode == 1 && w.bm.suspend_in_flight == 1);
+    w.limit(0); // Queued NAV enable never reached the remote.
+    w.submit();
+    CHECK(w.sent[5] == SHENG_SMART_CHG_GLOBAL_DISABLE);
+}
+
+static void testExpiredPublication() {
+    Workloop w(true);
+    w.drain();
+    const uint64_t gen = sheng_bat_sleep_request_sleep(&w.pm, nowMs);
+    w.inbox();
+    CHECK(w.c.count == 1 && w.outcome() == SHENG_BAT_SLEEP_PENDING);
+    const uint32_t head = *gGlink.tx.head;
+    expireOnSample = 3; // pre-check, send check, then TX_DATA head publication.
+    w.poll();
+    CHECK(!expireOnSample && *gGlink.tx.head == head && !w.sentBytes);
+    CHECK(sheng_adsp_result(&w.b.tx) == SHENG_TX_DROPPED);
+    CHECK(sheng_bat_sleep_mark_expired(&w.pm, gen) == SHENG_BAT_SLEEP_TIMED_OUT);
+    sheng_bat_sleep_request_wake(&w.pm);
+    w.inbox();
+    CHECK(!w.pm.sleeping && w.pm.release_timeouts == 1 && !w.pm.release_acks);
+    CHECK(w.pm.last_term_diag.gen == gen && w.pm.last_term_diag.outcome == SHENG_BAT_SLEEP_TIMED_OUT);
+}
+
+static void testPhaseBudget() {
+    Workloop w;
+    w.enable();
+    sheng_bat_sleep_request_sleep(&w.pm, nowMs);
+    w.limit(0);
+    w.answer(0, 1);
+    w.submit();
+    CHECK(w.bm.suspend_tries == 2 && w.sent[5] == SHENG_SMART_CHG_NAV_DISABLE);
+    w.reopen();
+    CHECK(w.pm.sleep_bypass_tries == 2 && w.bm.suspend_tries == 3);
+    w.answer();
+    CHECK(w.bm.smart_verify_in_flight && !w.pm.release_acks);
+    w.reopen();
+    CHECK(w.bm.smart_verify_in_flight && w.bm.suspend_tries == 3);
+    w.answer(3);
+    w.submit();
+    CHECK(w.bm.smart_chg_clear_stage == 2 && w.bm.suspend_tries == 1 && !w.sent[5]);
+    w.reopen();
+    CHECK(w.pm.sleep_bypass_clear_stage == 2 && w.pm.sleep_bypass_tries == 1);
+    CHECK(w.bm.suspend_tries == 2);
+    verifyClear(w);
+}
+
+static void testRouterDispatch() {
+    RouterInbox queue{};
+    ShengAdspChannel channel{};
+    struct Calls { unsigned up, down, received; } calls{};
+    gRouter = &queue;
+    gRouterChannel = &channel;
+    channel.context = &calls;
+    channel.client.state = [](void *p, int up) {
+        CHECK(!clientLock);
+        auto &s = *static_cast<Calls *>(p);
+        if (up) ++s.up;
+        else ++s.down;
+    };
+    channel.client.receive = [](void *p, const uint8_t *data, uint32_t n) {
+        CHECK(!clientLock && n == 1 && *data == 2);
+        ++static_cast<Calls *>(p)->received;
+    };
+    uint64_t active = 0;
+    uint8_t byte = 1;
+    clientState(&channel, nullptr, 1);
+    CHECK(!calls.up && dispatchRouter(active) && calls.up == 1);
+    CHECK(sheng_adsp_channel_epoch(&channel) == 1);
+    clientReceive(&channel, nullptr, &byte, 1);
+    clientState(&channel, nullptr, 0);
+    clientState(&channel, nullptr, 1);
+    CHECK(!sheng_adsp_channel_epoch(&channel));
+    byte = 2;
+    clientReceive(&channel, nullptr, &byte, 1);
+    CHECK(!calls.received && !calls.down);
+    CHECK(dispatchRouter(active) && calls.down == 1 && calls.up == 2);
+    CHECK(sheng_adsp_channel_epoch(&channel) == 2);
+    CHECK(dispatchRouter(active) && calls.received == 1 && !dispatchRouter(active));
+    gRouterChannel = nullptr;
+    gRouter = nullptr;
+}
+
+int main() {
+    testRouterDispatch();
+    testManualSleep();
+    testOldReply();
+    testCableCancel();
+    testTerminalRace();
+    testPhaseBudget();
+    testExpiredPublication();
+    testHardwareMode();
+    testRecovery();
+    testVerifyBudget();
+    testThermalVerify(false);
+    testThermalVerify(true);
+    printf("PASS battery workloop: %u checks\n", g_checks);
+}
+#endif

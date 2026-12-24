@@ -62,6 +62,8 @@ extern "C" bool sm8550_gcc_update32(volatile uint32_t *,uint32_t,uint32_t) __att
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
 extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
 extern "C" uint64_t sheng_adsp_channel_epoch(ShengAdspChannel *) __attribute__((weak_import));
+extern "C" int sheng_adsp_send_tracked(ShengAdspChannel *, const void *, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, ShengAdspTx *) __attribute__((weak_import));
+extern "C" int sheng_adsp_cancel_req_id(ShengAdspChannel *, uint64_t) __attribute__((weak_import));
 extern "C" int sheng_adsp_send_epoch(ShengAdspChannel *, const void *, uint32_t, uint64_t) __attribute__((weak_import));
 // [0] stage (see the list above, x10 for sub-steps, 60 serving; negative: the step that failed), [1] last DSP status, [2] DSP
 // answers, [3] buffer map handle, [4] periods sent, [5] periods returned, [6] amplifiers identified (bit per amplifier),
@@ -194,7 +196,6 @@ struct Audio {
     Region low;
     uint64_t dspAddr;   // the buffer as the DSP takes it
     ShengAdspChannel *channel;
-    IOLock *lock;
     IOSimpleLock *ringLock;
     // Allocated at runtime in sheng_audio_probe() (~24.6 KiB) to stay within macOS prelinked __DATA budget.
     struct RingSlot {uint32_t length; uint32_t gen; uint8_t data[kMessage];};
@@ -255,8 +256,11 @@ void dspState(void *, int up) {
         gAudio.ringHead = 0u;
         gAudio.ringCount = 0u;
     }
-    IOSimpleLockUnlock(gAudio.ringLock);
     __atomic_store_n(&gAudio.up, up ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!up && gAudio.ctl)
+        __atomic_and_fetch(&gAudio.ctl->state, ~(ShengAudioOutputReady | ShengAudioInputReady |
+                           ShengAudioOutputRunning | ShengAudioInputRunning), __ATOMIC_ACQ_REL);
+    IOSimpleLockUnlock(gAudio.ringLock);
     /* I8-10 + I8-11: strictly non-blocking wakeup on shared DSP thread (NEVER acquire sleeping IOLock!). */
     __atomic_add_fetch(&gAudio.wakeSeq, 1u, __ATOMIC_ACQ_REL);
     thread_wakeup(&gAudio.ringCount);
@@ -288,11 +292,37 @@ void dspReceive(void *, const uint8_t *data, uint32_t length) {
     __atomic_add_fetch(&gAudio.wakeSeq, 1u, __ATOMIC_ACQ_REL);
     thread_wakeup(&gAudio.ringCount);
 }
+// The audio thread owns all session state. State callbacks invalidate the
+// generation under ringLock, the same lock used to commit a reply.
+bool audioConnected() {
+    return __atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE) && gAudio.sessionEpoch &&
+           __atomic_load_n(&gAudio.channelGen, __ATOMIC_ACQUIRE) == gAudio.lastObservedGen;
+}
+
+bool bindAudioSession() {
+    IOSimpleLockLock(gAudio.ringLock);
+    gAudio.lastObservedGen = __atomic_load_n(&gAudio.channelGen, __ATOMIC_ACQUIRE);
+    gAudio.sessionEpoch = __atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE)
+                            ? sheng_adsp_channel_epoch(gAudio.channel) : 0;
+    IOSimpleLockUnlock(gAudio.ringLock);
+    return audioConnected();
+}
+
+bool commitMap(uint32_t &handle, uint32_t value) {
+    IOSimpleLockLock(gAudio.ringLock);
+    const bool valid = audioConnected() && value;
+    if (valid) handle = value;
+    IOSimpleLockUnlock(gAudio.ringLock);
+    return valid;
+}
+
 // The next answer, waiting up to ms; false on timeout.
-bool nextAnswer(ArAnswer &a, uint32_t ms, uint32_t *genOut = nullptr) {
+bool nextAnswer(ArAnswer &a, uint32_t ms, uint32_t *genOut = nullptr,
+                bool serving = false, uint32_t controlSeq = 0) {
     const uint64_t end = nowMs() + ms;
     while (nowMs() < end) {
         const uint32_t seenSeq = __atomic_load_n(&gAudio.wakeSeq, __ATOMIC_ACQUIRE);
+        if (serving ? seenSeq != controlSeq : !audioConnected()) return false;
         uint8_t data[kMessage];
         uint32_t length = 0;
         uint32_t slotGen = 0u;
@@ -311,6 +341,7 @@ bool nextAnswer(ArAnswer &a, uint32_t ms, uint32_t *genOut = nullptr) {
         IOSimpleLockUnlock(gAudio.ringLock);
         if (length) {
             if (ar_parse(data, length, &a) == ArBad) continue;
+            if (!audioConnected() || slotGen != gAudio.lastObservedGen) return false;
             if (genOut) *genOut = slotGen;
             native_audio_stats[2] = (int32_t)((uint32_t)native_audio_stats[2] + 1u);
             native_audio_stats[12] = (int32_t)a.opcode;
@@ -324,7 +355,9 @@ bool nextAnswer(ArAnswer &a, uint32_t ms, uint32_t *genOut = nullptr) {
         IOSimpleLockLock(gAudio.ringLock);
         const bool empty = (gAudio.ringCount == 0u);
         IOSimpleLockUnlock(gAudio.ringLock);
-        if (empty && __atomic_load_n(&gAudio.wakeSeq, __ATOMIC_ACQUIRE) == seenSeq)
+        if (empty && (serving || audioConnected()) &&
+            __atomic_load_n(&gAudio.channelGen, __ATOMIC_ACQUIRE) == gAudio.lastObservedGen &&
+            __atomic_load_n(&gAudio.wakeSeq, __ATOMIC_ACQUIRE) == seenSeq)
             thread_block(THREAD_CONTINUE_NULL);
         else
             clear_wait(current_thread(), THREAD_AWAKENED);
@@ -336,48 +369,8 @@ void wakeAudioLoop() {
     __atomic_add_fetch(&gAudio.wakeSeq, 1u, __ATOMIC_ACQ_REL);
     thread_wakeup(&gAudio.ringCount);
 }
-bool nextServeAnswer(ArAnswer &a, uint32_t ms, uint32_t *genOut = nullptr) {
-    const uint32_t seenWake = __atomic_load_n(&gAudio.wakeSeq, __ATOMIC_ACQUIRE);
-    const uint64_t end = nowMs() + ms;
-    while (nowMs() < end) {
-        uint8_t data[kMessage];
-        uint32_t length = 0;
-        uint32_t slotGen = 0u;
-        IOSimpleLockLock(gAudio.ringLock);
-        const uint32_t curGen = __atomic_load_n(&gAudio.channelGen, __ATOMIC_ACQUIRE);
-        while (gAudio.ring && gAudio.ringCount) {
-            auto &slot = gAudio.ring[gAudio.ringHead];
-            gAudio.ringHead = (gAudio.ringHead + 1) % kRing;
-            gAudio.ringCount--;
-            if (slot.gen != curGen) continue;
-            length = slot.length;
-            slotGen = slot.gen;
-            memcpy(data, slot.data, length);
-            break;
-        }
-        IOSimpleLockUnlock(gAudio.ringLock);
-        if (length) {
-            if (ar_parse(data, length, &a) == ArBad) continue;
-            if (genOut) *genOut = slotGen;
-            native_audio_stats[2] = (int32_t)((uint32_t)native_audio_stats[2] + 1u);
-            native_audio_stats[12] = (int32_t)a.opcode;
-            return true;
-        }
-        if (__atomic_load_n(&gAudio.wakeSeq, __ATOMIC_ACQUIRE) != seenWake) return false;
-        const uint64_t now = nowMs();
-        if (now >= end) return false;
-        uint64_t deadline;
-        clock_interval_to_deadline((uint32_t)(end - now), kMillisecondScale, &deadline);
-        assert_wait_deadline(&gAudio.ringCount, THREAD_UNINT, deadline);
-        IOSimpleLockLock(gAudio.ringLock);
-        const bool empty = (gAudio.ringCount == 0u);
-        IOSimpleLockUnlock(gAudio.ringLock);
-        if (empty && __atomic_load_n(&gAudio.wakeSeq, __ATOMIC_ACQUIRE) == seenWake)
-            thread_block(THREAD_CONTINUE_NULL);
-        else
-            clear_wait(current_thread(), THREAD_AWAKENED);
-    }
-    return false;
+bool nextServeAnswer(ArAnswer &a, uint32_t ms, uint32_t seenWake, uint32_t *genOut) {
+    return nextAnswer(a, ms, genOut, true, seenWake);
 }
 void setMicActive(bool active) {
     const uint32_t next = active ? 1u : 0u;
@@ -390,14 +383,14 @@ void setMicActive(bool active) {
 uint32_t nextToken() {return gAudio.token == UINT32_MAX ? 0 : ++gAudio.token;}
 bool send(const uint8_t *packet, uint32_t length) {
     GprPacket request;
-    if (!__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE)) return false;
-    const uint64_t ep = gAudio.sessionEpoch ? gAudio.sessionEpoch : sheng_adsp_channel_epoch(gAudio.channel);
-    if (ep == 0u) return false;
+    if (!audioConnected()) return false;
+    const uint64_t ep = gAudio.sessionEpoch;
     return gpr_decode(packet, length, &request) == GprOk && request.token &&
         sheng_adsp_send_epoch(gAudio.channel, packet, length, ep) == 0;
 }
-void handle(const ArAnswer &a);
-bool exchange(uint32_t length, const uint8_t *packet, uint32_t opcode, ArAnswer &a, bool *answered = nullptr) {
+void handle(const ArAnswer &a, uint32_t gen);
+bool exchange(uint32_t length, const uint8_t *packet, uint32_t opcode, ArAnswer &a, bool *answered = nullptr, bool *uncertain = nullptr) {
+    if (uncertain) *uncertain = false;
     if (answered) *answered = false;
     const uint32_t response = opcode == AR_OP_MEM_MAP ? AR_OP_MEM_MAP_DONE :
         opcode == AR_OP_PRM_REQUEST ? AR_OP_PRM_REQUEST_DONE : opcode == AR_OP_PRM_RELEASE ? AR_OP_PRM_RELEASE_DONE :
@@ -409,33 +402,25 @@ bool exchange(uint32_t length, const uint8_t *packet, uint32_t opcode, ArAnswer 
         native_audio_stats[1] = -61;
         return false;
     }
-    const bool isCreate = (opcode == AR_OP_GRAPH_OPEN || opcode == AR_OP_MEM_MAP);
-    const bool boundFresh = (isCreate && gAudio.sessionEpoch == 0u);
-    const uint64_t txEpoch = boundFresh ? sheng_adsp_channel_epoch(gAudio.channel)
-                             : (gAudio.sessionEpoch ? gAudio.sessionEpoch : sheng_adsp_channel_epoch(gAudio.channel));
-    if (txEpoch == 0u) return false;
-    if (boundFresh) gAudio.sessionEpoch = txEpoch;
-    const uint32_t txGen = __atomic_load_n(&gAudio.channelGen, __ATOMIC_ACQUIRE);
-    if (!__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE) || !request.token || sheng_adsp_send_epoch(gAudio.channel, packet, length, txEpoch) != 0) {
-        if (boundFresh) gAudio.sessionEpoch = 0u;
-        return false;
-    }
+    if (!audioConnected() || !request.token) return false;
+    const uint32_t txGen = gAudio.lastObservedGen;
     const uint64_t end = nowMs() + 2000;
+    ShengAdspTx ticket{};
+    if (sheng_adsp_send_tracked(gAudio.channel, packet, length, gAudio.sessionEpoch, 0,
+                                request.token, end, &ticket)) return false;
+    if (uncertain) *uncertain = true;
     for (;;) {
         const uint64_t now = nowMs();
         uint32_t ansGen = 0u;
         if (now >= end || !nextAnswer(a, (uint32_t)(end - now), &ansGen)) break;
-        if (ansGen != txGen || __atomic_load_n(&gAudio.channelGen, __ATOMIC_ACQUIRE) != txGen) {
-            if (boundFresh) gAudio.sessionEpoch = 0u;
-            native_audio_stats[1] = -57;
-            return false;
-        }
+        if (ansGen != txGen || !audioConnected()) break;
         const int matched = ar_answer_matches(&expected, &a);
         if (matched) {
+            if (sheng_adsp_result(&ticket) != SHENG_TX_SUBMITTED) continue;
             if (opcode == AR_OP_PRM_REQUEST || opcode == AR_OP_PRM_RELEASE) native_mic_stats[1] = (int32_t)a.status;
             native_audio_stats[1] = (int32_t)a.status;
             if (a.status) {
-                if (boundFresh) gAudio.sessionEpoch = 0u;
+                if (uncertain) *uncertain = false;
                 if (answered) *answered = true;
                 return false;
             }
@@ -444,23 +429,27 @@ bool exchange(uint32_t length, const uint8_t *packet, uint32_t opcode, ArAnswer 
             if (opcode == AR_OP_MEM_MAP) native_audio_stats[3] = (int32_t)a.handle;
             return true;
         }
-        if (gAudio.serving && a.opcode == GPR_OP_BASIC_RESULT && a.status) handle(a);
-        if (gAudio.serving && (a.opcode == AR_OP_WRITE_DONE || a.opcode == AR_OP_READ_DONE) &&
+        if (__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE) && a.opcode == GPR_OP_BASIC_RESULT && a.status) handle(a, ansGen);
+        if (__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE) && (a.opcode == AR_OP_WRITE_DONE || a.opcode == AR_OP_READ_DONE) &&
             a.src_domain == GPR_DOMAIN_ADSP && a.dst_domain == GPR_DOMAIN_APPS && a.dst_port == kPort &&
             a.src_port == (a.opcode == AR_OP_WRITE_DONE ? gAudio.playback.endpoint : gAudio.capture.endpoint)) {
-            handle(a);
-            native_audio_passed = native_audio_passed + 1;
+            handle(a, ansGen);
+            __atomic_fetch_add(&native_audio_passed, (uint32_t)1, __ATOMIC_RELAXED);
         }
     }
-    if (boundFresh) gAudio.sessionEpoch = 0u;
+    sheng_adsp_cancel_req_id(gAudio.channel, request.token);
+    if (uncertain) *uncertain = sheng_adsp_result(&ticket) == SHENG_TX_SUBMITTED;
     native_audio_stats[1] = -60;
     return false;
 }
 bool command(uint32_t length, const uint8_t *packet, uint32_t opcode) {
     ArAnswer a;
-    const bool ok = exchange(length, packet, opcode, a);
-    if (ok && opcode == AR_OP_MEM_MAP) gAudio.handle = a.handle;
-    return ok;
+    const bool map = opcode == AR_OP_MEM_MAP;
+    if (!exchange(length, packet, opcode, a, nullptr, map ? &gAudio.outputMapUncertain : nullptr)) return false;
+    if (!map) return audioConnected();
+    if (!commitMap(gAudio.handle, a.handle)) return false;
+    gAudio.outputMapUncertain = false;
+    return true;
 }
 
 uint32_t captureMapHandle() {return native_stock_audio.available ? gAudio.captureHandle : gAudio.handle;}
@@ -471,21 +460,19 @@ bool mapCaptureBuffer() {
     uint8_t packet[GPR_MAX_PACKET];
     ArAnswer answer;
     bool answered = false;
-    gAudio.inputMapUncertain = true;
     if (!exchange(ar_map(packet, sizeof packet, kPort, nextToken(), gAudio.dspAddr + kCapOffset,
-                         kBufferBytes - kCapOffset), packet, AR_OP_MEM_MAP, answer, &answered)) {
-        if (answered && answer.status) gAudio.inputMapUncertain = false;
+                         kBufferBytes - kCapOffset), packet, AR_OP_MEM_MAP, answer, &answered, &gAudio.inputMapUncertain) ||
+        !commitMap(gAudio.captureHandle, answer.handle)) {
         gAudio.inputBlocked = true; return false;
     }
-    gAudio.captureHandle = answer.handle;
-    gAudio.inputMapUncertain = !answer.handle;
+    gAudio.inputMapUncertain = false;
     return gAudio.captureHandle != 0;
 }
 
 // One complete stock GRAPH_OPEN or SET_CFG payload. This stays separate from
 // PCM slots. Never recycle the range after an unacknowledged command.
 bool stockCommand(uint32_t opcode, const uint8_t *payload, uint32_t bytes) {
-    if (!gAudio.up || !gAudio.handle || !gAudio.bufferVa || bytes > kCfgBytes ||
+    if (!audioConnected() || !gAudio.handle || !gAudio.bufferVa || bytes > kCfgBytes ||
         !ar_oob_parameters(payload, bytes)) return false;
     uint8_t packet[GPR_MAX_PACKET];
     const uint32_t length = ar_oob_command(packet, sizeof packet, kPort, nextToken(), opcode,
@@ -498,7 +485,7 @@ bool stockCommand(uint32_t opcode, const uint8_t *payload, uint32_t bytes) {
     ArAnswer answer;
     bool answered = false;
     const bool ok = exchange(length, packet, opcode, answer, &answered);
-    if (!answered || !ar_oob_terminal(&gAudio.configuration, &answer)) {
+    if (!audioConnected() || !answered || !ar_oob_terminal(&gAudio.configuration, &answer)) {
         gAudio.configuration.poisoned = 1;
         gAudio.outputBlocked = true;
         return false;
@@ -552,14 +539,14 @@ bool transfer(unsigned b, uint8_t address, const Cs35Action &act, uint32_t *valu
         for (unsigned i = 0; i < 1000; ++i) {
             const int r = geni_i2c_poll(&g);
             if (r == GeniDone) {if (value) *value = cs35_wire_value(g.rx); return true;}
-            if (r == GeniFailed) {native_audio_stats[13] = native_audio_stats[13] + 1; return false;}
+            if (r == GeniFailed) {__atomic_fetch_add(&native_audio_stats[13], (uint32_t)1, __ATOMIC_RELAXED); return false;}
             IODelay(20);
         }
         const int r = geni_i2c_timeout(&g);
         if (r != GeniPending) break;
         --stageLeft;
     }
-    native_audio_stats[13] = native_audio_stats[13] + 1;
+    __atomic_fetch_add(&native_audio_stats[13], (uint32_t)1, __ATOMIC_RELAXED);
     return false;
 }
 // Runs a program on one amplifier; false on the first failed transfer.
@@ -598,12 +585,12 @@ bool haloTransfer(unsigned amp, uint32_t reg, uint8_t *data, uint32_t bytes, boo
         for (unsigned i = 0; i < 1000; ++i) {
             const int result = geni_i2c_poll(&bus);
             if (result == GeniDone) {pumpStockPlayback(); return true;}
-            if (result == GeniFailed) {native_audio_stats[13] = native_audio_stats[13] + 1; return false;}
+            if (result == GeniFailed) {__atomic_fetch_add(&native_audio_stats[13], (uint32_t)1, __ATOMIC_RELAXED); return false;}
             IODelay(20);
         }
         if (geni_i2c_timeout(&bus) != GeniPending) break;
     }
-    native_audio_stats[13] = native_audio_stats[13] + 1;
+    __atomic_fetch_add(&native_audio_stats[13], (uint32_t)1, __ATOMIC_RELAXED);
     return false;
 }
 int haloRead(void *context, uint32_t reg, uint8_t *data, uint32_t bytes) {
@@ -616,11 +603,12 @@ int haloWrite(void *context, uint32_t reg, const uint8_t *data, uint32_t bytes) 
 // Core startup and state waits run with silent buffers queued. Keep consuming
 // their completions while all six amps qualify; no user PCM is submitted yet.
 void pumpStockPlayback() {
-    if (!gAudio.running && !(gAudio.serving && gAudio.capturing)) return;
+    if (!gAudio.running && !(__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE) && gAudio.capturing)) return;
     ArAnswer answer;
     for (unsigned n = 0; n < kRing; ++n) {
-        if (!nextAnswer(answer, 1)) break;
-        handle(answer);
+        uint32_t gen;
+        if (!nextAnswer(answer, 1, &gen)) break;
+        handle(answer, gen);
     }
 }
 void haloDelay(void *, uint32_t ms) {
@@ -677,7 +665,7 @@ void stockFault(uint32_t stage, uint32_t amp = UINT32_MAX) {
         for (unsigned i=0;i<24;++i) f->hardware[i]=r.fault_hw[i];
     }
     f->dsp_status=(uint32_t)native_audio_stats[1]; f->done_periods=(uint32_t)(gAudio.done-gAudio.first);
-    f->in_flight=gAudio.inFlight; f->dsp_up=gAudio.up; f->recovery=gAudio.recoveryAttempts;
+    f->in_flight=gAudio.inFlight; f->dsp_up=audioConnected(); f->recovery=gAudio.recoveryAttempts;
     __atomic_store_n(&f->magic, SHENG_AUDIO_FAULT_MAGIC, __ATOMIC_RELEASE);
     IOLog("[audio-fault] stage=%u amp=%u phase=%u reg=0x%x value=0x%x io=%u dsp=0x%x done=%u flight=%u up=%u recovery=%u\n",
         f->stage,f->amp,f->phase,f->reg,f->value,f->io,f->dsp_status,f->done_periods,f->in_flight,f->dsp_up,f->recovery);
@@ -688,7 +676,7 @@ bool playStockAmps() {
         const Cs35HaloIo io = {reinterpret_cast<void *>((uintptr_t)amp), haloRead, haloWrite, haloDelay};
         Cs35HaloRuntime &runtime = gAudio.ampRuntime[amp];
         if ((runtime.phase == Cs35HaloLoaded && !cs35_halo_start(&io, &runtime)) ||
-            !cs35_halo_play(&io, &runtime) || gAudio.outputFault || !gAudio.up) {
+            !cs35_halo_play(&io, &runtime) || gAudio.outputFault || !audioConnected()) {
             stockFault(6, amp); gAudio.outputFault = true; gAudio.outputBlocked = true; shutdownStockAmps(); return false;
         }
         pumpStockPlayback();
@@ -698,7 +686,7 @@ bool playStockAmps() {
 bool outputStockAmps() {
     for (unsigned amp = 0; amp < CS35_AMPS; ++amp) {
         const Cs35HaloIo io = {reinterpret_cast<void *>((uintptr_t)amp), haloRead, haloWrite, haloDelay};
-        if (!cs35_halo_output(&io, &gAudio.ampRuntime[amp]) || gAudio.outputFault || !gAudio.up) {
+        if (!cs35_halo_output(&io, &gAudio.ampRuntime[amp]) || gAudio.outputFault || !audioConnected()) {
             stockFault(8, amp); gAudio.outputFault = true; gAudio.outputBlocked = true; shutdownStockAmps(); return false;
         }
         pumpStockPlayback();
@@ -721,7 +709,7 @@ bool unmuteStockAmps() {
     for (unsigned amp = 0; amp < CS35_AMPS; ++amp) {
         const Cs35HaloIo io = {reinterpret_cast<void *>((uintptr_t)amp), haloRead, haloWrite, haloDelay};
         if (gAudio.ampRuntime[amp].phase == Cs35HaloPlaying &&
-            (!cs35_halo_output(&io, &gAudio.ampRuntime[amp]) || gAudio.outputFault || !gAudio.up)) {
+            (!cs35_halo_output(&io, &gAudio.ampRuntime[amp]) || gAudio.outputFault || !audioConnected())) {
             stockFault(8, amp); gAudio.outputFault = true; gAudio.outputBlocked = true; shutdownStockAmps(); return false;
         }
         pumpStockPlayback();
@@ -931,7 +919,9 @@ bool dspReady() {
             ArAnswer a;
             for (;;) {
                 const uint64_t now = nowMs();
-                if (now >= end || !nextAnswer(a, (uint32_t)(end - now))) break;
+                uint32_t gen;
+                if (now >= end || !nextAnswer(a, (uint32_t)(end - now), &gen) ||
+                    gen != gAudio.lastObservedGen || !audioConnected()) break;
                 const int matched = ar_answer_matches(&expected, &a);
                 if (!matched) continue;
                 native_audio_stats[1] = (int32_t)a.status;
@@ -1043,7 +1033,7 @@ void syncPlayback() {
     const int64_t limit = driftLimit();
     if (drift > limit || drift < -limit) {
         gAudio.next = (uint64_t)((int64_t)now + gBaseLead + pFrames / 2) / pFrames;
-        native_audio_sync[0] = native_audio_sync[0] + 1;
+        __atomic_fetch_add(&native_audio_sync[0], (uint32_t)1, __ATOMIC_RELAXED);
         gAudio.ctl->play_resyncs = gAudio.ctl->play_resyncs + 1;
         __atomic_fetch_add(&gAudio.ctl->out_epoch, 1u, __ATOMIC_ACQ_REL);
     }
@@ -1062,7 +1052,8 @@ void syncCapture() {
     const int64_t limit = driftLimit();
     if (gap - gBaseCapture > limit || gBaseCapture - gap > limit) {
         gAudio.capPos = (uint64_t)((int64_t)gAudio.capPos + gap - gBaseCapture);
-        native_audio_sync[3] = native_audio_sync[3] + 1;
+        const uint32_t v = (uint32_t)native_audio_sync[3];
+        native_audio_sync[3] = (int32_t)((v & 0xffff0000u) | ((v + 1u) & 0xffffu));
         gAudio.ctl->cap_resyncs = gAudio.ctl->cap_resyncs + 1;
     }
 }
@@ -1071,6 +1062,7 @@ void syncCapture() {
 // of the period, so a period can wrap; outside the test tone the frames taken are cleared, so a frame the plug-in did not write in time
 // plays as silence instead of what the ring held one turn earlier (i531: periods past the ring's end read beyond it).
 bool submit(uint64_t n) {
+    if (!audioConnected()) return false;
     uint8_t b[GPR_MAX_PACKET];
     uint32_t slot;
     if (gAudio.token == UINT32_MAX || !ar_stream_reserve(&gAudio.playback, nextToken(), &slot)) return false;
@@ -1105,12 +1097,12 @@ bool submit(uint64_t n) {
         // Late: the audio server is running and had not written the period yet (the five seconds kept after a stop do not count).
         uint64_t recent = 0;
         nanoseconds_to_absolutetime(100000000ULL, &recent);
-        if ((gAudio.want & ShengAudioOutputRunning) && mach_absolute_time() - gAudio.ctl->out_written_host < recent &&
+        if ((__atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE) & ShengAudioOutputRunning) && mach_absolute_time() - gAudio.ctl->out_written_host < recent &&
             gAudio.ctl->out_written < (n + 1) * pFrames) {
             gAudio.ctl->out_late = gAudio.ctl->out_late + 1;
         }
         // A hole: a period the plug-in had written past that still holds 64 silent frames in a row while sound was playing.
-        else if ((gAudio.want & ShengAudioOutputRunning) && gAudio.ctl->out_written >= (n + 1) * pFrames) {
+        else if ((__atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE) & ShengAudioOutputRunning) && gAudio.ctl->out_written >= (n + 1) * pFrames) {
             uint32_t run = 0, longest = 0, loud = 0;
             for (uint32_t i = 0; i < pFrames; ++i) {
                 const bool quiet = dst[2 * i] == 0 && dst[2 * i + 1] == 0;
@@ -1128,7 +1120,7 @@ bool submit(uint64_t n) {
                                   gAudio.dspAddr + slot * pBytes, gAudio.handle, pBytes))) {
         ar_stream_cancel(&gAudio.playback, slot); gAudio.outputFault = true; return false;
     }
-    native_audio_stats[4] = native_audio_stats[4] + 1;
+    __atomic_fetch_add(&native_audio_stats[4], (uint32_t)1, __ATOMIC_RELAXED);
     gAudio.ctl->periods_sent = gAudio.ctl->periods_sent + 1;
     gAudio.inFlight++;
     return true;
@@ -1159,9 +1151,10 @@ bool powerUpAmps() {
     return true;
 }
 
+bool publishAudioState(uint32_t bits);
 void stopOutput();
 void startOutput() {
-    if (gAudio.running || gAudio.outputBlocked || !gAudio.up || nowMs() < gAudio.outputRetry) return;
+    if (gAudio.running || gAudio.outputBlocked || !audioConnected() || nowMs() < gAudio.outputRetry) return;
     if (native_stock_audio.available && !gAudio.stockGraphs) return;
     const bool wantMuted = (gAudio.ctl && (__atomic_load_n(&gAudio.ctl->state, __ATOMIC_ACQUIRE) & kAudioOutputMuted) != 0u);
     uint32_t failedStage = 0;
@@ -1199,11 +1192,12 @@ void startOutput() {
         // Successful PREPARE/START accepts inherited media end to end. Require
         // actual owned WRITE_DONE progress on that route before amp output.
         const uint64_t deadline = nowMs() + 1000;
-        while (gAudio.done - gAudio.first < gAudio.inFlightMax && !gAudio.outputFault && gAudio.up && nowMs() < deadline) {
+        while (gAudio.done - gAudio.first < gAudio.inFlightMax && !gAudio.outputFault && audioConnected() && nowMs() < deadline) {
             ArAnswer answer;
-            if (nextAnswer(answer, 10)) handle(answer);
+            uint32_t gen;
+            if (nextAnswer(answer, 10, &gen)) handle(answer, gen);
         }
-        if (gAudio.done - gAudio.first < gAudio.inFlightMax || gAudio.outputFault || !gAudio.up || (!wantMuted && !outputStockAmps())) {
+        if (gAudio.done - gAudio.first < gAudio.inFlightMax || gAudio.outputFault || !audioConnected() || (!wantMuted && !outputStockAmps())) {
             stockFault(7); gAudio.outputFault = true; stopOutput(); return;
         }
         // Silent qualification can already have returned more than the eight
@@ -1214,7 +1208,7 @@ void startOutput() {
         gAudio.priming = false;
     }
     __atomic_fetch_add(&c->out_epoch, 1u, __ATOMIC_ACQ_REL);
-    __atomic_or_fetch(&c->state, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
+    if (!publishAudioState(ShengAudioOutputRunning)) return;
     gAudio.statOutStarts++;
     native_audio_stats[14] = (int32_t)((gAudio.statOutStarts & 0xffu) | ((gAudio.statInStarts & 0xffu) << 8) |
                                        ((gAudio.statOutStops & 0xffu) << 16) | ((gAudio.statInStops & 0xffu) << 24));
@@ -1297,6 +1291,7 @@ void syncDapTuning() {
 extern "C" {extern volatile int32_t native_mic_capture[8];}
 // Asks the DSP to fill capture period n.
 bool askCapture(uint64_t n) {
+    if (!audioConnected()) return false;
     (void)n;
     uint8_t b[GPR_MAX_PACKET];
     uint32_t slot;
@@ -1310,7 +1305,7 @@ bool askCapture(uint64_t n) {
 
 void stopInput();
 void startInput() {
-    if (gAudio.capturing || !gAudio.micReady || gAudio.inputBlocked || !gAudio.up || nowMs() < gAudio.inputRetry) return;
+    if (gAudio.capturing || !gAudio.micReady || gAudio.inputBlocked || !audioConnected() || nowMs() < gAudio.inputRetry) return;
     uint8_t b[GPR_MAX_PACKET];
     gAudio.capturing = true; // cleanup also covers a partially accepted start
     for (uint32_t sg : kMicUp)
@@ -1330,7 +1325,7 @@ void startInput() {
                          kPort, AR_IID_CAP_SHMEM, 1)) {stopInput(); return;}
     while (gAudio.capInFlight < gAudio.inFlightMax && askCapture(gAudio.capNext)) gAudio.capNext++;
     if (gAudio.capInFlight != gAudio.inFlightMax) {stopInput(); return;}
-    __atomic_or_fetch(&c->state, ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+    if (!publishAudioState(ShengAudioInputRunning)) return;
     setMicActive(true);
     gAudio.statInStarts++;
     native_audio_stats[14] = (int32_t)((gAudio.statOutStarts & 0xffu) | ((gAudio.statInStarts & 0xffu) << 8) |
@@ -1381,21 +1376,33 @@ void captured(const ArAnswer &a, uint32_t slot) {
     if (count) notePeak(src, count, 16);
     gAudio.capPos = t + count;
     gAudio.ctl->in_written = gAudio.capPos;
-    if (count < gAudio.periodFrames) { const uint32_t v = (uint32_t)native_audio_sync[3]; native_audio_sync[3] = (int32_t)((v & 0xffffu) | ((((v >> 16) + 1u) & 0xffffu) << 16)); }
+    if (count < gAudio.periodFrames) {
+        const uint32_t v = (uint32_t)native_audio_sync[3];
+        native_audio_sync[3] = (int32_t)(v + (1u << 16));
+    }
     gAudio.capDone++;
     gAudio.ctl->in_frames = gAudio.ctl->in_frames + count;
-    native_mic_capture[3] = native_mic_capture[3] + 1;
+    __atomic_fetch_add(&native_mic_capture[3], (uint32_t)1, __ATOMIC_RELAXED);
     if (gAudio.capturing && !gAudio.inputFault) while (gAudio.capInFlight < gAudio.inFlightMax && askCapture(gAudio.capNext)) gAudio.capNext++;
 }
 
-void handle(const ArAnswer &a) {
+int completeSlot(ArStream &stream, const ArAnswer &a, uint32_t gen, uint32_t *slot) {
+    IOSimpleLockLock(gAudio.ringLock);
+    const int result = gen == gAudio.lastObservedGen && audioConnected()
+        ? ar_stream_complete(&stream, &a, slot) : 0;
+    IOSimpleLockUnlock(gAudio.ringLock);
+    return result;
+}
+
+void handle(const ArAnswer &a, uint32_t gen) {
+    if (gen != gAudio.lastObservedGen || !audioConnected()) return;
     if (a.opcode == AR_OP_WRITE_DONE) {
         uint32_t slot;
-        const int result = ar_stream_complete(&gAudio.playback, &a, &slot);
+        const int result = completeSlot(gAudio.playback, a, gen, &slot);
         if (!result) return;
         gAudio.outputProgress = nowMs();
         if (result < 0) {native_audio_stats[1] = (int32_t)a.status; stockFault(10); gAudio.outputFault = true; return;}
-        native_audio_stats[5] = native_audio_stats[5] + 1;
+        __atomic_fetch_add(&native_audio_stats[5], (uint32_t)1, __ATOMIC_RELAXED);
         gAudio.ctl->periods_done = gAudio.ctl->periods_done + 1;
         if (a.status) {native_audio_stats[1] = (int32_t)a.status; gAudio.ctl->dsp_status = (int32_t)a.status;}
         if (gAudio.inFlight) gAudio.inFlight--;
@@ -1415,7 +1422,7 @@ void handle(const ArAnswer &a) {
         }
     } else if (a.opcode == AR_OP_READ_DONE) {
         uint32_t slot;
-        const int result = ar_stream_complete(&gAudio.capture, &a, &slot);
+        const int result = completeSlot(gAudio.capture, a, gen, &slot);
         if (!result) return;
         gAudio.inputProgress = nowMs();
         if (result < 0) {native_audio_stats[1] = (int32_t)a.status; gAudio.inputFault = true; return;}
@@ -1431,25 +1438,51 @@ void handle(const ArAnswer &a) {
 bool recoverStockOutput();
 bool recoverStockInput();
 void observeStockDspState() {
-    const uint32_t curGen = __atomic_load_n(&gAudio.channelGen, __ATOMIC_ACQUIRE);
-    if (curGen != gAudio.lastObservedGen) {
-        gAudio.lastObservedGen = curGen;
-        gAudio.sessionEpoch = 0u;
-        gAudio.handle = 0u;
-        gAudio.captureHandle = 0u;
-        gAudio.stockGraphs = false;
-        gAudio.legacyGraphs = false;
-        gAudio.micGraphMask = 0u;
-        gAudio.recoveryAttempts = 0u;
-        gAudio.inputRecoveryAttempts = 0u;
+    if (__atomic_load_n(&gAudio.channelGen, __ATOMIC_ACQUIRE) == gAudio.lastObservedGen) return;
+    if (gAudio.sessionEpoch) {
+        __atomic_and_fetch(&gAudio.ctl->state, ~(ShengAudioOutputReady | ShengAudioInputReady |
+                           ShengAudioOutputRunning | ShengAudioInputRunning), __ATOMIC_ACQ_REL);
+        // Disconnect is not a DMA fence. Idle mappings can be recreated, but
+        // outstanding buffers and unacknowledged configuration remain quarantined.
+        if (gAudio.playback.pending || gAudio.playback.poisoned ||
+            gAudio.configuration.held || gAudio.configuration.poisoned)
+            gAudio.outputMapUncertain = true;
+        if (gAudio.capture.pending || gAudio.capture.poisoned) gAudio.inputMapUncertain = true;
+        ar_stream_retire(&gAudio.playback);
+        ar_stream_retire(&gAudio.capture);
+        const bool active = gAudio.running;
+        gAudio.running = gAudio.capturing = gAudio.priming = false;
+        gAudio.outputFault = gAudio.inputFault = gAudio.hwMuted = false;
+        gAudio.inFlight = gAudio.capInFlight = 0;
+        gAudio.micReady = gAudio.stockDapEnabled = false;
+        setMicActive(false);
+        if (gAudio.stockGraphs) shutdownStockAmps();
+        else if (active) powerDownAmps();
+        gAudio.handle = gAudio.captureHandle = gAudio.micGraphMask = 0;
+        gAudio.stockGraphs = gAudio.legacyGraphs = false;
+        gAudio.outputBlocked = true;
+        gAudio.inputBlocked = gAudio.micHardwareReady;
+        gAudio.recoveryAttempts = gAudio.inputRecoveryAttempts = 0;
+        gAudio.outputRetry = gAudio.inputRetry = gAudio.stopAsked = 0;
     }
-    if (!native_stock_audio.available || __atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE)) return;
-    gAudio.outputBlocked = true;
-    gAudio.stockDapEnabled = false;
-    uint32_t clear = ShengAudioOutputReady;
-    if (gAudio.micHardwareReady) {gAudio.inputBlocked = true; gAudio.micReady = false; clear |= ShengAudioInputReady;}
-    __atomic_and_fetch(&gAudio.ctl->state, ~clear, __ATOMIC_ACQ_REL);
+    bindAudioSession();
 }
+
+bool publishAudioState(uint32_t bits) {
+    IOSimpleLockLock(gAudio.ringLock);
+    const bool valid = audioConnected();
+    if (valid) __atomic_or_fetch(&gAudio.ctl->state, bits, __ATOMIC_RELEASE);
+    IOSimpleLockUnlock(gAudio.ringLock);
+    return valid;
+}
+
+void publishAudioReady() {
+    const uint32_t ready = (gAudio.outputBlocked ? 0u : ShengAudioOutputReady) |
+        (gAudio.micReady ? ShengAudioInputReady : 0u);
+    publishAudioState(ready);
+    __atomic_store_n(&gAudio.serving, 1u, __ATOMIC_RELEASE);
+}
+bool openGraphs();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 IONotifier *gAudioSleepNotifier;
 IOReturn audioSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t);
@@ -1463,6 +1496,7 @@ void serve(uint32_t ms) {
             gAudioSleepNotifier = registerSleepWakeInterest(audioSleepWake, nullptr, nullptr);
         }
 #endif
+        const uint32_t seenWake = __atomic_load_n(&gAudio.wakeSeq, __ATOMIC_ACQUIRE);
         observeStockDspState();
         if (gAudio.running && gAudio.stockGraphs && nowMs() - gAudio.ampProgress >= 1000 && !checkStockAmps())
             gAudio.outputFault = true;
@@ -1493,6 +1527,13 @@ void serve(uint32_t ms) {
                     gAudio.inputRetry = 0;
                 }
                 if (native_stock_audio.available && (gAudio.outputBlocked || !gAudio.stockGraphs)) recoverStockOutput();
+                if (!native_stock_audio.available && gAudio.outputBlocked && !gAudio.outputMapUncertain &&
+                    !gAudio.inputMapUncertain && audioConnected() && nowMs() >= gAudio.outputRetry &&
+                    gAudio.recoveryAttempts < 3) {
+                    ++gAudio.recoveryAttempts;
+                    gAudio.outputRetry = nowMs() + 5000;
+                    if (openGraphs() && publishAudioState(ShengAudioOutputReady)) gAudio.outputBlocked = false;
+                }
                 if (gAudio.inputBlocked) recoverStockInput();
                 // The path stays up kKeepMs after the plug-in stops: the amplifiers' power-up would cut the start of the next sound.
                 if (want & ShengAudioOutputRunning) {gAudio.stopAsked = 0; if (!gAudio.running) startOutput();}
@@ -1507,7 +1548,9 @@ void serve(uint32_t ms) {
         }
         ArAnswer a;
         const uint32_t waitMs = gAudio.running || gAudio.capturing ? 100 : 1000;
-        if (ms ? nextAnswer(a, waitMs) : nextServeAnswer(a, waitMs)) handle(a);
+        uint32_t gen;
+        if (ms ? nextAnswer(a, waitMs, &gen) : nextServeAnswer(a, waitMs, seenWake, &gen)) handle(a, gen);
+        if (ms && !audioConnected()) return;
         if (end && nowMs() >= end) return;
     }
 }
@@ -1555,7 +1598,7 @@ bool openGraphs() {
         if (!command(ar_map(b, sizeof b, kPort, nextToken(), gAudio.dspAddr, kBufferBytes), b, AR_OP_MEM_MAP)) {fail(53); return false;}
         return true;
     };
-    if (open()) {gAudio.legacyGraphs = true; return true;}
+    if (open() && audioConnected()) {gAudio.legacyGraphs = true; return true;}
     ar_stream_retire(&gAudio.playback);
     bool closed = true;
     const uint32_t closeOrder[] = {AR_SG_PLAY, AR_SG_SPEAKER};
@@ -1593,21 +1636,18 @@ bool stageStockGraph() {
     const ShengStockAudio &s = native_stock_audio;
     if (!s.available || !s.subgraphs || !s.subgraph_count || s.subgraph_count > 32 ||
         gAudio.legacyGraphs || gAudio.stockGraphs || gAudio.running ||
-        gAudio.outputBlocked || gAudio.configuration.poisoned || !gAudio.up) return false;
+        gAudio.outputBlocked || gAudio.configuration.poisoned || !audioConnected()) return false;
     uint8_t packet[GPR_MAX_PACKET];
     const ArFormat input = {kRate, 16, kChannels};
     if (gAudio.outputMapUncertain) return false;
     if (!gAudio.handle) {
-        gAudio.outputMapUncertain = true;
         ArAnswer answer;
         bool answered = false;
         if (!exchange(ar_map(packet, sizeof packet, kPort, nextToken(),
-            gAudio.dspAddr, kCapOffset), packet, AR_OP_MEM_MAP, answer, &answered)) {
-            if (answered && answer.status) gAudio.outputMapUncertain = false;
+            gAudio.dspAddr, kCapOffset), packet, AR_OP_MEM_MAP, answer, &answered, &gAudio.outputMapUncertain) ||
+            !commitMap(gAudio.handle, answer.handle)) {
             gAudio.outputBlocked = true; return false;
         }
-        gAudio.handle = answer.handle;
-        if (!gAudio.handle) {gAudio.outputBlocked = true; return false;}
         gAudio.outputMapUncertain = false;
     }
     // Set before OPEN: a lost response can still have created every subgraph.
@@ -1618,7 +1658,7 @@ bool stageStockGraph() {
             s.decoder_iid, s.converter_iid, &input), packet, AR_OP_SET_CFG) &&
         command(ar_config_playback_shmem_id(packet, sizeof packet, kPort, nextToken(), s.write_iid, &input), packet, AR_OP_SET_CFG) &&
         stockDapPolicy();
-    if (configured && prepareStockAmps()) {
+    if (configured && prepareStockAmps() && audioConnected()) {
         gAudio.stockDapEnabled = true;
         gAudio.dapTuning = 0;
         IOLog("[audio-stock] staged=1 dap=0x%x default=1 source=%u/16/%u backend=48000/24/4 output=muted\n",
@@ -1661,7 +1701,7 @@ bool resetStockAmps() {
 }
 
 bool recoverStockOutput() {
-    if (!native_stock_audio.available || gAudio.legacyGraphs || gAudio.running || !gAudio.up ||
+    if (!native_stock_audio.available || gAudio.legacyGraphs || gAudio.running || !audioConnected() ||
         nowMs() < gAudio.outputRetry || gAudio.recoveryAttempts >= 3 || gAudio.outputMapUncertain) return false;
     ++gAudio.recoveryAttempts;
     gAudio.outputRetry = nowMs() + 5000;
@@ -1685,7 +1725,7 @@ bool recoverStockOutput() {
     if (!resetStockAmps()) return false;
     gAudio.outputBlocked = false;
     if (!stageStockGraph()) {gAudio.outputBlocked = true; return false;}
-    __atomic_or_fetch(&gAudio.ctl->state, ShengAudioOutputReady, __ATOMIC_ACQ_REL);
+    if (!publishAudioState(ShengAudioOutputReady)) return false;
     IOLog("[audio-stock] recovered=%u graph=staged output=muted\n", gAudio.recoveryAttempts);
     return true;
 }
@@ -1777,7 +1817,7 @@ bool swrRead(uint8_t dev, uint16_t reg, uint8_t *value) {
         }
         IODelay(50);
     }
-    native_mic_stats[14] = native_mic_stats[14] + 1;
+    __atomic_fetch_add(&native_mic_stats[14], (uint32_t)1, __ATOMIC_RELAXED);
     return false;
 }
 
@@ -1810,7 +1850,7 @@ bool closeMicGraphs(bool mic, bool capture, bool stop) {
     return ok;
 }
 bool openMicGraphs() {
-    if (!gAudio.up || gAudio.inputBlocked || !mapCaptureBuffer()) return false;
+    if (!audioConnected() || gAudio.inputBlocked || !mapCaptureBuffer()) return false;
     uint8_t b[GPR_MAX_PACKET];
     const ArFormat f = {kRate, 16, 1};
     bool mic = false, capture = false, prepared = false;
@@ -1830,7 +1870,7 @@ bool openMicGraphs() {
             if (!command(ar_graph_command(b, sizeof b, kPort, nextToken(), AR_OP_GRAPH_START, sg), b, AR_OP_GRAPH_START)) {capStage(-11); return false;}
         return true;
     };
-    if (open()) return true;
+    if (open() && audioConnected()) return true;
     closeMicGraphs(mic, capture, prepared);
     return false;
 }
@@ -1838,8 +1878,11 @@ bool openMicGraphs() {
 // Capture owns a separate map in the stock route. Fence endpoint destruction
 // and UNMAP before clearing poisoned DMA state; never reset the shared ADSP.
 bool recoverStockInput() {
-    if (!native_stock_audio.available || !gAudio.micHardwareReady || gAudio.capturing ||
-        !gAudio.up || gAudio.inputMapUncertain || nowMs() < gAudio.inputRetry ||
+    // Legacy capture can resume only after the shared playback map is back.
+    if (!native_stock_audio.available && (!gAudio.legacyGraphs || !gAudio.handle ||
+        gAudio.outputMapUncertain || gAudio.capture.poisoned)) return false;
+    if (!gAudio.micHardwareReady || gAudio.capturing ||
+        !audioConnected() || gAudio.inputMapUncertain || nowMs() < gAudio.inputRetry ||
         gAudio.inputRecoveryAttempts >= 3) return false;
     ++gAudio.inputRecoveryAttempts;
     gAudio.inputRetry = nowMs() + 5000;
@@ -1858,8 +1901,9 @@ bool recoverStockInput() {
     stopInput();
     if (gAudio.inputBlocked) return false;
     gAudio.micReady = true;
-    __atomic_or_fetch(&gAudio.ctl->state, ShengAudioInputReady, __ATOMIC_ACQ_REL);
-    IOLog("[audio-stock] capture-recovered=%u map=separate\n", gAudio.inputRecoveryAttempts);
+    if (!publishAudioState(ShengAudioInputReady)) return false;
+    IOLog("[audio] capture-recovered=%u separate-map=%u\n", gAudio.inputRecoveryAttempts,
+          native_stock_audio.available ? 1u : 0u);
     return true;
 }
 bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
@@ -1942,9 +1986,10 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
     const uint64_t deadline = nowMs() + 5000;
     while (native_mic_capture[0] > 0 && back < 200 && nowMs() < deadline) {
         ArAnswer a;
-        if (!nextAnswer(a, 1000)) {capStage(-12); break;}
+        uint32_t gen;
+        if (!nextAnswer(a, 1000, &gen)) {capStage(-12); break;}
         uint32_t slot;
-        const int result = ar_stream_complete(&gAudio.capture, &a, &slot);
+        const int result = completeSlot(gAudio.capture, a, gen, &slot);
         if (!result) {
             if (ar_stream_error(&gAudio.capture, &a)) {native_mic_capture[1] = (int32_t)a.status; capStage(-12); break;}
             continue;
@@ -1960,7 +2005,7 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
             if (v) ++nonzero;
         }
         native_mic_capture[3] = (int32_t)++back;
-        native_mic_capture[4] = native_mic_capture[4] + (int32_t)a.data_bytes;
+        __atomic_fetch_add(&native_mic_capture[4], (uint32_t)(int32_t)a.data_bytes, __ATOMIC_RELAXED);
         native_mic_capture[5] = peak;
         native_mic_capture[6] = samples ? (int32_t)(sum / samples) : 0;
         native_mic_capture[7] = nonzero;
@@ -2120,7 +2165,7 @@ void audioThread(void *, wait_result_t) {
     static const ShengAdspClient client = {dspState, dspReceive};
     gAudio.channel = sheng_adsp_channel("adsp_apps", kIntentSize, kIntentCount, 0, &client, nullptr);
     if (!gAudio.channel) {fail(50); return;}
-    if (!waitUp(60000)) {fail(51); return;}
+    if (!waitUp(60000) || !bindAudioSession()) {fail(51); return;}
     stage(51);
     if (!dspReady()) return;
     probeAudioModules();
@@ -2132,10 +2177,7 @@ void audioThread(void *, wait_result_t) {
     if (gAudio.toneMs && !gAudio.outputBlocked) playTone();
     if (gAudio.mode & 4) micBringUp();
     if (!publishService()) {fail(58); return;}
-    const uint32_t ready = (gAudio.outputBlocked ? 0u : ShengAudioOutputReady) |
-        (gAudio.micReady ? ShengAudioInputReady : 0u);
-    __atomic_or_fetch(&gAudio.ctl->state, ready, __ATOMIC_RELEASE);
-    __atomic_store_n(&gAudio.serving, 1u, __ATOMIC_RELEASE);
+    publishAudioReady();
     native_audio_stats[15] = (int32_t)(nowMs() - start);
     stage(60);
     if (gAudio.mode & 8) {
@@ -2266,12 +2308,12 @@ extern "C" void sheng_audio_probe(void) {
     gAudio.leadFrames = leadMs * (kRate / 1000u);
     gAudio.inLeadFrames = inLeadMs * (kRate / 1000u);
     native_audio_stats[0] = 1;
-    if (!sheng_adsp_channel || !sheng_adsp_channel_epoch || !sheng_adsp_send_epoch) {fail(1); return;}
-    gAudio.lock = IOLockAlloc();
+    if (!sheng_adsp_channel || !sheng_adsp_channel_epoch || !sheng_adsp_send_epoch ||
+        !sheng_adsp_send_tracked || !sheng_adsp_cancel_req_id) {fail(1); return;}
     gAudio.ringLock = IOSimpleLockAlloc();
     gAudio.ring = static_cast<Audio::RingSlot *>(IOMallocZeroData(sizeof(Audio::RingSlot) * kRing));
     gAudio.ampRuntime = static_cast<Cs35HaloRuntime *>(IOMallocZeroData(sizeof(Cs35HaloRuntime) * CS35_AMPS));
-    if (!gAudio.lock || !gAudio.ringLock || !gAudio.ring || !gAudio.ampRuntime) {fail(2); return;}
+    if (!gAudio.ringLock || !gAudio.ring || !gAudio.ampRuntime) {fail(2); return;}
     thread_t thread;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // Run above BASEPRI_VM (91) so 1 ms ADSP period servicing is not starved by VM compression,

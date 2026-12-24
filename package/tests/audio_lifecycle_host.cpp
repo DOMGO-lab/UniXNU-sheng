@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include "ShengAudioStream.h"
+#include "ShengAdsp.h"
 #include "ShengCs35l43.h"
 #include "ShengStockAudio.h"
 #include "ShengCs35Halo.h"
@@ -35,7 +36,7 @@ static uint64_t mach_absolute_time(){return clockMs*1000000;}
 static void nanoseconds_to_absolutetime(uint64_t n,uint64_t *v){*v=n;}
 static void cacheClean(const void *,size_t){}
 static void syncPlayback(){}
-static void syncCapture(){}
+static int64_t gBaseCapture;
 static void notePeak(const int16_t *,uint32_t,uint32_t){}
 static int32_t native_audio_stats[16],native_mic_capture[8],native_audio_sync[5];
 static uint32_t native_audio_amps[6][4];
@@ -59,7 +60,13 @@ static ShengAudioControl control;
 static uint8_t dma[kBufferBytes];
 static int16_t playbackRing[kRingFrames*2],captureRing[kRingFrames];
 static struct {
-    uint32_t token,handle,captureHandle,up,want,serving;
+    void *ringLock;
+    ShengAdspChannel *channel;
+    struct Slot {uint32_t length,gen;uint8_t data[GPR_MAX_PACKET];} *ring;
+    uint32_t ringHead,ringCount,wakeSeq,sleepSeq,sleepRequested,sleepAcked,rxOverflow,rxRejected;
+    bool wasSleeping;
+    uint64_t stopAsked;
+    uint32_t token,handle,captureHandle,up,want,serving,toneMs,atten,mode;
     uint32_t statOutStarts,statOutStops,statInStarts,statInStops;
     uint32_t channelGen,lastObservedGen;
     uint64_t sessionEpoch;
@@ -83,14 +90,38 @@ static ShengStockAudio descriptor;
 #define native_stock_audio descriptor
 struct Record {uint32_t opcode;std::vector<uint8_t> wire;};
 static std::vector<Record> commands,sends;
-static void handle(const ArAnswer &);
+static void handle(const ArAnswer &,uint32_t gen=gAudio.lastObservedGen);
+static bool wireMode, exitAtWait, sleepOnMute;
+static int wireMap,swapAtCommit;
+static uint64_t epoch,waitUntil;
+static int32_t native_mic_stats[16],native_audio_passed;
+static constexpr uint32_t kKeepMs=5000,kMessage=GPR_MAX_PACKET,kCfgOffset=16384,kCfgBytes=16384;
+static constexpr int kMillisecondScale=1,THREAD_UNINT=0,THREAD_AWAKENED=0,THREAD_CONTINUE_NULL=0;
+static void dspState(void *,int);
+static void IOSimpleLockLock(void *) {
+    if(swapAtCommit && --swapAtCommit==0){dspState(nullptr,0);++epoch;dspState(nullptr,1);}
+}
+static void IOSimpleLockUnlock(void *) {}
+static void thread_wakeup(void *) {}
+static void clock_interval_to_deadline(uint32_t ms,int,uint64_t *end){*end=clockMs+ms;}
+static void assert_wait_deadline(void *,int,uint64_t end){waitUntil=end;}
+struct Idle {};
+static void thread_block(int){if(exitAtWait && waitUntil > clockMs + 10)throw Idle{};clockMs=waitUntil;}
+static void clear_wait(int,int){}
+static int current_thread(){return 0;}
+uint64_t sheng_adsp_channel_epoch(ShengAdspChannel *) { return epoch; }
+namespace wire {
+    bool stockCommand(uint32_t,const uint8_t *,uint32_t);
+    bool nextServeAnswer(ArAnswer &,uint32_t,uint32_t,uint32_t *);
+}
+using wire::nextServeAnswer;
 static bool submit(uint64_t);
 static void stopOutput();
 static void stopInput();
 static bool command(uint32_t,const uint8_t *,uint32_t);
-static bool exchange(uint32_t,const uint8_t *,uint32_t,ArAnswer &,bool * = nullptr);
+static bool exchange(uint32_t,const uint8_t *,uint32_t,ArAnswer &,bool * = nullptr,bool * = nullptr);
 static bool send(const uint8_t *,uint32_t);
-static bool nextAnswer(ArAnswer &,uint32_t);
+static bool nextAnswer(ArAnswer &,uint32_t,uint32_t *);
 static void pumpStockPlayback();
 static bool stageStockGraph();
 static ArAnswer completion(const ArStream &s,unsigned slot){
@@ -130,10 +161,17 @@ extern "C" int cs35_halo_output(const Cs35HaloIo *io,Cs35HaloRuntime *r){
     } else {
         CHECK(gAudio.running && !gAudio.priming);
     }
-    if(dropDsp)gAudio.up=0;
+    if(dropDsp)dspState(nullptr,0);
     return phase(io,r,Cs35HaloPlaying,Cs35HaloAudible,outputs,"output");
 }
 extern "C" int cs35_halo_mute(const Cs35HaloIo *io,Cs35HaloRuntime *r){
+    if (sleepOnMute) {
+        sleepOnMute=false;
+        gAudio.sleepRequested=1;
+        ++gAudio.sleepSeq;
+        ++gAudio.wakeSeq;
+        thread_wakeup(&gAudio.ringCount);
+    }
     CHECK(r->phase==Cs35HaloAudible || r->phase==Cs35HaloPlaying);
     return phase(io,r,r->phase,Cs35HaloPlaying,mutes,"mute");
 }
@@ -148,12 +186,52 @@ extern "C" int cs35_halo_shutdown(const Cs35HaloIo *io,Cs35HaloRuntime *r){
     bool ok=amp!=shutdownFailure && r->phase!=Cs35HaloPoisoned;r->phase=ok?Cs35HaloIdle:Cs35HaloPoisoned;return ok;
 }
 static const uint8_t *lastStock;
-static bool stockCommand(uint32_t opcode,const uint8_t *data,uint32_t){
+static bool stockCommand(uint32_t opcode,const uint8_t *data,uint32_t bytes){
+    if(wireMode)return wire::stockCommand(opcode,data,bytes);
     lastStock=data;
     CHECK(opcode==AR_OP_GRAPH_OPEN || opcode==AR_OP_SET_CFG);return int(++stockCalls)!=stockFailure;
 }
 static void stockFault(uint32_t, int = -1) {}
+static void stage(int value) { native_audio_stats[0]=value; }
+static void probeAudioModules() {}
+static void micBringUp() { CHECK(false); }
+static bool publishService() { return !gAudio.serving && gAudio.handle && !gAudio.running; }
+static int32_t native_audio_service[8];
+static constexpr int16_t kSine[64]={};
 #include "audio-lifecycle-production.inc"
+namespace wire {
+#define nextAnswer receiveWireAnswer
+#define exchange exchangeWire
+#include "audio-wire.inc"
+#undef nextAnswer
+#undef exchange
+}
+int sheng_adsp_cancel_req_id(ShengAdspChannel *,uint64_t){return 0;}
+int sheng_adsp_send_tracked(ShengAdspChannel *,const void *bytes,uint32_t n,uint64_t ep,
+                            uint64_t,uint64_t id,uint64_t,ShengAdspTx *ticket) {
+    GprPacket p{};
+    CHECK(ep==epoch && gpr_decode((const uint8_t *)bytes,n,&p)==GprOk && id==p.token);
+    commands.push_back({p.opcode,{}});
+    if(p.opcode==AR_OP_MEM_MAP && wireMap==1)return -1;
+    sheng_adsp_complete(ticket,SHENG_TX_SUBMITTED);
+    if(p.opcode==AR_OP_MEM_MAP && wireMap==2)return 0;
+    GprPacket a{};
+    a.version=GPR_VERSION;a.header_bytes=GPR_HEADER_BYTES;a.src_domain=GPR_DOMAIN_ADSP;a.dst_domain=GPR_DOMAIN_APPS;
+    a.src_port=p.dst_port;a.dst_port=p.src_port;a.token=p.token;a.opcode=GPR_OP_BASIC_RESULT;
+    uint32_t payload[6]={p.opcode};
+    uint32_t size=8;
+    if(p.opcode==AR_OP_MEM_MAP) {
+        a.opcode=AR_OP_MEM_MAP_DONE;size=4;payload[0]=ar_oob_word(p.payload+8)==uint32_t(gAudio.dspAddr)?7:9;
+    } else if(p.opcode==AR_OP_GET_CFG) {
+        a.opcode=AR_OP_GET_CFG_DONE;size=24;payload[0]=0;payload[1]=descriptor.dap_iid;
+        payload[2]=0x10904;payload[3]=4;payload[5]=1;
+    }
+    uint8_t packet[kMessage];
+    const auto len=gpr_encode(packet,sizeof packet,&a,(const uint8_t *)payload,size);
+    CHECK(len);dspReceive(nullptr,packet,len);
+    if(p.opcode==AR_OP_MEM_MAP && wireMap==3)swapAtCommit=2;
+    return 0;
+}
 static bool record(uint32_t n,const uint8_t *b,uint32_t opcode){
     GprPacket p={};CHECK(gpr_decode(b,n,&p)==GprOk && p.opcode==opcode);
     commands.push_back({opcode,std::vector<uint8_t>(b,b+n)});events.push_back("cmd"+std::to_string(opcode));
@@ -161,9 +239,12 @@ static bool record(uint32_t n,const uint8_t *b,uint32_t opcode){
     return p.token && int(commands.size())!=commandFailure;
 }
 static bool command(uint32_t n,const uint8_t *b,uint32_t opcode){
+    if(wireMode)return wire::command(n,b,opcode);
     bool ok=record(n,b,opcode);if(ok && opcode==AR_OP_MEM_MAP)gAudio.handle=7;return ok;
 }
-static bool exchange(uint32_t n,const uint8_t *b,uint32_t opcode,ArAnswer &a,bool *answered){
+static bool exchange(uint32_t n,const uint8_t *b,uint32_t opcode,ArAnswer &a,bool *answered,bool *uncertain){
+    if(wireMode)return wire::exchangeWire(n,b,opcode,a,answered,uncertain);
+    if(uncertain)*uncertain=exchangeFailure==1;
     bool ok=record(n,b,opcode);a={};if(answered)*answered=exchangeFailure!=1;
     if(exchangeFailure){a.status=exchangeFailure==2?5:0;return false;}
     if(!ok)return false;
@@ -176,21 +257,66 @@ static bool exchange(uint32_t n,const uint8_t *b,uint32_t opcode,ArAnswer &a,boo
         case 8:a.params[0].payload_offset=5;break;case 9:a.payload_bytes=3;break;case 10:a.payload[0]=0;break;case 11:a.params[0].payload_offset=UINT32_MAX;break;case 12:a.param_count=2;break;}
     return true;
 }
-static bool send(const uint8_t *b,uint32_t n){
+static bool recordData(const uint8_t *b,uint32_t n){
     GprPacket p={};CHECK(gpr_decode(b,n,&p)==GprOk);sends.push_back({p.opcode,std::vector<uint8_t>(b,b+n)});
     if(p.opcode==AR_OP_WRITE){CHECK(p.dst_port==gAudio.playback.endpoint);
         if(gAudio.priming){static const uint8_t zero[kPeriodBytes]={0};const uint32_t offset=ar_oob_word(p.payload)-uint32_t(gAudio.dspAddr);CHECK(offset+kPeriodBytes<=kCapOffset);CHECK(!std::memcmp(dma+offset,zero,kPeriodBytes));}}
     return p.token && int(sends.size())!=sendFailure;
 }
-static bool nextAnswer(ArAnswer &a,uint32_t ms){
+int sheng_adsp_send_epoch(ShengAdspChannel *,const void *b,uint32_t n,uint64_t ep) {
+    CHECK(ep && ep==epoch);
+    if (!recordData((const uint8_t *)b,n)) return -1;
+    GprPacket q{};
+    CHECK(gpr_decode((const uint8_t *)b,n,&q)==GprOk);
+    if(q.opcode==GPR_OP_APM_GET_SPF_STATE) {
+        GprPacket p{};
+        p.version=GPR_VERSION;p.header_bytes=GPR_HEADER_BYTES;
+        p.src_domain=q.dst_domain;p.dst_domain=q.src_domain;
+        p.src_port=q.dst_port;p.dst_port=q.src_port;p.token=q.token;p.opcode=GPR_OP_APM_SPF_STATE;
+        uint32_t ready=1;
+        uint8_t reply[kMessage];
+        const auto size=gpr_encode(reply,sizeof reply,&p,(const uint8_t *)&ready,sizeof ready);
+        CHECK(size);
+        dspReceive(nullptr,reply,size);
+    }
+    return 0;
+}
+static bool send(const uint8_t *b,uint32_t n){
+    return wireMode?wire::send(b,n):recordData(b,n);
+}
+static void sendWriteDone() {
+    for (unsigned i=0;i<kSlots;++i) if (gAudio.playback.slot[i].active) {
+        const auto a=completion(gAudio.playback,i);
+        GprPacket p{};
+        p.version=GPR_VERSION;p.header_bytes=GPR_HEADER_BYTES;
+        p.src_domain=a.src_domain;p.dst_domain=a.dst_domain;
+        p.src_port=a.src_port;p.dst_port=a.dst_port;p.token=a.token;p.opcode=a.opcode;
+        uint32_t payload[]={uint32_t(a.address),uint32_t(a.address>>32),a.handle,0};
+        uint8_t packet[kMessage];
+        const auto n=gpr_encode(packet,sizeof packet,&p,(const uint8_t *)payload,sizeof payload);
+        CHECK(n);
+        dspReceive(nullptr,packet,n);
+        return;
+    }
+    CHECK(false);
+}
+static bool nextAnswer(ArAnswer &a,uint32_t ms,uint32_t *gen){
+    if(wireMode) {
+        if(autoProgress && gAudio.priming && ms==10) sendWriteDone();
+        return wire::receiveWireAnswer(a,ms,gen);
+    }
+    *gen=gAudio.lastObservedGen;
     clockMs+=ms;
     if(autoProgress && gAudio.playback.active)for(unsigned i=0;i<kSlots;++i)if(gAudio.playback.slot[i].active){a=completion(gAudio.playback,i);return true;}
     return false;
 }
-static void reset(bool stock=false){
+static void reset(bool stock=false,bool cold=false){
     gAudio={};control={};descriptor={};std::memset(dma,0,sizeof dma);std::memset(playbackRing,0,sizeof playbackRing);std::memset(captureRing,0,sizeof captureRing);
     std::memset(native_audio_stats,0,sizeof native_audio_stats);std::memset(native_mic_capture,0,sizeof native_mic_capture);
-    native_audio_stats[6]=63;gAudio.up=1;gAudio.handle=7;gAudio.captureHandle=9;gAudio.dspAddr=0x1d0000000ULL;
+    static decltype(gAudio)::Slot ring[kRing];
+    wireMode=exitAtWait=false;wireMap=swapAtCommit=0;epoch=1;gAudio.ring=ring;
+    dspState(nullptr,1);if(!cold) CHECK(bindAudioSession());
+    native_audio_stats[6]=63;gAudio.handle=7;gAudio.captureHandle=9;gAudio.dspAddr=0x1d0000000ULL;
     gAudio.bufferVa=dma;gAudio.out=playbackRing;gAudio.in=captureRing;gAudio.ctl=&control;gAudio.micReady=true;gAudio.micHardwareReady=true;gAudio.micGraphMask=3;
     gAudio.ampReset=1;gAudio.serving=1;clockMs=100;commands.clear();sends.clear();events.clear();
     gAudio.periodFrames=kPeriodFrames;gAudio.periodBytes=kPeriodBytes;gAudio.capBytes=kCapBytes;gAudio.inFlightMax=kInFlight;
@@ -208,7 +334,119 @@ static void reset(bool stock=false){
 }
 static void stage(){CHECK(stageStockGraph());CHECK(gAudio.stockGraphs && gAudio.stockDapEnabled && loads==6 && !starts && !outputs);}
 static void start(){autoProgress=true;startOutput();CHECK(gAudio.running && !gAudio.priming && outputs==6 && gAudio.first==gAudio.done && !control.out_frames);}
+static void idleTurn() {
+    exitAtWait=true;
+    try { serve(0); CHECK(false); } catch (const Idle &) {}
+    exitAtWait=false;
+}
+static void wireStartup(bool stock,bool cold=false) {
+    reset(stock,cold);
+    wireMode=true;
+    control.state=0;
+    gAudio.handle=gAudio.captureHandle=gAudio.serving=gAudio.micGraphMask=0;
+    gAudio.micReady=false;
+    static const uint32_t cfg[]={1,2,8,0,1,0};
+    descriptor.graph=descriptor.calibration=descriptor.enable={(const uint8_t *)cfg,sizeof cfg};
+    CHECK(gAudio.channelGen==1);
+    if(cold) CHECK(!gAudio.lastObservedGen && !gAudio.sessionEpoch);
+    else CHECK(gAudio.lastObservedGen==1 && gAudio.sessionEpoch==1);
+}
+static void testWireLifecycle() {
+    for (bool stock : {false,true}) {
+        // Start at the first up callback and execute the audioThread startup
+        // sequence, including the optional tone before service publication.
+        wireStartup(stock,true);
+        gAudio.toneMs=1;
+        autoProgress=true;
+        startup();
+        CHECK(gAudio.serving && gAudio.statOutStarts==1 && gAudio.statOutStops==1);
+        CHECK(!gAudio.running && !gAudio.outputBlocked && gAudio.handle==7);
+
+        wireStartup(stock,true);
+        startup();
+        CHECK(gAudio.serving && gAudio.lastObservedGen==1 && gAudio.sessionEpoch==1);
+        CHECK(gAudio.handle==7 && gAudio.stockGraphs==stock && gAudio.legacyGraphs!=stock);
+        if (stock) CHECK(mapCaptureBuffer() && gAudio.captureHandle==9);
+        const auto count=commands.size();
+        idleTurn();
+        CHECK((control.state & ShengAudioOutputReady) && commands.size()==count && gAudio.handle==7);
+        CHECK(gAudio.stockGraphs==stock && gAudio.legacyGraphs!=stock);
+        gAudio.tone=true;
+        autoProgress=true;
+        startOutput();
+        CHECK(gAudio.running && gAudio.playback.pending);
+        autoProgress=false;
+        serve(1);
+        CHECK(gAudio.running && gAudio.handle==7 && gAudio.playback.active);
+        CHECK(openMicGraphs());
+        gAudio.micReady=true;
+        startInput();
+        CHECK(gAudio.capturing && gAudio.capture.pending);
+        auto stale=completion(gAudio.playback,0);
+        const auto oldGen=gAudio.channelGen;
+        const auto oldDone=gAudio.done;
+        const auto n=sends.size();
+        sendWriteDone();
+        swapAtCommit=2; // Connection changes between ring copy and completeSlot.
+        gAudio.want=ShengAudioOutputRunning|ShengAudioInputRunning;
+        idleTurn();
+        CHECK(gAudio.channelGen==oldGen+2);
+        handle(stale,oldGen);
+        CHECK(gAudio.done==oldDone && sends.size()==n);
+        idleTurn();
+        CHECK(!gAudio.running && !gAudio.capturing && !gAudio.inFlight && !gAudio.capInFlight);
+        CHECK(!gAudio.playback.pending && !gAudio.capture.pending && !gAudio.micReady);
+        CHECK(!gAudio.handle && !gAudio.captureHandle && !gAudio.micGraphMask);
+        CHECK(!gAudio.stockGraphs && !gAudio.legacyGraphs && gAudio.sessionEpoch==2);
+        CHECK(gAudio.outputMapUncertain && gAudio.inputMapUncertain && !(control.state & 15));
+
+        wireStartup(stock,true);
+        startup();
+        dspState(nullptr,0);
+        ++epoch;
+        dspState(nullptr,1);
+        idleTurn(); // Idle mappings have no outstanding DMA.
+        CHECK(gAudio.sessionEpoch==2 && gAudio.handle && gAudio.micReady);
+        CHECK((control.state & (ShengAudioOutputReady|ShengAudioInputReady))==
+              (ShengAudioOutputReady|ShengAudioInputReady));
+    }
+    wireStartup(true);
+    CHECK(stageStockGraph());
+    publishAudioReady();
+    start();
+    autoProgress=false;
+    control.state|=kAudioOutputMuted;
+    sleepOnMute=true; // syncOutputMute runs after the sleepRequested check in serve.
+    idleTurn();
+    CHECK(!sleepOnMute && gAudio.sleepAcked==1 && !gAudio.running);
+
+    wireStartup(true);
+    wireMap=1;
+    CHECK(!stageStockGraph() && !gAudio.outputMapUncertain);
+    wireMap=0;
+    CHECK(recoverStockOutput() && gAudio.handle==7);
+    wireStartup(true);
+    wireMap=2;
+    CHECK(!stageStockGraph() && gAudio.outputMapUncertain && !recoverStockOutput());
+    wireStartup(true);
+    wireMap=3;
+    CHECK(!stageStockGraph() && !gAudio.handle && gAudio.channelGen==3);
+    wireStartup(true);
+    wireMap=1;
+    CHECK(!mapCaptureBuffer() && !gAudio.inputMapUncertain);
+    wireMap=0;
+    CHECK(recoverStockInput() && gAudio.captureHandle==9);
+}
 int main(){
+    testWireLifecycle();
+    reset();
+    native_audio_sync[3]=INT32_MAX;
+    gAudio.capDone=settlePeriods()+1;
+    gAudio.capPos=5000;
+    gBaseCapture=0;
+    syncCapture();
+    CHECK(native_audio_sync[3]==0x7fff0000 && control.cap_resyncs==1);
+    native_audio_sync[3]=0;
     // Accepted legacy route and DMA fencing remain unchanged without stock inputs.
     reset();startOutput();CHECK(gAudio.running && gAudio.inFlight==4 && gAudio.playback.pending==4);
     CHECK(ampCalls==6 && commands.size()==4 && sends.size()==4 && control.state&ShengAudioOutputRunning);
@@ -268,10 +506,10 @@ int main(){
     reset(true);gAudio.handle=0;exchangeFailure=2;CHECK(!stageStockGraph() && !gAudio.outputMapUncertain);exchangeFailure=0;CHECK(recoverStockOutput());
     reset(true);stage();gAudio.outputBlocked=true;for(int n=0;n<3;++n){commandFailure=int(commands.size())+2;CHECK(!recoverStockOutput());clockMs+=5000;}
     size_t count=commands.size();CHECK(!recoverStockOutput() && commands.size()==count);
-    reset(true);stage();gAudio.up=0;observeStockDspState();
+    reset(true);stage();dspState(nullptr,0);observeStockDspState();
     CHECK(gAudio.outputBlocked && gAudio.inputBlocked && !gAudio.stockDapEnabled && !gAudio.micReady);
     CHECK(!(control.state&(ShengAudioOutputReady|ShengAudioInputReady)));
-    reset();gAudio.up=0;observeStockDspState();CHECK(!gAudio.outputBlocked && !gAudio.inputBlocked);
+    reset();dspState(nullptr,0);observeStockDspState();CHECK(gAudio.outputBlocked && gAudio.inputBlocked);
     // Capture has its own map and recovery does not touch output graph, amps or map.
     reset(true);gAudio.captureHandle=0;CHECK(mapCaptureBuffer() && gAudio.captureHandle && gAudio.handle==7);
     reset(true);gAudio.captureHandle=0;exchangeFailure=1;CHECK(!mapCaptureBuffer() && gAudio.inputMapUncertain);CHECK(!recoverStockInput());

@@ -18,19 +18,28 @@ def function(signature):
         end += 1
     return source[start:end]
 
-signatures = ('uint32_t nextToken(', 'uint32_t captureMapHandle(', 'bool mapCaptureBuffer(',
+signatures = ('void dspState(', 'void dspReceive(', 'bool audioConnected(', 'bool bindAudioSession(',
+              'bool commitMap(', 'bool publishAudioState(uint32_t bits) {', 'void publishAudioReady(',
+              'int completeSlot(', 'int64_t driftLimit(', 'uint64_t settlePeriods(', 'void syncCapture(',
+              'uint32_t nextToken(', 'uint32_t captureMapHandle(', 'bool mapCaptureBuffer(',
               'void pumpStockPlayback() {', 'bool shutdownStockAmps(', 'bool prepareStockAmps(',
               'bool setupAmps(', 'bool playStockAmps(', 'bool outputStockAmps(', 'bool muteStockAmps(',
               'bool unmuteStockAmps(', 'bool pauseStockAmps(', 'bool checkStockAmps(',
               'bool submit(', 'bool graphs(', 'bool powerUpAmps(', 'void startOutput(', 'void stopOutput() {',
               'void syncOutputMute(', 'void syncAmpSolo(', 'void syncDapTuning(',
               'bool askCapture(', 'void startInput(', 'void stopInput() {', 'void captured(',
-              'void handle(const ArAnswer &a) {', 'void observeStockDspState(', 'bool openGraphs(', 'bool stockDapPolicy(',
+              'void handle(const ArAnswer &a, uint32_t gen) {', 'void observeStockDspState(', 'bool openGraphs() {', 'bool stockDapPolicy(',
               'bool stageStockGraph(', 'bool resetStockAmps(', 'bool recoverStockOutput() {',
-              'bool closeMicGraphs(', 'bool openMicGraphs(', 'bool recoverStockInput() {')
+              'bool closeMicGraphs(', 'bool openMicGraphs(', 'bool recoverStockInput() {', 'void serve(',
+              'bool waitUp(', 'bool dspReady(', 'void playTone(')
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp)
-    (out / 'audio-lifecycle-production.inc').write_text('\n\n'.join(function(s) for s in signatures) + '\n')
+    wire = ('bool send(', 'bool nextAnswer(', 'bool nextServeAnswer(', 'bool exchange(', 'bool command(', 'bool stockCommand(')
+    (out / 'audio-wire.inc').write_text('\n\n'.join(function(s) for s in wire))
+    thread = function('void audioThread(')
+    startup = thread[thread.index('    if (!waitUp('):thread.index('    native_audio_stats[15]')]
+    (out / 'audio-lifecycle-production.inc').write_text(
+        '\n\n'.join(function(s) for s in signatures) + '\nvoid startup() {\n' + startup + '}\n')
     common = ['-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined', '-I', str(PACKAGE)]
     objects = []
     for name in ('ShengGpr', 'ShengAudioReach', 'ShengCs35l43'):

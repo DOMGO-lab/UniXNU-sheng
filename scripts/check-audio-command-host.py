@@ -24,7 +24,8 @@ def function(signature):
     return source[start:end]
 
 
-signatures = ('void dspReceive(', 'bool nextAnswer(', 'uint32_t nextToken(', 'bool send(', 'bool exchange(', 'bool command(', 'int queryModuleVersion(', 'bool dspReady(')
+signatures = ('void dspState(', 'void dspReceive(', 'bool audioConnected(', 'bool bindAudioSession(',
+              'bool commitMap(', 'bool nextAnswer(', 'bool nextServeAnswer(', 'uint32_t nextToken(', 'bool send(', 'bool exchange(', 'bool command(', 'int queryModuleVersion(', 'bool dspReady(')
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp)
     (out / 'audio-command-production.inc').write_text('\n\n'.join(function(s) for s in signatures) + '\n')

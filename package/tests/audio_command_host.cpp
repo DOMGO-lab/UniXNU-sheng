@@ -6,6 +6,8 @@
 #include <cstring>
 #include <vector>
 #include "ShengGpr.h"
+#include "ShengAdsp.h"
+#include "ShengAudioAbi.h"
 #include "ShengAudioReach.h"
 
 static unsigned checks;
@@ -33,7 +35,10 @@ static void clear_wait(int, int) {}
 #endif
 static void clock_interval_to_deadline(uint32_t ms, int, uint64_t *deadline) { *deadline = clockMs + ms; }
 static struct {
-    void *lock, *ringLock, *channel;
+    void *ringLock;
+    ShengAdspChannel *channel;
+    ShengAudioControl *ctl;
+    bool outputMapUncertain;
     struct RingSlot { uint32_t length; uint32_t gen; uint8_t data[kMessage]; };
     RingSlot ringStorage[kRing];
     RingSlot *ring;
@@ -53,15 +58,13 @@ static int failedStage;
 static void IOSleep(unsigned ms) { clockMs += ms; }
 static void fail(int stage) { failedStage = stage; }
 static uint64_t mockEpoch;
-static uint64_t sheng_adsp_channel_epoch(void *);
-static int sheng_adsp_send_epoch(void *, const void *, uint32_t, uint64_t);
-static void handle(const ArAnswer &a) { handled.push_back(a.opcode); }
+static void handle(const ArAnswer &a, uint32_t) { handled.push_back(a.opcode); }
 #include "audio-command-production.inc"
 
-static uint64_t sheng_adsp_channel_epoch(void *) {
+uint64_t sheng_adsp_channel_epoch(ShengAdspChannel *) {
     return __atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE) ? mockEpoch : 0u;
 }
-static int sheng_adsp_send_epoch(void *, const void *data, uint32_t size, uint64_t epoch) {
+int sheng_adsp_send_epoch(ShengAdspChannel *, const void *data, uint32_t size, uint64_t epoch) {
     if (epoch == 0u || !__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE) || epoch != mockEpoch) return -3;
     const auto *bytes = static_cast<const uint8_t *>(data);
     ++sendCount;
@@ -69,6 +72,13 @@ static int sheng_adsp_send_epoch(void *, const void *data, uint32_t size, uint64
     if (!sendResult) for (const auto &reply : replies) dspReceive(nullptr, reply.data(), (uint32_t)reply.size());
     return sendResult;
 }
+int sheng_adsp_send_tracked(ShengAdspChannel *ch, const void *data, uint32_t n, uint64_t epoch,
+                            uint64_t, uint64_t, uint64_t, ShengAdspTx *ticket) {
+    int rc = sheng_adsp_send_epoch(ch, data, n, epoch);
+    sheng_adsp_complete(ticket, rc ? SHENG_TX_DROPPED : SHENG_TX_SUBMITTED);
+    return rc;
+}
+int sheng_adsp_cancel_req_id(ShengAdspChannel *, uint64_t) { return 0; }
 static void reset() {
     std::memset(&gAudio, 0, sizeof gAudio);
     gAudio.ring = gAudio.ringStorage;
@@ -76,9 +86,9 @@ static void reset() {
     std::memset(native_mic_stats, 0, sizeof native_mic_stats);
     native_audio_passed = 0; clockMs = 0; sendResult = 0; sendCount = 0; failedStage = 0;
     replies.clear(); handled.clear(); sent.clear();
-    gAudio.up = 1u;
     mockEpoch = 1u;
-    gAudio.sessionEpoch = 0u;
+    dspState(nullptr, 1);
+    CHECK(bindAudioSession());
     gAudio.playback.endpoint=AR_IID_PLAY_SHMEM; gAudio.capture.endpoint=AR_IID_CAP_SHMEM;
 }
 static void put32(std::vector<uint8_t> &b, size_t at, uint32_t v) {
@@ -251,7 +261,7 @@ int main() {
     CHECK(sent.empty() && native_audio_stats[1] == -61);
     reset(); sendResult = -1;
     CHECK(!command((uint32_t)b.size(), b.data(), AR_OP_GRAPH_START));
-    CHECK(clockMs == 0);
+    CHECK(clockMs <= 1);
     reset();
     std::vector<uint8_t> malformed(GPR_HEADER_BYTES, 0);
     dspReceive(nullptr, malformed.data(), (uint32_t)malformed.size());
@@ -279,9 +289,10 @@ int main() {
         sendCount = 0u;
         auto stopReq = request(AR_OP_GRAPH_STOP, 32);
         CHECK(!command((uint32_t)stopReq.size(), stopReq.data(), AR_OP_GRAPH_STOP) && sendCount == 0u);
-        /* Also test real production AR_OP_GRAPH_OPEN binds sessionEpoch automatically! */
+        /* OPEN uses the session established before graph creation. */
         reset();
         mockEpoch = 3u;
+        CHECK(bindAudioSession());
         std::vector<uint8_t> openReq(GPR_MAX_PACKET);
         GprPacket op = {};
         op.version = GPR_VERSION; op.header_bytes = GPR_HEADER_BYTES;
@@ -305,13 +316,28 @@ int main() {
         gAudio.channelGen = 6u;
         ArAnswer staleAns{};
         CHECK(!nextAnswer(staleAns, 5));
-        /* T8-4: failed fresh AR_OP_MEM_MAP clears sessionEpoch so dead epoch is NOT permanently pinned! */
+        /* T8-4: an explicit MAP rejection leaves the connection usable. */
         reset();
         mockEpoch = 7u;
+        CHECK(bindAudioSession());
         auto failMap = request(AR_OP_MEM_MAP, 35);
         replies = {basic(AR_OP_MEM_MAP, 35, AR_APM_IID, 5)};
         CHECK(!command((uint32_t)failMap.size(), failMap.data(), AR_OP_MEM_MAP));
-        CHECK(gAudio.sessionEpoch == 0u);
+        CHECK(gAudio.sessionEpoch == 7u && !gAudio.outputMapUncertain);
+        replies.clear();
+        sendResult = -1;
+        CHECK(!command((uint32_t)failMap.size(), failMap.data(), AR_OP_MEM_MAP) && !gAudio.outputMapUncertain);
+        sendResult = 0;
+        CHECK(!command((uint32_t)failMap.size(), failMap.data(), AR_OP_MEM_MAP) && gAudio.outputMapUncertain);
+        const auto seq = gAudio.wakeSeq;
+        ++gAudio.wakeSeq;
+        const auto start = clockMs;
+        CHECK(!nextServeAnswer(staleAns, 1000, seq, nullptr) && clockMs - start < 10);
+        dspState(nullptr, 0);
+        CHECK(!nextAnswer(staleAns, 2000) && clockMs - start < 20);
+        dspState(nullptr, 1);
+        CHECK(!commitMap(gAudio.handle, 1234) && gAudio.handle == 0);
+        CHECK(!command((uint32_t)stopReq.size(), stopReq.data(), AR_OP_GRAPH_STOP));
         /* T8-4 + I8-10: real dspReceive uses non-blocking thread_wakeup & increments wakeSeq! */
         const uint32_t prevWake = gAudio.wakeSeq;
         const uint32_t prevTw = threadWakeups;

@@ -52,6 +52,7 @@ struct QcomGlinkChannel {
     char name[QCOM_GLINK_NAME];
     uint16_t lcid, rcid;
     uint8_t used, initiator, open_sent, open_acked, remote_open, up, intent_asked;
+    uint8_t closing, peer_closed;
     QcomGlinkClient client;
     void *context;
     /* Our receive intents: count buffers of size bytes in storage (count * size). */
@@ -66,6 +67,9 @@ typedef struct {
     QcomGlinkFifo tx, rx;
     void (*kick)(void *context);
     void *kick_context;
+    /* Optional last check after copying TX_DATA, before publishing the FIFO head. */
+    int (*allow_publish)(void *);
+    void *publish_context;
     uint32_t features;
     uint8_t version_sent, version_agreed, broken, kick_pending, notify_sent;
     uint16_t next_lcid;
@@ -89,6 +93,9 @@ QcomGlinkChannel *qcom_glink_channel(QcomGlink *g, const char *name, uint32_t in
 int qcom_glink_poll(QcomGlink *g);
 /* Queues one message on an open channel (single chunk, up to the remote intent size). */
 int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *channel, const void *data, uint32_t length);
+
+/* DSP thread only. Wait for the peer's CLOSE and a fresh OPEN before reporting up. */
+int qcom_glink_reopen(QcomGlink *g, QcomGlinkChannel *channel);
 
 /* FIFO primitives, exposed for the tests. */
 uint32_t qcom_glink_rx_avail(const QcomGlinkFifo *f);

@@ -508,7 +508,8 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
   if (&native_fastrpc_stats) {
     static const char f_frpc[] BDE_DC =
       "fastrpc: st=%d rv=%d cb=%d rx=%d flis=%d hit=%d miss=%d wr=%d dma=%x heap=%x up=%d def=%d tx=%d sc=%x h=%x ro=%d rej=%u\n";
-    const volatile int32_t *f = native_fastrpc_stats;
+    int32_t f[16];
+    for (unsigned i = 0; i < 16; ++i) f[i] = __atomic_load_n(&native_fastrpc_stats[i], __ATOMIC_RELAXED);
     int n = snprintf(text + at, cap - at, f_frpc,
                      f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
                      f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15],
@@ -1016,6 +1017,7 @@ static const char d_wifi_sleep_off[] BDE_DC = "Wi-Fi across platform sleep (0=ke
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_sleep_off, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_wifi_sleep_off, "I", d_wifi_sleep_off);
 
+extern void sheng_battery_write_charge_limit(uint32_t) __attribute__((weak_import));
 static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&sheng_charge_limit_pct) return ENOTSUP;
@@ -1025,7 +1027,8 @@ static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
   const int error = sysctl_handle_int(oidp, &value, 0, req);
   if (error || !req->newptr) return error;
   if (value < 0 || !sheng_power_charge_limit_valid((uint32_t)value)) return EINVAL;
-  __atomic_store_n(&sheng_charge_limit_pct, (uint32_t)value, __ATOMIC_RELEASE);
+  if (sheng_battery_write_charge_limit) sheng_battery_write_charge_limit((uint32_t)value);
+  else __atomic_store_n(&sheng_charge_limit_pct, (uint32_t)value, __ATOMIC_RELEASE);
   if (sheng_battery_charge_limit_refresh) sheng_battery_charge_limit_refresh();
   return 0;
 }

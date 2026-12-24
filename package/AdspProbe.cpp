@@ -13,8 +13,10 @@
 // Design: one kernel thread owns every step and all protocol state. Interrupt handlers only acknowledge their hardware, record which
 // doorbell rang and wake the thread; the thread waits on that event with a deadline for each step (QMP 1 s per phase, RPMh 100 ms, DSP
 // ready 5 s) and then sleeps until the next doorbell or client send. Nothing spins on a register in a loop, and no lock is held across a
-// wait. Clients (ShengAdsp.h) register channels and queue sends from any thread; their callbacks run on this thread.
+// wait. Clients register channels and queue sends from any thread. The router runs its callbacks on a separate worker.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <kern/sched_prim.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -110,6 +112,7 @@ struct Message {
     uint64_t tag;
     uint64_t req_id;
     uint64_t deadline_ms;
+    ShengAdspTx *ticket;
     uint8_t data[SHENG_ADSP_MAX_MESSAGE];
 };
 }  // namespace
@@ -126,13 +129,14 @@ struct ShengAdspChannel {
     uint32_t head, count;
     bool link_up;
     uint64_t link_epoch;
+    uint64_t published_epoch, reopen_epoch;
     const volatile uint64_t *pm_desired_guard;
     uint64_t normal_tag_guard;
 };
 namespace {
 ShengAdspChannel gClients[kClients];
 uint32_t gClientCount;
-IOLock *gClientLock;
+IOSimpleLock *gClientLock;
 IOLock *gQmpReqLock;
 QcomQmpRequest gQmpReq;
 volatile uint32_t gQmpReady, gQmpReqLive;
@@ -162,7 +166,7 @@ void ipccIrq(void *) {
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvGlink;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvAop;
     }
-    native_adsp_stats[2] = native_adsp_stats[2] + 1;
+    __atomic_fetch_add(&native_adsp_stats[2], 1u, __ATOMIC_RELAXED);
     if (bits) wake(bits);
 }
 void rscIrq(void *) {
@@ -170,10 +174,7 @@ void rscIrq(void *) {
     if (!status) return;
     wr(gRsc, kRscTcs + gLayout.irq_clear, status);
     __atomic_fetch_or(&gRscDone, status, __ATOMIC_RELEASE);
-    {
-        const uint32_t cur = (uint32_t)native_adsp_stats[15];
-        native_adsp_stats[15] = (int32_t)((cur & 0xffffu) | ((((cur >> 16) + 1u) & 0xffffu) << 16));
-    }
+    __atomic_fetch_add(&native_adsp_stats[15], 1u << 16, __ATOMIC_RELAXED);
     wake(kEvRsc);
 }
 
@@ -291,7 +292,10 @@ int vote(uint32_t lcx, uint32_t lmx) {
     if (!done && (rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits)) done = true;  // one look in case the line is not ours
     const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 16);
     for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
-    native_adsp_stats[15] = (native_adsp_stats[15] & ~0xffff) | (int32_t)(lcx | lmx << 8 | (done ? 0 : 1u << 15));
+    const uint32_t low = (lcx | lmx << 8 | (done ? 0 : 1u << 15)) & 0xffffu;
+    int32_t old = __atomic_load_n(&native_adsp_stats[15], __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&native_adsp_stats[15], &old, (int32_t)(((uint32_t)old & 0xffff0000u) | low),
+                                         false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
     return 0;
 }
 
@@ -424,6 +428,14 @@ void serviceGlink() {
         uint32_t size = 0;
         if (volatile uint8_t *rx = item(kItemGlinkRx, &size)) qcom_glink_set_rx(&gGlink, rx, size);
     }
+    for (unsigned i = 0; i < __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE); ++i) {
+        auto &c = gClients[i];
+        const uint64_t ep = __atomic_load_n(&c.reopen_epoch, __ATOMIC_ACQUIRE);
+        if (ep && (!c.link_up || c.link_epoch != ep || qcom_glink_reopen(&gGlink, c.glink) != QcomGlinkAgain)) {
+            uint64_t expected = ep;
+            __atomic_compare_exchange_n(&c.reopen_epoch, &expected, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        }
+    }
     const int pollRc = qcom_glink_poll(&gGlink);
     if (pollRc < 0 || gGlink.broken) {
         const unsigned nDown = __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);
@@ -465,11 +477,74 @@ template <typename F> bool waitUntil(uint32_t ms, F done) {
     return true;
 }
 
+// QRTR handlers can allocate and do file I/O. Serialize their state and data
+// callbacks on a dedicated worker. A link transition discards the old inbox.
+struct RouterInbox {
+    struct Packet { uint32_t length; uint8_t data[SHENG_ADSP_MAX_MESSAGE]; };
+    Packet packets[kQueue];
+    uint32_t head, count;
+    uint64_t epoch, serving;
+    bool changed;
+};
+RouterInbox *gRouter;
+ShengAdspChannel *gRouterChannel;
+
+bool dispatchRouter(uint64_t &active) {
+    auto &q = *gRouter;
+    RouterInbox::Packet packet;
+    IOSimpleLockLock(gClientLock);
+    if (!q.changed && !q.count) {
+        IOSimpleLockUnlock(gClientLock);
+        return false;
+    }
+    auto *c = gRouterChannel;
+    const uint64_t ep = q.epoch;
+    const bool changed = q.changed;
+    q.changed = false;
+    if (!changed) {
+        packet = q.packets[q.head];
+        q.head = (q.head + 1u) % kQueue;
+        --q.count;
+    }
+    IOSimpleLockUnlock(gClientLock);
+    if (changed) {
+        __atomic_store_n(&q.serving, 0u, __ATOMIC_RELEASE);
+        if (active && c->client.state) c->client.state(c->context, 0);
+        active = ep;
+        __atomic_store_n(&q.serving, ep, __ATOMIC_RELEASE);
+        if (active && c->client.state) c->client.state(c->context, 1);
+    } else if (ep && ep == active && c->client.receive) {
+        c->client.receive(c->context, packet.data, packet.length);
+    }
+    return true;
+}
+
+void routerThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "sheng-qrtr");
+    uint64_t active = 0;
+    for (;;) {
+        if (dispatchRouter(active)) continue;
+        assert_wait((event_t)gRouter, THREAD_UNINT);
+        IOSimpleLockLock(gClientLock);
+        const bool runnable = gRouter->changed || gRouter->count;
+        IOSimpleLockUnlock(gClientLock);
+        if (runnable) clear_wait(current_thread(), THREAD_AWAKENED);
+        else thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+
+void finishMessage(Message &m, uint32_t result = SHENG_TX_DROPPED) {
+    auto *tx = m.ticket;
+    m.ticket = nullptr;
+    if (tx && result == SHENG_TX_SUBMITTED) __atomic_store_n(&tx->submitted_id, m.req_id, __ATOMIC_RELEASE);
+    sheng_adsp_complete(tx, result);
+}
+
 // ---- client glue (DSP thread side) ----
 void clientState(void *context, QcomGlinkChannel *, int up) {
     ShengAdspChannel *c = static_cast<ShengAdspChannel *>(context);
     if (gClientLock) {
-        IOLockLock(gClientLock);
+        IOSimpleLockLock(gClientLock);
         c->link_up = (up != 0);
         if (up) {
             c->link_epoch++;
@@ -479,6 +554,7 @@ void clientState(void *context, QcomGlinkChannel *, int up) {
              * reclaim cancelled slots immediately so the DSP thread does not spin on a dead queue. */
             for (uint32_t i = 0; i < c->count; ++i) {
                 Message &m = c->queue[(c->head + i) % kQueue];
+                finishMessage(m);
                 m.state = MsgCancelled;
                 m.length = 0u;
                 m.tag = 0u;
@@ -489,31 +565,52 @@ void clientState(void *context, QcomGlinkChannel *, int up) {
             c->head = 0u;
             __atomic_store_n(&c->count, 0u, __ATOMIC_RELEASE);
         }
-        IOLockUnlock(gClientLock);
+        const uint64_t epoch = up ? c->link_epoch : 0u;
+        __atomic_store_n(&c->published_epoch, epoch, __ATOMIC_RELEASE);
+        if (c == gRouterChannel) {
+            gRouter->head = gRouter->count = 0;
+            gRouter->changed = true;
+            gRouter->epoch = epoch;
+            IOSimpleLockUnlock(gClientLock);
+            thread_wakeup((event_t)gRouter);
+            return;
+        }
+        IOSimpleLockUnlock(gClientLock);
     }
     if (c->client.state) c->client.state(c->context, up);
 }
 void clientReceive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
     ShengAdspChannel *c = static_cast<ShengAdspChannel *>(context);
+    if (c == gRouterChannel) {
+        IOSimpleLockLock(gClientLock);
+        if (gRouter->epoch && gRouter->count < kQueue && length <= SHENG_ADSP_MAX_MESSAGE) {
+            auto &p = gRouter->packets[(gRouter->head + gRouter->count++) % kQueue];
+            p.length = length;
+            memcpy(p.data, data, length);
+        } else ++gGlink.dropped;
+        IOSimpleLockUnlock(gClientLock);
+        thread_wakeup((event_t)gRouter);
+        return;
+    }
     if (c->client.receive) c->client.receive(c->context, data, length);
 }
 void applyClients() {
     if (!gGlinkStarted) return;
     const QcomGlinkClient glue = {clientState, clientReceive};
-    IOLockLock(gClientLock);
+    IOSimpleLockLock(gClientLock);
     for (unsigned i = 0; i < gClientCount; ++i) {
         ShengAdspChannel &c = gClients[i];
         if (!c.glink) c.glink = qcom_glink_channel(&gGlink, c.name, c.intent_size, c.intent_count, c.storage, &glue, &c, c.initiator);
     }
-    IOLockUnlock(gClientLock);
+    IOSimpleLockUnlock(gClientLock);
 }
 // The audio channel's send state, for the log: [0] sent, [1] deferred (no intent or FIFO room), [2] refused otherwise, [3] queued now,
 // [4] intent asked (0/1), [5] valid remote intents, [6] the largest remote intent, [7] the last deferred length
 void noteChannel(const ShengAdspChannel &c, int rc, uint32_t length, uint32_t queuedCount) {
     if (strcmp(c.name, "adsp_apps")) return;
-    if (rc == QcomGlinkOk) native_adsp_audio[0] = native_adsp_audio[0] + 1;
-    else if (rc == QcomGlinkAgain) {native_adsp_audio[1] = native_adsp_audio[1] + 1; native_adsp_audio[7] = (int32_t)length;}
-    else native_adsp_audio[2] = native_adsp_audio[2] + 1;
+    if (rc == QcomGlinkOk) __atomic_fetch_add(&native_adsp_audio[0], 1u, __ATOMIC_RELAXED);
+    else if (rc == QcomGlinkAgain) {__atomic_fetch_add(&native_adsp_audio[1], 1u, __ATOMIC_RELAXED); native_adsp_audio[7] = (int32_t)length;}
+    else __atomic_fetch_add(&native_adsp_audio[2], 1u, __ATOMIC_RELAXED);
     native_adsp_audio[3] = (int32_t)queuedCount;
     native_adsp_audio[4] = c.glink->intent_asked;
     int32_t valid = 0, largest = 0;
@@ -529,22 +626,30 @@ static inline uint64_t adspNowMs() {
     return ns / 1000000ull;
 }
 
+int allowPublish(void *context) {
+    const auto &m = *static_cast<Message *>(context);
+    const auto *tx = m.ticket;
+    if (tx && tx->version && __atomic_load_n(tx->version, __ATOMIC_ACQUIRE) != tx->expected) return 0;
+    if (tx && tx->status && __atomic_load_n(tx->status, __ATOMIC_ACQUIRE) != tx->pending) return 0;
+    return !m.deadline_ms || adspNowMs() < m.deadline_ms;
+}
+
 void pumpSends() {
     const unsigned nClients = __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);
     for (unsigned i = 0; i < nClients; ++i) {
         ShengAdspChannel &c = gClients[i];
         /* M4-1: reclaim cancelled slots even while the channel is down. */
-        IOLockLock(gClientLock);
+        IOSimpleLockLock(gClientLock);
         while (c.count) {
             Message &h = c.queue[c.head];
             if (h.state != MsgCancelled && h.length != 0u) break;
             c.head = (c.head + 1) % kQueue;
             __atomic_store_n(&c.count, c.count - 1u, __ATOMIC_RELEASE);
         }
-        IOLockUnlock(gClientLock);
+        IOSimpleLockUnlock(gClientLock);
         if (!c.glink || !c.glink->up) continue;
         for (;;) {
-            IOLockLock(gClientLock);
+            IOSimpleLockLock(gClientLock);
             const uint64_t preNowMs = adspNowMs();
             while (c.count) {
                 Message &h = c.queue[c.head];
@@ -556,13 +661,14 @@ void pumpSends() {
                         __atomic_load_n(c.pm_desired_guard, __ATOMIC_ACQUIRE),
                         c.normal_tag_guard));
                 if (!sheng_adsp_msg_is_stale(&meta, c.link_up ? 1 : 0, c.link_epoch, preNowMs) && tagOk) break;
+                finishMessage(h);
                 h.state = MsgCancelled;
                 h.length = 0u;
                 h.cancel_pending = 0u;
                 c.head = (c.head + 1) % kQueue;
                 __atomic_store_n(&c.count, c.count - 1u, __ATOMIC_RELEASE);
             }
-            if (!c.count) {IOLockUnlock(gClientLock); break;}
+            if (!c.count) {IOSimpleLockUnlock(gClientLock); break;}
             Message &m = c.queue[c.head];
             const uint64_t submitNowMs = adspNowMs();
             ShengAdspMsgMeta subMeta = {
@@ -573,12 +679,13 @@ void pumpSends() {
                     __atomic_load_n(c.pm_desired_guard, __ATOMIC_ACQUIRE),
                     c.normal_tag_guard));
             if (sheng_adsp_msg_is_stale(&subMeta, c.link_up ? 1 : 0, c.link_epoch, submitNowMs) || !subTagOk) {
+                finishMessage(m);
                 m.state = MsgCancelled;
                 m.length = 0u;
                 m.cancel_pending = 0u;
                 c.head = (c.head + 1) % kQueue;
                 __atomic_store_n(&c.count, c.count - 1u, __ATOMIC_RELEASE);
-                IOLockUnlock(gClientLock);
+                IOSimpleLockUnlock(gClientLock);
                 continue;
             }
             /* I8-5: qcom_glink_send is a pure non-blocking SMEM FIFO copy + IPCC doorbell write.
@@ -589,9 +696,13 @@ void pumpSends() {
             const uint32_t sendLen = m.length;
             const uint8_t *sendData = m.data;
             const uint32_t queuedCount = c.count;
+            gGlink.allow_publish = allowPublish;
+            gGlink.publish_context = &m;
             const int rc = qcom_glink_send(&gGlink, c.glink, sendData, sendLen);
+            gGlink.allow_publish = nullptr;
+            gGlink.publish_context = nullptr;
             noteChannel(c, rc, sendLen, queuedCount);
-            if (!c.count) {IOLockUnlock(gClientLock); break;}
+            if (!c.count) {IOSimpleLockUnlock(gClientLock); break;}
             Message &cur = c.queue[c.head];
             ShengAdspMsgMeta meta = {
                 cur.length, cur.state, cur.cancel_pending, cur.epoch, cur.tag, cur.req_id, cur.deadline_ms
@@ -607,11 +718,12 @@ void pumpSends() {
             cur.req_id = meta.req_id;
             cur.deadline_ms = meta.deadline_ms;
             if (after == SHENG_ADSP_AFTER_DEQUEUE || after == SHENG_ADSP_AFTER_DROP) {
+                finishMessage(cur, after == SHENG_ADSP_AFTER_DEQUEUE ? SHENG_TX_SUBMITTED : SHENG_TX_DROPPED);
                 c.head = (c.head + 1) % kQueue;
                 __atomic_store_n(&c.count, c.count - 1u, __ATOMIC_RELEASE);
                 const bool fatalBroken = (send_kind == SHENG_ADSP_SEND_FAIL &&
                                           (gGlink.broken || !c.glink || !c.glink->up) && c.link_up);
-                IOLockUnlock(gClientLock);
+                IOSimpleLockUnlock(gClientLock);
                 if (fatalBroken) {
                     if (c.glink) c.glink->up = 0;
                     clientState(&c, c.glink, 0);
@@ -620,7 +732,7 @@ void pumpSends() {
                 if (after == SHENG_ADSP_AFTER_DEQUEUE) continue;
                 break;
             }
-            IOLockUnlock(gClientLock);
+            IOSimpleLockUnlock(gClientLock);
             break;
         }
     }
@@ -637,7 +749,7 @@ bool attachIrqs() {
         IOSleep(250);
     }
     if (rc) {fail(StDoorbells, rc); return false;}
-    if (armcpu_spi_attach(32 + kSpiRsc, false, rscIrq, nullptr, nullptr, nullptr)) native_adsp_stats[15] |= 0x80 << 16;
+    if (armcpu_spi_attach(32 + kSpiRsc, false, rscIrq, nullptr, nullptr, nullptr)) __atomic_fetch_or(&native_adsp_stats[15], 0x80u << 16, __ATOMIC_RELAXED);
     const uint32_t enable[3] = {qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P),
                                 qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP),
                                 qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)};
@@ -765,7 +877,7 @@ bool startGlink() {
     if (!rc) rc = allocItem(kItemGlinkTx, kGlinkFifo);
     uint32_t size = 0;
     volatile uint8_t *desc = item(kItemGlinkDesc, nullptr), *txf = item(kItemGlinkTx, &size);
-    if (rc || !desc || !txf) {fail(StGlink, rc ? rc : -2); return false;}
+    if (rc || !desc || !txf || size < 2u * (16u + SHENG_ADSP_MAX_MESSAGE)) {fail(StGlink, rc ? rc : -2); return false;}
     volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(desc);
     // Descriptor words: our FIFO's tail and head, then the DSP's FIFO's tail and head.
     const QcomGlinkFifo tx = {&d[1], &d[0], txf, size}, rx = {&d[3], &d[2], nullptr, 0};
@@ -797,7 +909,8 @@ void adspThread(void *, wait_result_t) {
         bool pending = false;
         const unsigned nClients = __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);
         for (unsigned i = 0; i < nClients; ++i)
-            pending |= __atomic_load_n(&gClients[i].count, __ATOMIC_ACQUIRE) != 0u;
+            pending |= __atomic_load_n(&gClients[i].count, __ATOMIC_ACQUIRE) != 0u ||
+                       __atomic_load_n(&gClients[i].reopen_epoch, __ATOMIC_ACQUIRE) != 0u;
         const bool qmp = __atomic_load_n(&gQmpReqLive, __ATOMIC_ACQUIRE) != 0;
         service(waitEvents(pending || qmp ? 100 : 3600u * 1000u) | (pending ? kEvSend : 0) | (qmp ? kEvQmp : 0));
     }
@@ -808,9 +921,13 @@ extern "C" ShengAdspChannel *sheng_adsp_channel(const char *name, uint32_t inten
                                                 const ShengAdspClient *client, void *context) {
     if (!gClientLock || !name || !client || !intent_size || !intent_count || intent_count > QCOM_GLINK_MAX_LOCAL_INTENTS) return nullptr;
     uint8_t *storage = static_cast<uint8_t *>(IOMallocData((vm_size_t)intent_size * intent_count));
-    Message *queue = static_cast<Message *>(IOMallocData(sizeof(Message) * kQueue));
-    IOLockLock(gClientLock);
+    Message *queue = static_cast<Message *>(IOMalloc(sizeof(Message) * kQueue));
+    IOSimpleLockLock(gClientLock);
     ShengAdspChannel *c = gClientCount < kClients && storage && queue ? &gClients[gClientCount] : nullptr;
+    if (c && !strcmp(name, "IPCRTR")) {
+        if (!gRouter || gRouterChannel) c = nullptr;
+        else gRouterChannel = c;
+    }
     if (c) {
         bzero(c, sizeof *c);
         strlcpy(c->name, name, sizeof c->name);
@@ -818,10 +935,10 @@ extern "C" ShengAdspChannel *sheng_adsp_channel(const char *name, uint32_t inten
         c->client = *client; c->context = context; c->storage = storage; c->queue = queue;
         __atomic_store_n(&gClientCount, gClientCount + 1, __ATOMIC_RELEASE);
     }
-    IOLockUnlock(gClientLock);
+    IOSimpleLockUnlock(gClientLock);
     if (!c) {
         if (storage) IOFreeData(storage, (vm_size_t)intent_size * intent_count);
-        if (queue) IOFreeData(queue, sizeof(Message) * kQueue);
+        if (queue) IOFree(queue, sizeof(Message) * kQueue);
         return nullptr;
     }
     wake(kEvSend);
@@ -829,40 +946,43 @@ extern "C" ShengAdspChannel *sheng_adsp_channel(const char *name, uint32_t inten
 }
 
 extern "C" uint64_t sheng_adsp_channel_epoch(ShengAdspChannel *c) {
-    if (!c || !gClientLock) return 0u;
-    IOLockLock(gClientLock);
-    const uint64_t ep = c->link_up ? c->link_epoch : 0u;
-    IOLockUnlock(gClientLock);
+    if (!c) return 0;
+    const uint64_t ep = __atomic_load_n(&c->published_epoch, __ATOMIC_ACQUIRE);
+    if (c == gRouterChannel && ep != __atomic_load_n(&gRouter->serving, __ATOMIC_ACQUIRE)) return 0;
     return ep;
 }
 
 extern "C" void sheng_adsp_channel_snapshot(ShengAdspChannel *c, int *link_up_out, uint64_t *epoch_out) {
-    if (link_up_out) *link_up_out = 0;
-    if (epoch_out) *epoch_out = 0u;
-    if (!c || !gClientLock) return;
-    IOLockLock(gClientLock);
-    if (link_up_out) *link_up_out = c->link_up ? 1 : 0;
-    if (epoch_out) *epoch_out = c->link_up ? c->link_epoch : 0u;
-    IOLockUnlock(gClientLock);
+    const uint64_t epoch = sheng_adsp_channel_epoch(c);
+    if (link_up_out) *link_up_out = epoch != 0;
+    if (epoch_out) *epoch_out = epoch;
+}
+
+extern "C" void sheng_adsp_policy_lock(void) { if (gClientLock) IOSimpleLockLock(gClientLock); }
+extern "C" void sheng_adsp_policy_unlock(void) { if (gClientLock) IOSimpleLockUnlock(gClientLock); }
+extern "C" void sheng_adsp_request_reopen(ShengAdspChannel *c, uint64_t epoch) {
+    if (!c || !epoch) return;
+    __atomic_store_n(&c->reopen_epoch, epoch, __ATOMIC_RELEASE);
+    wake(kEvSend);
 }
 
 static int adspEnqueue(ShengAdspChannel *c, const void *data, uint32_t length,
                        uint64_t epoch, uint64_t tag, uint64_t req_id, uint64_t deadline_ms,
-                       int require_epoch)
+                       int require_epoch, ShengAdspTx *ticket = nullptr)
 {
     if (!c || !data || !length || !gClientLock) return -2;
     if (length > SHENG_ADSP_MAX_MESSAGE) return -1;
-    IOLockLock(gClientLock);
+    IOSimpleLockLock(gClientLock);
     if (require_epoch) {
         if (epoch == 0u || !c->link_up || c->link_epoch != epoch) {
-            IOLockUnlock(gClientLock);
+            IOSimpleLockUnlock(gClientLock);
             return -3;
         }
     } else if (epoch != 0u && (!c->link_up || c->link_epoch != epoch)) {
-        IOLockUnlock(gClientLock);
+        IOSimpleLockUnlock(gClientLock);
         return -3;
     }
-    if (c->count == kQueue) {IOLockUnlock(gClientLock); return -1;}
+    if (c->count == kQueue) {IOSimpleLockUnlock(gClientLock); return -1;}
     Message &m = c->queue[(c->head + c->count) % kQueue];
     memcpy(m.data, data, length);
     m.length = length;
@@ -872,10 +992,19 @@ static int adspEnqueue(ShengAdspChannel *c, const void *data, uint32_t length,
     m.tag = tag;
     m.req_id = req_id;
     m.deadline_ms = deadline_ms;
+    m.ticket = ticket;
+    sheng_adsp_complete(ticket, SHENG_TX_QUEUED);
     __atomic_store_n(&c->count, c->count + 1u, __ATOMIC_RELEASE);
-    IOLockUnlock(gClientLock);
+    IOSimpleLockUnlock(gClientLock);
     wake(kEvSend);
     return 0;
+}
+
+extern "C" int sheng_adsp_send_tracked(ShengAdspChannel *c, const void *data, uint32_t length, uint64_t epoch,
+                                       uint64_t tag, uint64_t id, uint64_t deadline, ShengAdspTx *ticket) {
+    if (!id || !ticket || sheng_adsp_result(ticket) == SHENG_TX_QUEUED) return -2;
+    sheng_adsp_complete(ticket, SHENG_TX_DROPPED);
+    return adspEnqueue(c, data, length, epoch, tag, id, deadline, 1, ticket);
 }
 
 extern "C" int sheng_adsp_send_tagged_deadline(ShengAdspChannel *c, const void *data, uint32_t length,
@@ -903,7 +1032,7 @@ static int adspCancelLoop(ShengAdspChannel *c, uint64_t tag, uint64_t keep_tag, 
     if (current_cancelled_out) *current_cancelled_out = 0;
     if (!c || !gClientLock) return 0;
     int cancelled = 0;
-    IOLockLock(gClientLock);
+    IOSimpleLockLock(gClientLock);
     for (uint32_t i = 0; i < c->count; ++i) {
         Message &m = c->queue[(c->head + i) % kQueue];
         ShengAdspMsgMeta meta = {
@@ -941,7 +1070,10 @@ static int adspCancelLoop(ShengAdspChannel *c, uint64_t tag, uint64_t keep_tag, 
                 m.deadline_ms = meta.deadline_ms;
             }
         }
-        if (hit) cancelled++;
+        if (hit) {
+            if (m.state == MsgCancelled) finishMessage(m);
+            cancelled++;
+        }
     }
     /* M4-1: reclaim leading cancelled slots under the same lock. */
     while (c->count) {
@@ -950,7 +1082,7 @@ static int adspCancelLoop(ShengAdspChannel *c, uint64_t tag, uint64_t keep_tag, 
         c->head = (c->head + 1) % kQueue;
         __atomic_store_n(&c->count, c->count - 1u, __ATOMIC_RELEASE);
     }
-    IOLockUnlock(gClientLock);
+    IOSimpleLockUnlock(gClientLock);
     return cancelled;
 }
 
@@ -990,7 +1122,7 @@ extern "C" int sheng_adsp_cancel_req_id(ShengAdspChannel *channel, uint64_t req_
     if (!channel || req_id == 0u || !gClientLock) return SHENG_ADSP_CANCEL_NONE;
     ShengAdspChannel &c = *channel;
     int result = SHENG_ADSP_CANCEL_NONE;
-    IOLockLock(gClientLock);
+    IOSimpleLockLock(gClientLock);
     for (uint32_t i = 0; i < c.count; ++i) {
         Message &m = c.queue[(c.head + i) % kQueue];
         ShengAdspMsgMeta meta = {
@@ -1004,6 +1136,7 @@ extern "C" int sheng_adsp_cancel_req_id(ShengAdspChannel *channel, uint64_t req_
             m.tag = meta.tag;
             m.req_id = meta.req_id;
             m.deadline_ms = meta.deadline_ms;
+            if (r == SHENG_ADSP_CANCEL_REMOVED) finishMessage(m);
             result = r;
             break;
         }
@@ -1015,7 +1148,7 @@ extern "C" int sheng_adsp_cancel_req_id(ShengAdspChannel *channel, uint64_t req_
         c.head = (c.head + 1) % kQueue;
         __atomic_store_n(&c.count, c.count - 1u, __ATOMIC_RELEASE);
     }
-    IOLockUnlock(gClientLock);
+    IOSimpleLockUnlock(gClientLock);
     return result;
 }
 
@@ -1024,10 +1157,10 @@ extern "C" void sheng_adsp_set_tag_guard(ShengAdspChannel *channel,
                                          uint64_t normal_tag) {
     if (!channel || !gClientLock) return;
     ShengAdspChannel &c = *channel;
-    IOLockLock(gClientLock);
+    IOSimpleLockLock(gClientLock);
     c.pm_desired_guard = pm_desired_ptr;
     c.normal_tag_guard = normal_tag;
-    IOLockUnlock(gClientLock);
+    IOSimpleLockUnlock(gClientLock);
 }
 
 extern "C" void sheng_battery_probe(void) __attribute__((weak_import));
@@ -1035,10 +1168,18 @@ extern "C" void sheng_battery_probe(void) __attribute__((weak_import));
 extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
-    gClientLock = IOLockAlloc();
+    gClientLock = IOSimpleLockAlloc();
     gQmpReqLock = IOLockAlloc();
     if (gClientLock && mode >= 2) {
-        sheng_qrtr_start();  // the router link registers before the DSP can open it
+        gRouter = static_cast<RouterInbox *>(IOMallocZeroData(sizeof(RouterInbox)));
+        thread_t worker = nullptr;
+        if (gRouter && kernel_thread_start(routerThread, nullptr, &worker) == KERN_SUCCESS) {
+            thread_deallocate(worker);
+        } else if (gRouter) {
+            IOFreeData(gRouter, sizeof(RouterInbox));
+            gRouter = nullptr;
+        }
+        if (gRouter) sheng_qrtr_start();  // the router link registers before the DSP can open it
         // Register PMIC_RTR_ADSP_APPS before the DSP boots and sends its first GLINK OPEN.
         if (sheng_battery_probe) sheng_battery_probe();
     }

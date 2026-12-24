@@ -10,7 +10,9 @@
 #include "QcomFastrpcProto.h"
 #include "QcomFastrpcListener.h"
 #include "ShengSensorsVfs.h"
+#ifndef __cplusplus
 #include "ShengSensorsRegistryData.h"
+#endif
 #include "SmmuBypass.h"
 
 static unsigned gChecks;
@@ -18,6 +20,7 @@ static unsigned gChecks;
     ++gChecks; \
     if (!(v)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #v); exit(1); } \
 } while (0)
+#ifndef __cplusplus
 
 static uint8_t gLastTx[1200];
 static uint32_t gLastTxLen;
@@ -229,7 +232,7 @@ static void test_fastrpc_and_listener(void)
     QcomFastrpcListener flis;
     qcom_flis_init(&flis, vfs_read_cb, vfs_free_cb, vfs_stat_cb, vfs_dir_cb, NULL, NULL);
     qcom_flis_set_write_cb(&flis, vfs_write_at_cb);
-    CHECK(qcom_flis_build_next2(&flis, heap, 0x80100000ull, 103, QCOM_FASTRPC_PD_SENSORS, 0u, 0, 0u, &msg) == 0);
+    CHECK(qcom_flis_build_next2(&flis, heap, 0x80100000ull, 103, QCOM_FASTRPC_PD_SENSORS, 11u, 0u, 0, 0u, &msg) == 0);
     CHECK(msg.addr == ((3ull << 32) | 0x80100000ull) && msg.handle == 3u);
 
     /* remotectl_open("apps_std") -> handle 0x10 */
@@ -379,3 +382,179 @@ int main(void)
     printf("PASS sensors_fastrpc: %u checks\n", gChecks);
     return 0;
 }
+#else
+#include "ShengAdsp.h"
+using IOMemoryMap = int;
+using IOBufferMemoryDescriptor = int;
+using IOLock = int;
+using IOSimpleLock = int;
+struct ShengAdspChannel { uint64_t epoch; };
+static ShengAdspChannel channel;
+static uint64_t now;
+static unsigned servloc;
+static bool refuse, deferListener;
+static int lock;
+static volatile int32_t native_fastrpc_stats[16];
+static volatile uint32_t native_fastrpc_rx_rejected;
+static char native_fastrpc_misses[192];
+static uint32_t gMissPos;
+static constexpr unsigned kFrpcRxMax = 256, kFrpcRxQueue = 8;
+static void IOSimpleLockLock(int *) { CHECK(!lock++); }
+static void IOSimpleLockUnlock(int *) { CHECK(!--lock); }
+static void wakeWorker(uint32_t) {}
+static void cleanInvPoC(const void *, size_t) {}
+static uint64_t frpcNowMs() { return now; }
+static uint32_t (*sheng_qrtr_servloc_answered)() = [] { return servloc; };
+static constexpr auto flisReadCb = nullptr, flisFreeCb = nullptr, flisStatCb = nullptr,
+                      flisListDirCb = nullptr, flisLogCb = nullptr, flisWriteCb = nullptr;
+void sheng_adsp_channel_snapshot(ShengAdspChannel *c, int *up, uint64_t *epoch)
+{
+    *up = !!c->epoch;
+    *epoch = c->epoch;
+}
+#include "fastrpc-production.inc"
+int sheng_adsp_send_tracked(ShengAdspChannel *c, const void *, uint32_t, uint64_t ep,
+                            uint64_t, uint64_t id, uint64_t until, ShengAdspTx *tx)
+{
+    CHECK(c->epoch == ep && id && now < until);
+    if (refuse) return -1;
+    sheng_adsp_complete(tx, deferListener && gFrpc.stage == 9 ? SHENG_TX_QUEUED : SHENG_TX_SUBMITTED);
+    return 0;
+}
+int sheng_adsp_cancel_req_id(ShengAdspChannel *, uint64_t id)
+{
+    CHECK(id == gFrpc.txCtx);
+    if (sheng_adsp_result(&gFrpc.ticket) == SHENG_TX_QUEUED)
+        sheng_adsp_complete(&gFrpc.ticket, SHENG_TX_DROPPED);
+    return 0;
+}
+alignas(64) static uint8_t pages[4 * QCOM_FASTRPC_PAGE_SIZE], heap[FLIS_HEAP_MIN_BYTES];
+static void resetRpc()
+{
+    gFrpc = FastRpcState{};
+    gFrpc.dma.va = pages;
+    gFrpc.dma.pa = 0x80000000;
+    gFrpc.heap.va = heap;
+    gFrpc.heap.pa = 0x80100000;
+    gFrpc.ch = &channel;
+    gFrpc.rxLock = &lock;
+    channel.epoch = 1;
+    now = 10;
+    servloc = 7;
+    refuse = deferListener = false;
+    onState(nullptr, 1);
+    frpcStep();
+}
+static void reply(uint64_t ctx, int rv = 0)
+{
+    uint8_t packet[12];
+    memcpy(packet, &ctx, 8);
+    memcpy(packet + 8, &rv, 4);
+    onRx(nullptr, packet, sizeof packet);
+    frpcStep();
+}
+static void advanceTo(unsigned stage)
+{
+    for (unsigned n = 0; gFrpc.stage != stage && n < 6; ++n) {
+        CHECK(gFrpc.txInFlight && gFrpc.stage < stage);
+        if (gFrpc.stage == 7) memset(frpcDmaVa() + gFrpc.out0Off, 0, 8);
+        reply(gFrpc.txCtx);
+    }
+    CHECK(gFrpc.stage == stage);
+}
+static void reconnect()
+{
+    onState(nullptr, 0);
+    ++channel.epoch;
+    onState(nullptr, 1);
+    frpcStep();
+}
+int main()
+{
+    resetRpc();
+    for (unsigned i = 0; i < 3; ++i) {
+        advanceTo(i == 2 ? 6 : 7);
+        CHECK(gFrpc.dmaSlot == i);
+        now = gFrpc.stageDeadlineMs;
+        frpcStep();
+    }
+    advanceTo(9);
+    CHECK(gFrpc.txCtx == 0x110002 && gFrpc.dmaSlot == 3 && !gFrpc.stageDeadlineMs);
+    reply(0xb0002, -1);
+    CHECK(gFrpc.stage == 9 && gFrpc.txCtx == 0x110002 && gFrpc.rxRejected == 1);
+    heap[0] = 0xa5;
+    reconnect();
+    advanceTo(10);
+    CHECK(heap[0] == 0xa5 && gFrpc.owners[4].ctx == 0x110002 && !gFrpc.stageDeadlineMs);
+    resetRpc();
+    for (unsigned i = 0; i < 4; ++i) {
+        CHECK(gFrpc.dmaSlot == i);
+        frpcDmaVa()[0] = 0x5a;
+        reconnect();
+        CHECK(pages[i * QCOM_FASTRPC_PAGE_SIZE] == 0x5a);
+    }
+    CHECK(gFrpc.stage == 10 && frpcWaitMs() > 5000);
+    resetRpc();
+    servloc = 0;
+    now = gFrpc.stageDeadlineMs;
+    reply(gFrpc.txCtx);
+    CHECK(gFrpc.stage == 2 && !gFrpc.handshakeRetries);
+    now += 5000;
+    frpcStep();
+    CHECK(gFrpc.stage == 1 && gFrpc.handshakeRetries == 1);
+    reply(gFrpc.txCtx, -1);
+    CHECK(gFrpc.stage == 10 && !gFrpc.txCtx && !gFrpc.stageDeadlineMs && frpcWaitMs() > 5000);
+    resetRpc();
+    refuse = true;
+    reply(gFrpc.txCtx);
+    CHECK(gFrpc.stage == 4 && gFrpc.txPending);
+    const auto deadline = gFrpc.stageDeadlineMs;
+    now = deadline - 1;
+    refuse = false;
+    frpcStep();
+    CHECK(gFrpc.txInFlight && gFrpc.stageDeadlineMs == deadline);
+    resetRpc();
+    deferListener = true;
+    for (unsigned i = 0; i < 4; ++i) {
+        advanceTo(9);
+        CHECK(gFrpc.queued && !gFrpc.txInFlight && gFrpc.stageDeadlineMs);
+        now = gFrpc.stageDeadlineMs;
+        frpcStep();
+    }
+    CHECK(gFrpc.stage == 10 && !gFrpc.owners[4].ctx);
+    resetRpc();
+    advanceTo(9);
+    refuse = true;
+    reply(gFrpc.txCtx);
+    CHECK(gFrpc.stage == 9 && gFrpc.txPending && gFrpc.stageDeadlineMs == now + 5000);
+    now += 5000;
+    frpcStep();
+    CHECK(gFrpc.stage == 1 && gFrpc.followupFailures == 1);
+    for (unsigned i = 1; i <= 3; ++i) {
+        refuse = false;
+        frpcStep();
+        advanceTo(9);
+        CHECK(gFrpc.txInFlight && !gFrpc.stageDeadlineMs && gFrpc.followupFailures == i);
+        deferListener = true;
+        reply(gFrpc.txCtx);
+        CHECK(gFrpc.queued && gFrpc.stageDeadlineMs == now + 5000);
+        deferListener = false;
+        now += 5000;
+        frpcStep();
+    }
+    CHECK(gFrpc.stage == 10 && !gFrpc.stageDeadlineMs && !gFrpc.owners[4].ctx);
+    resetRpc();
+    deferListener = true;
+    advanceTo(9);
+    CHECK(gFrpc.queued && gFrpc.stageDeadlineMs);
+    sheng_adsp_complete(&gFrpc.ticket, SHENG_TX_SUBMITTED);
+    now = gFrpc.stageDeadlineMs;
+    frpcStep();
+    CHECK(gFrpc.stage == 9 && gFrpc.txInFlight && !gFrpc.stageDeadlineMs);
+    resetRpc();
+    gFrpc.txSeq = UINT32_MAX;
+    reply(gFrpc.txCtx);
+    CHECK(gFrpc.stage == 10 && !gFrpc.txCtx);
+    printf("PASS FastRPC worker: %u checks\n", gChecks);
+}
+#endif
