@@ -24,6 +24,11 @@ REQUIRED_BATTERY_TOKENS = (
     'kIOMessageSystemWillSleep',
     'kIOMessageSystemWillNotSleep',
     'sheng_battmgr_thermal_write_pending',
+    'ShengBatterySleep.h',
+    'sheng_bat_sleep_sync_pm',
+    'sheng_bat_sleep_allows_normal_thermal',
+    'sheng_bat_sleep_ensure_sleep',
+    'sheng_battmgr_send_failed',
 )
 
 battery_src = (PACKAGE / 'ShengBattery.cpp').read_text()
@@ -50,6 +55,7 @@ with tempfile.TemporaryDirectory() as tmp:
         '#include "ShengAdc5Gen3.h"\n'
         '#include "ShengChargeThermal.h"\n'
         '#include "ShengBattmgr.h"\n'
+        '#include "ShengBatterySleep.h"\n'
         '#include "ThermalPolicy.h"\n'
         'int main() {\n'
         '    ShengChargeThermal st{}; sheng_ct_init(&st);\n'

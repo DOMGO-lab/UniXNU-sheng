@@ -181,6 +181,18 @@ static inline void sheng_ct_init(ShengChargeThermal *st)
     st->applied_fcc_ua = SHENG_CT_FCC_DEFAULT_UA;
 }
 
+/* Prepare thermal controller for sleep or channel reset: clear routine PID/applied state so
+ * wake re-emits any required limits, while preserving pack JEITA and USB overheat hysteresis. */
+static inline void sheng_ct_prepare_sleep(ShengChargeThermal *st)
+{
+    if (!st) return;
+    const uint8_t jeita_tier = st->jeita_tier;
+    const uint8_t usb_hot = st->usb_hot;
+    sheng_ct_init(st);
+    st->jeita_tier = jeita_tier;
+    st->usb_hot = usb_hot;
+}
+
 /* Official [VIRTUAL-SENSOR] formula:
  *   virtual_mc = (373*battery + 1000*quiet + 66*charger0 - 716*wifi + 248*cpu) / 1000 + 865.
  * Falls back to battery_mc when board ADC thermistors are unavailable. */

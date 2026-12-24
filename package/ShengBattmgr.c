@@ -170,27 +170,92 @@ void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua)
     b->fcc_tries = 0;
 }
 
+void sheng_battmgr_force_thermal_release(ShengBattmgr *b)
+{
+    if (!b) return;
+    b->thermal_wanted = 0;
+    b->thermal_acked = -1;
+    b->thermal_tries = 0;
+    b->thermal_verify_queued = 0;
+    b->thermal_verify_needed = b->thermal_late_pending > 0 ? 1u : 0u;
+    b->fcc_wanted = SHENG_BATTMGR_FCC_DEFAULT_UA;
+    b->fcc_acked = 0u;
+    b->fcc_tries = 0;
+    b->fcc_verify_queued = 0;
+    b->fcc_verify_needed = b->fcc_late_pending > 0 ? 1u : 0u;
+}
+
+void sheng_battmgr_cancel_thermal_writes(ShengBattmgr *b)
+{
+    if (!b) return;
+    b->thermal_wanted = -1;
+    b->thermal_tries = 0;
+    b->thermal_verify_queued = 0;
+    b->thermal_verify_needed = 0;
+    b->fcc_wanted = 0u;
+    b->fcc_tries = 0;
+    b->fcc_verify_queued = 0;
+    b->fcc_verify_needed = 0;
+}
+
+void sheng_battmgr_send_failed(ShengBattmgr *b)
+{
+    if (!b) return;
+    if (b->keyboard_in_flight >= 0) {b->keyboard_in_flight = -1; b->keyboard_result = -5; return;}
+    if (b->suspend_in_flight >= 0) {
+        b->suspend_in_flight = -1;
+        b->suspend_in_flight_val = 0;
+        b->suspend_acked = -1;
+        b->suspend_result = -5;
+        return;
+    }
+    if (b->thermal_verify_in_flight) {b->thermal_verify_in_flight = 0; b->thermal_verify_queued = 0; b->thermal_result = -5; return;}
+    if (b->fcc_verify_in_flight) {b->fcc_verify_in_flight = 0; b->fcc_verify_queued = 0; b->fcc_result = -5; return;}
+    if (b->thermal_in_flight >= 0) {b->thermal_in_flight = -1; b->thermal_result = -5; return;}
+    if (b->fcc_in_flight != 0u) {b->fcc_in_flight = 0u; b->fcc_result = -5; return;}
+    if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -5; return;}
+    if (b->in_flight) {b->in_flight = 0; return;}
+}
+
 int sheng_battmgr_busy(const ShengBattmgr *b)
 {
     if (!b) return 0;
     return b->in_flight || b->limit_in_flight || b->keyboard_in_flight >= 0 ||
-           b->suspend_in_flight >= 0 || b->thermal_in_flight >= 0 || b->fcc_in_flight != 0u;
+           b->suspend_in_flight >= 0 || b->thermal_in_flight >= 0 || b->fcc_in_flight != 0u ||
+           b->thermal_verify_in_flight || b->fcc_verify_in_flight;
 }
 
 int sheng_battmgr_thermal_write_pending(const ShengBattmgr *b)
 {
     if (!b) return 0;
-    const int8_t tif = __atomic_load_n(&b->thermal_in_flight, __ATOMIC_ACQUIRE);
-    const int8_t tw = __atomic_load_n(&b->thermal_wanted, __ATOMIC_ACQUIRE);
-    const int8_t ta = __atomic_load_n(&b->thermal_acked, __ATOMIC_ACQUIRE);
-    const uint8_t tt = __atomic_load_n(&b->thermal_tries, __ATOMIC_ACQUIRE);
-    if (tif >= 0 || (tw >= 0 && tw != ta && tt < 3u)) return 1;
-    const uint32_t fif = __atomic_load_n(&b->fcc_in_flight, __ATOMIC_ACQUIRE);
-    const uint32_t fw = __atomic_load_n(&b->fcc_wanted, __ATOMIC_ACQUIRE);
-    const uint32_t fa = __atomic_load_n(&b->fcc_acked, __ATOMIC_ACQUIRE);
-    const uint8_t ft = __atomic_load_n(&b->fcc_tries, __ATOMIC_ACQUIRE);
-    if (fif != 0u || (fw != 0u && fw != fa && ft < 3u)) return 1;
+    if (b->thermal_in_flight >= 0 || b->thermal_verify_in_flight || b->thermal_verify_queued ||
+        (b->thermal_wanted >= 0 && b->thermal_wanted != b->thermal_acked && b->thermal_tries < 3u))
+        return 1;
+    if (b->fcc_in_flight != 0u || b->fcc_verify_in_flight || b->fcc_verify_queued ||
+        (b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked && b->fcc_tries < 3u))
+        return 1;
     return 0;
+}
+
+int sheng_battmgr_thermal_release_acked(const ShengBattmgr *b)
+{
+    if (!b) return 0;
+    return b->thermal_wanted == 0 && b->thermal_acked == 0 &&
+           b->thermal_in_flight < 0 && !b->thermal_verify_queued && !b->thermal_verify_in_flight &&
+           b->fcc_wanted == SHENG_BATTMGR_FCC_DEFAULT_UA && b->fcc_acked == SHENG_BATTMGR_FCC_DEFAULT_UA &&
+           b->fcc_in_flight == 0u && !b->fcc_verify_queued && !b->fcc_verify_in_flight;
+}
+
+int sheng_battmgr_thermal_release_failed(const ShengBattmgr *b)
+{
+    if (!b || sheng_battmgr_thermal_release_acked(b)) return 0;
+    const int therm_dead = b->thermal_wanted == 0 && b->thermal_acked != 0 &&
+                           b->thermal_in_flight < 0 && !b->thermal_verify_queued && !b->thermal_verify_in_flight &&
+                           b->thermal_tries >= 3u;
+    const int fcc_dead = b->fcc_wanted == SHENG_BATTMGR_FCC_DEFAULT_UA && b->fcc_acked != SHENG_BATTMGR_FCC_DEFAULT_UA &&
+                         b->fcc_in_flight == 0u && !b->fcc_verify_queued && !b->fcc_verify_in_flight &&
+                         b->fcc_tries >= 3u;
+    return therm_dead || fcc_dead;
 }
 
 uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES])
@@ -252,6 +317,24 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         b->suspend_in_flight_val = val;
         b->suspend_acked = -1;  /* after a timeout the firmware may still have applied this write */
         b->suspend_tries++;
+        return SHENG_BATTMGR_REQUEST_BYTES;
+    }
+    if (b->thermal_verify_queued && b->thermal_wanted >= 0) {
+        header(out, SHENG_BATTMGR_OP_BATTERY_GET);
+        put32(out + 12, 0);
+        put32(out + 16, SHENG_BATTMGR_PROP_THERMAL_LEVEL);
+        put32(out + 20, 0);
+        b->thermal_verify_queued = 0;
+        b->thermal_verify_in_flight = 1;
+        return SHENG_BATTMGR_REQUEST_BYTES;
+    }
+    if (b->fcc_verify_queued && b->fcc_wanted != 0u) {
+        header(out, SHENG_BATTMGR_OP_BATTERY_GET);
+        put32(out + 12, 0);
+        put32(out + 16, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+        put32(out + 20, 0);
+        b->fcc_verify_queued = 0;
+        b->fcc_verify_in_flight = 1;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
     if (b->thermal_wanted >= 0 && b->thermal_wanted != b->thermal_acked && b->thermal_tries < 3) {
@@ -481,8 +564,22 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
         }
         return;
     }
-    if (b->thermal_in_flight >= 0) {b->thermal_in_flight = -1; b->thermal_result = -60; b->timeouts++; return;}
-    if (b->fcc_in_flight != 0u) {b->fcc_in_flight = 0u; b->fcc_result = -60; b->timeouts++; return;}
+    if (b->thermal_verify_in_flight) {b->thermal_verify_in_flight = 0; b->thermal_result = -60; b->timeouts++; return;}
+    if (b->fcc_verify_in_flight) {b->fcc_verify_in_flight = 0; b->fcc_result = -60; b->timeouts++; return;}
+    if (b->thermal_in_flight >= 0) {
+        b->thermal_in_flight = -1;
+        b->thermal_result = -60;
+        b->timeouts++;
+        if (b->thermal_late_pending < 255u) b->thermal_late_pending++;
+        return;
+    }
+    if (b->fcc_in_flight != 0u) {
+        b->fcc_in_flight = 0u;
+        b->fcc_result = -60;
+        b->timeouts++;
+        if (b->fcc_late_pending < 255u) b->fcc_late_pending++;
+        return;
+    }
     if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return;}
     if (b->cursor == NO_CYCLE || !b->in_flight) return;
     b->timeouts++;
@@ -564,32 +661,115 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     if (opcode == SHENG_BATTMGR_OP_BATTERY_SET) {
         if (length < 24) {b->ignored++; return BmIgnored;}
         const uint32_t prop = le32(data + 12);
+        const uint32_t echoed = le32(data + 16);
+        const int32_t res = (int32_t)le32(data + 20);
         if (prop == SHENG_BATTMGR_PROP_THERMAL_LEVEL) {
-            if (b->thermal_in_flight < 0) {b->ignored++; return BmIgnored;}
-            b->thermal_result = (int32_t)le32(data + 20);
-            if (!b->thermal_result) {
-                b->thermal_acked = b->thermal_in_flight;
-                b->thermal_sets++;
+            if (b->thermal_in_flight < 0) {
+                if (b->thermal_late_pending > 0) b->thermal_late_pending--;
+                b->ignored++;
+                return BmIgnored;
+            }
+            if (echoed != 0u && echoed != (uint32_t)b->thermal_in_flight && b->thermal_late_pending > 0) {
+                b->thermal_late_pending--;
+                b->ignored++;
+                return BmIgnored;
+            }
+            const int8_t sent = b->thermal_in_flight;
+            b->thermal_in_flight = -1;
+            b->thermal_result = res;
+            if (!res) {
+                if (b->thermal_verify_needed) {
+                    if (b->thermal_late_pending > 0) b->thermal_late_pending--;
+                    b->thermal_acked = -1;
+                    b->thermal_verify_queued = 1;
+                } else {
+                    b->thermal_acked = sent;
+                    b->thermal_sets++;
+                }
             } else {
                 b->errors++;
+                if (b->thermal_late_pending > 0) b->thermal_late_pending--;
             }
-            b->thermal_in_flight = -1;
             return BmAnswer;
         }
         if (prop == SHENG_BATTMGR_PROP_CHARGE_CURRENT) {
-            if (b->fcc_in_flight == 0u) {b->ignored++; return BmIgnored;}
-            b->fcc_result = (int32_t)le32(data + 20);
-            if (!b->fcc_result) {
-                b->fcc_acked = b->fcc_in_flight;
-                b->fcc_sets++;
+            if (b->fcc_in_flight == 0u) {
+                if (b->fcc_late_pending > 0) b->fcc_late_pending--;
+                b->ignored++;
+                return BmIgnored;
+            }
+            if (echoed != 0u && echoed != b->fcc_in_flight && b->fcc_late_pending > 0) {
+                b->fcc_late_pending--;
+                b->ignored++;
+                return BmIgnored;
+            }
+            const uint32_t sent = b->fcc_in_flight;
+            b->fcc_in_flight = 0u;
+            b->fcc_result = res;
+            if (!res) {
+                if (b->fcc_verify_needed) {
+                    if (b->fcc_late_pending > 0) b->fcc_late_pending--;
+                    b->fcc_acked = 0u;
+                    b->fcc_verify_queued = 1;
+                } else {
+                    b->fcc_acked = sent;
+                    b->fcc_sets++;
+                }
             } else {
                 b->errors++;
+                if (b->fcc_late_pending > 0) b->fcc_late_pending--;
             }
-            b->fcc_in_flight = 0u;
             return BmAnswer;
         }
         b->ignored++;
         return BmIgnored;
+    }
+    if (opcode == SHENG_BATTMGR_OP_BATTERY_GET && length >= 24) {
+        const uint32_t prop = le32(data + 12);
+        const uint32_t val = le32(data + 16);
+        const uint32_t res = le32(data + 20);
+        if (b->thermal_verify_in_flight && prop == SHENG_BATTMGR_PROP_THERMAL_LEVEL) {
+            b->thermal_verify_in_flight = 0;
+            b->responses++;
+            if (!res) {
+                b->value[BmThermalLevel] = (int32_t)val;
+                b->valid |= UINT64_C(1) << BmThermalLevel;
+                if (b->thermal_wanted >= 0 && (int32_t)val == (int32_t)b->thermal_wanted) {
+                    b->thermal_acked = b->thermal_wanted;
+                    b->thermal_sets++;
+                    b->thermal_verify_needed = 0;
+                    b->thermal_late_pending = 0;
+                } else {
+                    b->thermal_acked = -1;
+                    b->thermal_verify_needed = b->thermal_late_pending > 0 ? 1u : 0u;
+                }
+            } else {
+                b->errors++;
+                b->thermal_acked = -1;
+            }
+            return BmAnswer;
+        }
+        if (b->fcc_verify_in_flight && prop == SHENG_BATTMGR_PROP_CHARGE_CURRENT) {
+            b->fcc_verify_in_flight = 0;
+            b->responses++;
+            if (!res) {
+                b->value[BmChargeCurrent] = (int32_t)val;
+                b->valid |= UINT64_C(1) << BmChargeCurrent;
+                if (b->fcc_wanted != 0u && val == b->fcc_wanted) {
+                    b->fcc_acked = b->fcc_wanted;
+                    b->fcc_sets++;
+                    b->fcc_verify_needed = 0;
+                    b->fcc_late_pending = 0;
+                } else {
+                    b->fcc_acked = 0u;
+                    b->fcc_verify_needed = b->fcc_late_pending > 0 ? 1u : 0u;
+                }
+            } else {
+                b->errors++;
+                b->fcc_acked = 0u;
+            }
+            return BmAnswer;
+        }
     }
     if (opcode == SHENG_BATTMGR_OP_USB_SET) {
         if (!b->limit_in_flight || length < 24 || le32(data + 12) != 5) {b->ignored++; return BmIgnored;}

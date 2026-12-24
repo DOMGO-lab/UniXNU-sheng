@@ -95,10 +95,12 @@ typedef struct {
      *   prop 12 (BATT_CONSTANT_CURRENT): 300000..22000000 uA (0 unmanaged). */
     int8_t thermal_wanted, thermal_acked, thermal_in_flight;
     uint8_t thermal_tries;
+    uint8_t thermal_late_pending, thermal_verify_needed, thermal_verify_queued, thermal_verify_in_flight;
     uint32_t thermal_sets;
     int32_t thermal_result;
     uint32_t fcc_wanted, fcc_acked, fcc_in_flight;
     uint8_t fcc_tries;
+    uint8_t fcc_late_pending, fcc_verify_needed, fcc_verify_queued, fcc_verify_in_flight;
     uint32_t fcc_sets;
     int32_t fcc_result;
 } ShengBattmgr;
@@ -147,10 +149,21 @@ uint32_t sheng_battmgr_thermal_level_max(const ShengBattmgr *b);
 void sheng_battmgr_set_thermal_level(ShengBattmgr *b, int level);
 /* Queue ADSP BATT_CONSTANT_CURRENT (prop 12): 0 unmanaged, else clamped to 300000..22000000 uA. */
 void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua);
-/* Non-zero while any request (read or write) is awaiting an ADSP reply. */
+/* Force a fresh sleep release (thermal_level=0, fcc_ua=22 A), resetting retries and
+ * requiring OP_BATTERY_GET read-back verification if a prior write timed out. */
+void sheng_battmgr_force_thermal_release(ShengBattmgr *b);
+/* Cancel any queued (unsent) thermal-level/FCC writes and pending verifications. */
+void sheng_battmgr_cancel_thermal_writes(ShengBattmgr *b);
+/* Clear the currently in-flight request immediately when synchronous transport send fails. */
+void sheng_battmgr_send_failed(ShengBattmgr *b);
+/* Non-zero while any request (read or write) is awaiting an ADSP reply. Workloop-serialized. */
 int sheng_battmgr_busy(const ShengBattmgr *b);
-/* Non-zero while a thermal-level or FCC write is queued (with retries left) or in flight. Safe to poll across threads. */
+/* Non-zero while a thermal-level or FCC write/verify is queued (with retries left) or in flight. Workloop-serialized. */
 int sheng_battmgr_thermal_write_pending(const ShengBattmgr *b);
+/* Non-zero only when both thermal_level=0 and fcc_ua=22 A have been verified ACKed. Workloop-serialized. */
+int sheng_battmgr_thermal_release_acked(const ShengBattmgr *b);
+/* Non-zero when a sleep release has exhausted retries without being ACKed. Workloop-serialized. */
+int sheng_battmgr_thermal_release_failed(const ShengBattmgr *b);
 /* The notification enable request (sent once the channel is up). */
 uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES]);
 /* Starts a refresh cycle (no effect while one runs: it is remembered and runs after). slow: also the fields that hardly change. */
