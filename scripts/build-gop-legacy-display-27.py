@@ -937,16 +937,59 @@ iris_flags = ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str
               '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'), '-I', str(ROOT / 'kits/Sm8550Platform'), '-I', str(ROOT / 'kits/ArmSmmu4K'))
 
 def verify_vt_host_trace_contract(vt_host_obj: Path, vt_host_cpp: Path, extra_flags=()) -> None:
-    """Reject any non-64-entry QcomIris VtHost.o that does not export vt_host_trace_capacity."""
+    """Fail-closed check: reject any VtHost.o without vt_host_trace_capacity unless proven 64x112 bytes."""
+    _ = vt_host_cpp  # Capacity is verified from effective compile flags and compiled object metadata, never raw source text.
     nm_out = subprocess.check_output(['nm', '-gU', str(vt_host_obj)], text=True)
     defined_syms = {line.split()[-1] for line in nm_out.splitlines() if line.strip()}
     if '_vt_host_trace_capacity' in defined_syms or 'vt_host_trace_capacity' in defined_syms:
         return
-    if any('QCOM_IRIS_HEAP_TABLES' in str(f) for f in extra_flags):
+    # Evaluate effective QCOM_IRIS_HEAP_TABLES macro state from actual compile flags (-D / -U in order).
+    heap_macro_on = False
+    flags_list = [str(f) for f in extra_flags]
+    fi = 0
+    while fi < len(flags_list):
+        tok = flags_list[fi]
+        if tok == '-D' and fi + 1 < len(flags_list):
+            macro = flags_list[fi + 1].split('=', 1)[0]
+            if macro == 'QCOM_IRIS_HEAP_TABLES':
+                heap_macro_on = True
+            fi += 2
+            continue
+        if tok == '-U' and fi + 1 < len(flags_list):
+            if flags_list[fi + 1] == 'QCOM_IRIS_HEAP_TABLES':
+                heap_macro_on = False
+            fi += 2
+            continue
+        if tok.startswith('-D'):
+            macro = tok[2:].split('=', 1)[0]
+            if macro == 'QCOM_IRIS_HEAP_TABLES':
+                heap_macro_on = True
+        elif tok.startswith('-U') and tok[2:] == 'QCOM_IRIS_HEAP_TABLES':
+            heap_macro_on = False
+        fi += 1
+    if heap_macro_on:
         raise SystemExit(
             f'VT-05 contract violation: {vt_host_obj} built with QCOM_IRIS_HEAP_TABLES '
             f'must export vt_host_trace_capacity'
         )
+    # If DWARF debug info is present, verify the exact declared array dimensions ([64][112]).
+    dwarf_proven_64 = False
+    try:
+        dw = subprocess.run(['dwarfdump', '--name=vt_host_trace', '--show-children', str(vt_host_obj)],
+                            capture_output=True, text=True, timeout=30)
+        if dw.returncode == 0 and 'DW_AT_type' in dw.stdout:
+            for line in dw.stdout.splitlines():
+                if 'DW_AT_type' in line and 'char[' in line:
+                    if 'char[64][112]' in line:
+                        dwarf_proven_64 = True
+                    else:
+                        raise SystemExit(
+                            f'VT-05 contract violation: {vt_host_obj} DWARF declares {line.strip()} '
+                            f'(expected char[64][112]) without exporting vt_host_trace_capacity'
+                        )
+    except FileNotFoundError:
+        pass
+
     # Parse Mach-O section (seg, sect) -> (addr, size) from otool -l.
     otool_out = subprocess.check_output(['otool', '-l', str(vt_host_obj)], text=True)
     sections = {}
@@ -984,8 +1027,13 @@ def verify_vt_host_trace_contract(vt_host_obj: Path, vt_host_cpp: Path, extra_fl
                 seg, sect = parts[1][1:-1].split(',', 1)
                 syms.append((val, (seg, sect), parts[-1]))
 
+    found_sym = False
+    span = None
+    sym_name = None
     for idx, (addr, sec_key, name) in enumerate(syms):
         if name in ('_vt_host_trace', 'vt_host_trace'):
+            found_sym = True
+            sym_name = name
             span = addr if sec_key == ('__COMMON__', '__COMMON__') else None
             if span is None:
                 for nxt_addr, nxt_sec, _ in syms[idx + 1:]:
@@ -996,24 +1044,33 @@ def verify_vt_host_trace_contract(vt_host_obj: Path, vt_host_cpp: Path, extra_fl
                 sec_addr, sec_size = sections[sec_key]
                 if sec_addr + sec_size >= addr:
                     span = (sec_addr + sec_size) - addr
-            if span is not None and span < 64 * 112:
-                raise SystemExit(
-                    f'VT-05 contract violation: {vt_host_obj} defines {name} with span {span} bytes (< 7168) '
-                    f'without exporting vt_host_trace_capacity'
-                )
             break
-    if vt_host_cpp.is_file():
-        src_text = vt_host_cpp.read_text(errors='ignore')
-        if 'QCOM_IRIS_HEAP_TABLES' in src_text and 'vt_host_trace_capacity' not in src_text:
-            raise SystemExit(
-                f'VT-05 contract violation: {vt_host_cpp} references QCOM_IRIS_HEAP_TABLES '
-                f'without exporting vt_host_trace_capacity'
-            )
+
+    if not found_sym:
+        raise SystemExit(
+            f'VT-05 contract violation: {vt_host_obj} does not define vt_host_trace '
+            f'and does not export vt_host_trace_capacity'
+        )
+    if span is None:
+        raise SystemExit(
+            f'VT-05 contract violation: {vt_host_obj} could not determine span for {sym_name} '
+            f'without exporting vt_host_trace_capacity'
+        )
+    if span < 64 * 112:
+        raise SystemExit(
+            f'VT-05 contract violation: {vt_host_obj} defines {sym_name} with span {span} bytes (< 7168) '
+            f'without exporting vt_host_trace_capacity'
+        )
+    if not dwarf_proven_64 and span != 64 * 112:
+        raise SystemExit(
+            f'VT-05 contract violation: {vt_host_obj} defines {sym_name} with ambiguous span {span} bytes '
+            f'(!= 7168, possible alignment padding) without DWARF proof or exported vt_host_trace_capacity'
+        )
 
 for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp',
             IRIS / 'kernel/VtParavirt.cpp'):
     compile_cpp(src, IRIS_OUT / (src.stem + '.o'), iris_flags + ('-Os',))   # native text is short of room
-verify_vt_host_trace_contract(IRIS_OUT / 'VtHost.o', IRIS / 'kernel/VtHost.cpp', iris_flags)
+verify_vt_host_trace_contract(IRIS_OUT / 'VtHost.o', IRIS / 'kernel/VtHost.cpp', tuple(r['arguments']) + iris_flags + ('-Os',))
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
      IRIS_OUT / 'VtParavirt.o', IRIS_OUT / 'VtParavirt.late.o'])
 input_objects += [IRIS_OUT / 'VideoProbe.o', IRIS_OUT / 'VideoToolboxProbe.o', IRIS_OUT / 'IrisMedia.o', IRIS_OUT / 'VtHost.o',

@@ -128,11 +128,11 @@ def load_verify_contract_fn():
     return ns['verify_vt_host_trace_contract']
 
 
-def check_generated_bootlog_defaults(tmp: Path) -> None:
+def check_generated_bootlog_defaults(tmp: Path) -> bool:
     storage_script = ROOT.parent / 'UniXNU/scripts/build-sheng-source-storage.py'
     if not storage_script.exists():
         print('SKIP: UniXNU/scripts/build-sheng-source-storage.py not found')
-        return
+        return False
     sys.path.insert(0, str(storage_script.parent))
     spec = importlib.util.spec_from_file_location('build_sheng_source_storage', storage_script)
     mod = importlib.util.module_from_spec(spec)
@@ -153,7 +153,8 @@ def check_generated_bootlog_defaults(tmp: Path) -> None:
             '-fsyntax-only', '-I', str(ROOT / 'package'), *extra, str(vt_defaults_c),
         ]
         subprocess.run(cmd, check=True, timeout=60)
-    print('PASS: generated BootLogDefaults.c vt_host_trace -Werror compile check (default + QCOM_IRIS_HEAP_TABLES)')
+    print('PASS: generated BootLogDefaults.c vt_host_trace weak defs -Werror compile check (default + QCOM_IRIS_HEAP_TABLES)')
+    return True
 
 
 def check_bootlog_type_compat_probe(tmp: Path) -> None:
@@ -230,6 +231,62 @@ def main():
         subprocess.run([*plain_cc, '-DPROD_CAP_8', '-c', str(prod_c), '-o', str(unexp8_o)], check=True, timeout=60)
         subprocess.run([*plain_cc, '-DPROD_CAP_64', '-c', str(prod_c), '-o', str(unexp64_o)], check=True, timeout=60)
         subprocess.run([*plain_cc, '-DPROD_CAP_8', '-DPROD_EXPORT_CAP', '-c', str(prod_c), '-o', str(exp8_o)], check=True, timeout=60)
+        # Conditional b42b99f-style producer (contains QCOM_IRIS_HEAP_TABLES in source, no capacity export):
+        # non-heap (64-entry) MUST be accepted; heap (8-entry) MUST be rejected.
+        cond_cpp = tmp / 'VtHostCond.cpp'
+        cond_cpp.write_text(
+            '#ifdef QCOM_IRIS_HEAP_TABLES\n'
+            'char vt_host_trace[8][112];\n'
+            '#else\n'
+            'char vt_host_trace[64][112];\n'
+            '#endif\n'
+            'unsigned vt_host_trace_count;\n'
+        )
+        cond64_o = tmp / 'cond64.o'
+        cond8_o = tmp / 'cond8.o'
+        subprocess.run(['clang++', '-std=c++17', '-g', '-c', str(cond_cpp), '-o', str(cond64_o)], check=True, timeout=60)
+        subprocess.run(['clang++', '-std=c++17', '-g', '-DQCOM_IRIS_HEAP_TABLES', '-c', str(cond_cpp), '-o', str(cond8_o)], check=True, timeout=60)
+        verify_contract(cond64_o, cond_cpp, ())
+        try:
+            verify_contract(cond8_o, cond_cpp, ('-DQCOM_IRIS_HEAP_TABLES',))
+        except SystemExit as e:
+            print('PASS: conditional heap 8-entry producer rejected:', e)
+        else:
+            raise AssertionError('conditional heap 8-entry producer was NOT rejected')
+        try:
+            verify_contract(cond8_o, cond_cpp, ())
+        except SystemExit as e:
+            print('PASS: conditional 8-entry producer rejected even without -D flag:', e)
+        else:
+            raise AssertionError('8-entry object was NOT rejected when flags omitted -D')
+
+        # Fail-closed tests: missing vt_host_trace symbol & padded 8-entry array (span >= 7168).
+        missing_c = tmp / 'missing_sym.c'
+        missing_c.write_text('int unrelated_symbol = 1;\n')
+        missing_o = tmp / 'missing_sym.o'
+        subprocess.run([*plain_cc, '-c', str(missing_c), '-o', str(missing_o)], check=True, timeout=60)
+        try:
+            verify_contract(missing_o, missing_c, ())
+        except SystemExit as e:
+            print('PASS: missing vt_host_trace symbol rejected fail-closed:', e)
+        else:
+            raise AssertionError('object missing vt_host_trace was NOT rejected')
+
+        padded_c = tmp / 'padded8.c'
+        padded_c.write_text(
+            'char vt_host_trace[8][112];\n'
+            '__attribute__((aligned(8192))) char sentinel_after = 0;\n'
+        )
+        for debug_flag, label in (([], 'no-dwarf'), (['-g'], 'with-dwarf')):
+            padded_o = tmp / f'padded8_{label}.o'
+            subprocess.run([*plain_cc, *debug_flag, '-c', str(padded_c), '-o', str(padded_o)], check=True, timeout=60)
+            try:
+                verify_contract(padded_o, padded_c, ())
+            except SystemExit as e:
+                print(f'PASS: padded 8-entry producer ({label}) rejected:', e)
+            else:
+                raise AssertionError(f'padded 8-entry producer ({label}) was NOT rejected')
+
         dummy_cpp = tmp / 'VtHost.cpp'
         dummy_cpp.write_text('// dummy\n')
         try:
@@ -240,7 +297,7 @@ def main():
             raise AssertionError('unexported 8-entry producer was NOT rejected by verify_vt_host_trace_contract()')
         verify_contract(unexp64_o, dummy_cpp, ())
         verify_contract(exp8_o, dummy_cpp, ('-DQCOM_IRIS_HEAP_TABLES',))
-        print('PASS: verify_vt_host_trace_contract accepts legacy 64-entry and exported 8-entry producers')
+        print('PASS: verify_vt_host_trace_contract accepts legacy/conditional 64-entry and exported 8-entry producers')
 
         # Invalid compile-time VT_HOST_TRACE_CAPACITY override must fail _Static_assert.
         bad_c = tmp / 'bad_cap.c'
@@ -253,14 +310,15 @@ def main():
         print('PASS: invalid VT_HOST_TRACE_CAPACITY=65 rejected at compile time')
 
         check_bootlog_type_compat_probe(tmp)
-        check_generated_bootlog_defaults(tmp)
+        defaults_checked = check_generated_bootlog_defaults(tmp)
 
     bootlog = (ROOT / 'package/BootLog.c').read_text()
     assert 'vt_host_trace[64]' not in bootlog, 'hardcoded vt_host_trace[64] still in BootLog.c'
     assert 'vt_host_trace[i % 64]' not in bootlog, 'hardcoded % 64 still in BootLog.c'
     assert 'extern __attribute__((weak_import)) char vt_host_trace[][VT_HOST_TRACE_LINE_BYTES];' in bootlog
     assert 'vt_host_trace_effective_capacity' in bootlog
-    print('PASS: VT-05 full 8-combination matrix, type-compat probe, build contract, and BootLogDefaults.c -Werror')
+    def_status = 'BootLogDefaults.c VT weak defs -Werror' if defaults_checked else 'BootLogDefaults.c check SKIPPED'
+    print(f'PASS: VT-05 full 8-combination matrix, type-compat probe, build contract, and {def_status}')
 
 
 if __name__ == '__main__':
