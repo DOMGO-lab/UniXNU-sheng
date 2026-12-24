@@ -935,9 +935,85 @@ for stem in ('Sm8550VideoCc', 'Sm8550AppsSmmu'):
     input_objects.append(IRIS_OUT / (stem + '.o'))
 iris_flags = ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str(IRIS / 'shim'),
               '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'), '-I', str(ROOT / 'kits/Sm8550Platform'), '-I', str(ROOT / 'kits/ArmSmmu4K'))
+
+def verify_vt_host_trace_contract(vt_host_obj: Path, vt_host_cpp: Path, extra_flags=()) -> None:
+    """Reject any non-64-entry QcomIris VtHost.o that does not export vt_host_trace_capacity."""
+    nm_out = subprocess.check_output(['nm', '-gU', str(vt_host_obj)], text=True)
+    defined_syms = {line.split()[-1] for line in nm_out.splitlines() if line.strip()}
+    if '_vt_host_trace_capacity' in defined_syms or 'vt_host_trace_capacity' in defined_syms:
+        return
+    if any('QCOM_IRIS_HEAP_TABLES' in str(f) for f in extra_flags):
+        raise SystemExit(
+            f'VT-05 contract violation: {vt_host_obj} built with QCOM_IRIS_HEAP_TABLES '
+            f'must export vt_host_trace_capacity'
+        )
+    # Parse Mach-O section (seg, sect) -> (addr, size) from otool -l.
+    otool_out = subprocess.check_output(['otool', '-l', str(vt_host_obj)], text=True)
+    sections = {}
+    cur = {}
+    for line in otool_out.splitlines():
+        s = line.strip()
+        if s == 'Section':
+            if 'sectname' in cur and 'segname' in cur and 'addr' in cur and 'size' in cur:
+                sections[(cur['segname'], cur['sectname'])] = (cur['addr'], cur['size'])
+            cur = {}
+        elif s.startswith('sectname '):
+            cur['sectname'] = s.split()[1]
+        elif s.startswith('segname '):
+            cur['segname'] = s.split()[1]
+        elif s.startswith('addr '):
+            cur['addr'] = int(s.split()[1], 16)
+        elif s.startswith('size '):
+            cur['size'] = int(s.split()[1], 16)
+    if 'sectname' in cur and 'segname' in cur and 'addr' in cur and 'size' in cur:
+        sections[(cur['segname'], cur['sectname'])] = (cur['addr'], cur['size'])
+
+    # Parse defined symbols with exact (seg, sect) from nm -nm.
+    sym_out = subprocess.check_output(['nm', '-nm', str(vt_host_obj)], text=True)
+    syms = []
+    for line in sym_out.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[1].startswith('(') and parts[1].endswith(')'):
+            try:
+                val = int(parts[0], 16)
+            except ValueError:
+                continue
+            if parts[1] == '(common)':
+                syms.append((val, ('__COMMON__', '__COMMON__'), parts[-1]))
+            elif ',' in parts[1]:
+                seg, sect = parts[1][1:-1].split(',', 1)
+                syms.append((val, (seg, sect), parts[-1]))
+
+    for idx, (addr, sec_key, name) in enumerate(syms):
+        if name in ('_vt_host_trace', 'vt_host_trace'):
+            span = addr if sec_key == ('__COMMON__', '__COMMON__') else None
+            if span is None:
+                for nxt_addr, nxt_sec, _ in syms[idx + 1:]:
+                    if nxt_sec == sec_key and nxt_addr > addr:
+                        span = nxt_addr - addr
+                        break
+            if span is None and sec_key in sections:
+                sec_addr, sec_size = sections[sec_key]
+                if sec_addr + sec_size >= addr:
+                    span = (sec_addr + sec_size) - addr
+            if span is not None and span < 64 * 112:
+                raise SystemExit(
+                    f'VT-05 contract violation: {vt_host_obj} defines {name} with span {span} bytes (< 7168) '
+                    f'without exporting vt_host_trace_capacity'
+                )
+            break
+    if vt_host_cpp.is_file():
+        src_text = vt_host_cpp.read_text(errors='ignore')
+        if 'QCOM_IRIS_HEAP_TABLES' in src_text and 'vt_host_trace_capacity' not in src_text:
+            raise SystemExit(
+                f'VT-05 contract violation: {vt_host_cpp} references QCOM_IRIS_HEAP_TABLES '
+                f'without exporting vt_host_trace_capacity'
+            )
+
 for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp',
             IRIS / 'kernel/VtParavirt.cpp'):
     compile_cpp(src, IRIS_OUT / (src.stem + '.o'), iris_flags + ('-Os',))   # native text is short of room
+verify_vt_host_trace_contract(IRIS_OUT / 'VtHost.o', IRIS / 'kernel/VtHost.cpp', iris_flags)
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
      IRIS_OUT / 'VtParavirt.o', IRIS_OUT / 'VtParavirt.late.o'])
 input_objects += [IRIS_OUT / 'VideoProbe.o', IRIS_OUT / 'VideoToolboxProbe.o', IRIS_OUT / 'IrisMedia.o', IRIS_OUT / 'VtHost.o',

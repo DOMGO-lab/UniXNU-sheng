@@ -421,6 +421,10 @@ extern volatile uint32_t vt_host_sessions __attribute__((weak_import)), vt_host_
     vt_host_frames_out __attribute__((weak_import)), vt_host_frames_dropped __attribute__((weak_import)),
     vt_host_errors __attribute__((weak_import)), vt_host_error_stage __attribute__((weak_import));
 extern volatile int32_t vt_host_error_value __attribute__((weak_import));
+// Keep this #if 0 declaration intact: UniXNU/scripts/build-sheng-source-storage.py:weak_defaults()
+// scans raw lines matching 'extern ... __attribute__((weak_import));' to emit the full-bound
+// weak tentative definition in BootLogDefaults.c, while the active declaration below uses an
+// incomplete outer array bound so BootLog.c stays type-compatible with both [8][112] and [64][112].
 #if 0
 extern char vt_host_trace[VT_HOST_TRACE_MAX_CAPACITY][VT_HOST_TRACE_LINE_BYTES] __attribute__((weak_import));
 #endif
