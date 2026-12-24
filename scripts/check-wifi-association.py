@@ -202,7 +202,7 @@ static uint8_t wire[656];
 static void put32(unsigned offset, uint32_t value) { memcpy(wire + offset, &value, 4); }
 static apple80211req fixture(unsigned length, unsigned key_length, unsigned cipher) {
     memset(wire, 0, sizeof wire); calls = 0; copy_fault = false; connect_error = 0;
-    gUserJoin = false; gKeyed = false; gPower = true; gHwPowerOn = true; gLinkSuppressed = false; gJoinPending = false;
+    gUserJoin = false; gKeyed = false; gPower = true; gHwPowerOn = true; gLinkSuppressed = false; gJoinPending = false; gActiveJoinAllowed = false;
     physical = {}; physical.state = NW_STA_IDLE; sent.clear(); disconnects = 0; if_flags = 0;
     disconnect_queued = hold_disconnect = false; sleep_ms = 0;
     // Fixed offsets from the legacy wire contract and 24A446 IO80211 disassembly.
@@ -276,7 +276,6 @@ int main() {
     memcpy(&valid, sent[1].data.data() + 16 + 0x218, 4);
     assert(actual == 1 && valid == 1);
     assert(!memcmp(sent[1].data.data() + 16 + 0x21c, "\x02\x11\x22\x33\x44\x55", 6));
-    int32_t result = -1;
     // Even a same-name request must authenticate; never synthesize success.
     sent.clear(); const int queued = calls;
     assert(associate(rq) == 0 && calls == queued + 1 && gAssocResult == 0);
@@ -316,14 +315,18 @@ int main() {
     assert(power_calls == 2 && last_power == 1);
     visible_status(visible); assert(visible.state == NW_STA_IDLE);
     assert(associate(rq) == 0 && calls == queued + 1 && !gLinkSuppressed); // drain, then rejoin
-    physical.state = NW_STA_UP; on_connect_done(NW_RES_OK);
+    physical.state = NW_STA_UP; memcpy(physical.ssid, "test-net", 8); physical.ssid_len = 8; memcpy(physical.bssid, "\x02\x11\x22\x33\x44\x55", 6); on_connect_done(NW_RES_OK);
     sent.clear(); disconnect_user(); assert(!(if_flags & IFF_RUNNING) && sent.size() == 4 && gLinkSuppressed);
     // Once asynchronous teardown reaches < NW_STA_AUTH, gLinkSuppressed clears without waiting for kAssociate.
     IOSleep(10); assert(physical.state == NW_STA_IDLE);
     visible_status(visible); assert(visible.state == NW_STA_IDLE && !gLinkSuppressed);
-    gLinkUpEstablished = true; sent.clear(); on_link_lost(16);
-    assert(sent.size() == 4 && sent[1].data[32] == 1 && gAssocResult == 2);
-    memcpy(&result, sent[1].data.data() + 36, 4); assert(result == 16);
+    // The voluntary disconnect above already published DOWN (involuntary=0) and teardown drained, so no link
+    // is established. A late driver on_link_lost(16) for that finished teardown owns nothing: publishing it
+    // again would report the user's own leave a second time, now labelled involuntary with the driver reason.
+    // It must not emit events or change the failed association result.
+    assert(!gLinkUpEstablished);
+    sent.clear(); on_link_lost(16);
+    assert(sent.empty() && !(if_flags & IFF_RUNNING) && gAssocResult == 2);
     uint32_t authentication[4] = {}; apple80211req ar = {sizeof authentication, reinterpret_cast<user_addr_t>(authentication)};
     gKeyed = true; assert(auth(ar) == 0);
     assert(authentication[0] == 1 && authentication[1] == 1 && authentication[2] == 0x10 && authentication[3] == 0);
@@ -363,7 +366,7 @@ int main() {
     hold_disconnect = false; disconnect_queued = false; gLinkSuppressed = false;
     // Connection ID, protocol cleanup complete, DHCP allow, and channels info IOCTLs.
     gConnectionId = 0; gLastCleanedConnectionId = 0;
-    physical.state = NW_STA_UP; gJoinPending = true; on_connect_done(NW_RES_OK);
+    physical.state = NW_STA_UP; gJoinPending = true; memcpy(physical.ssid, "test-net", 8); physical.ssid_len = 8; memcpy(physical.bssid, "\x02\x11\x22\x33\x44\x55", 6); on_connect_done(NW_RES_OK);
     assert(gConnectionId == 1);
     uint32_t cid = 0; apple80211req crq = {sizeof cid, reinterpret_cast<user_addr_t>(&cid)};
     assert(connection_id_get(crq) == 0 && cid == 1);
@@ -449,7 +452,7 @@ int main() {
         apple80211req arq = {sizeof auth_out, reinterpret_cast<user_addr_t>(auth_out)};
         assert(auth(arq) == 0 && auth_out[2] == 0x04u);
         // External EAP accepts on_connect_done(NW_RES_OK) while in NW_STA_KEYS so eapolclient can start EAP.
-        physical.state = NW_STA_KEYS; gJoinPending = true;
+        physical.state = NW_STA_KEYS; gJoinPending = true; memcpy(physical.ssid, "test-net", 8); physical.ssid_len = 8; memcpy(physical.bssid, "\x02\x11\x22\x33\x44\x55", 6);
         on_connect_done(NW_RES_OK);
         assert(gAssocResult == kAssocOk);
         // kCipherKey PMK handoff (cipher 7 / 9) forwards 32-byte PMK to nw_wifi_set_pmk; other ciphers ignored.
@@ -564,7 +567,7 @@ int main() {
             if (sent[i].code == kEvAssocDone) ++assoc_done_seen;
         }
         assert(assoc_done_seen == 1);
-        physical.state = NW_STA_UP;
+        physical.state = NW_STA_UP; memcpy(physical.ssid, "test-net", 8); physical.ssid_len = 8; memcpy(physical.bssid, "\x02\x11\x22\x33\x44\x55", 6);
         on_connect_done(0); // join 2 completes
         assert(!gJoinPending);
     }
@@ -793,7 +796,8 @@ int main() {
         mock_now_ms += 120000;
         scan_inject_disconnect = true;
         uint8_t sw[128]{}; apple80211req sr = {sizeof sw, reinterpret_cast<user_addr_t>(sw)};
-        assert(scan(sr) == 0);
+        assert(scan(sr) == EBUSY); // ACK-only answer during queued DISCONNECT is not reported as scan success
+        assert(!scan_active());
         assert(gLastPsScanMs == 0);
         assert(__atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE) != 0ull);
         disconnect_queued = false;
@@ -842,11 +846,89 @@ int main() {
         drain_link_notifications();
         assert(sent.size() == kPendingAssocCap - 1u);
         for (unsigned i = 0; i < kPendingAssocCap - 1u; ++i) {
-            assert(sent[i].code == kEvAssocDone && sent[i].data.size() >= 16);
+            assert(sent[i].code == kEvAssocDone && sent[i].data.size() >= sizeof(assoc_event27));
+            assoc_event27 ev{};
+            memcpy(&ev, sent[i].data.data() + (sent[i].data.size() - sizeof ev), sizeof ev);
+            const uint8_t expect[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, static_cast<uint8_t>(i + 1u)};
+            assert(memcmp(ev.join_addr, expect, 6) == 0); // delivered once each, in enqueue order
         }
         supp_lock();
         assert(gPendingAssocHead == gPendingAssocTail);
         supp_unlock();
+    }
+
+    // R9.8 (Finding 1 residual): a stale FAILURE whose snapshot still names a different network must not clear a newer pending join.
+    {
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false; connect_error = 0;
+        physical = {}; physical.state = NW_STA_IDLE;
+        apple80211req arqB = fixture(656, 0, 0);
+        assert(associate(arqB) == 0 && gJoinPending);
+        physical.state = NW_STA_IDLE;
+        memcpy(physical.ssid, "WrongNet", 8); physical.ssid_len = 8;
+        sent.clear();
+        on_connect_done(NW_RES_REJECTED);
+        assert(__atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE) && gActiveJoinAllowed && sent.empty());
+        // A failure with no identity cannot be attributed board-side and is delivered to the pending join.
+        physical.ssid_len = 0; memset(physical.ssid, 0, sizeof physical.ssid); memset(physical.bssid, 0, sizeof physical.bssid);
+        on_connect_done(NW_RES_REJECTED);
+        assert(!__atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE) && gAssocResult == kAssocFailed);
+    }
+
+    // R9.9 (Finding 1 residual): a success whose UP snapshot carries neither SSID nor BSSID is not attributable to the target.
+    {
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false; connect_error = 0;
+        physical = {}; physical.state = NW_STA_IDLE;
+        apple80211req arqB = fixture(656, 0, 0);
+        assert(associate(arqB) == 0 && gJoinPending);
+        physical = {}; physical.state = NW_STA_UP;
+        if_flags &= ~IFF_RUNNING;
+        sent.clear();
+        on_connect_done(NW_RES_OK);
+        assert(__atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE) && sent.empty() && !(if_flags & IFF_RUNNING));
+        memcpy(physical.ssid, "test-net", 8); physical.ssid_len = 8;
+        on_connect_done(NW_RES_OK);
+        assert(!__atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE) && (if_flags & IFF_RUNNING));
+    }
+
+    // R9.10 (Finding 3 residual): post-submit teardown older than 10 s returns ETIMEDOUT, not success.
+    {
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false;
+        __atomic_store_n(&gPowerOnPending, 0u, __ATOMIC_RELEASE);
+        physical = {}; physical.state = NW_STA_IDLE;
+        gLastPsScanMs = 0;
+        mock_now_ms += 120000;
+        // Pre-check clears a stale timestamp while idle and no teardown is queued, and the post-submit
+        // check stamps the current time, so this call itself is EBUSY. Once that teardown outlives 10 s,
+        // the next scan reports ETIMEDOUT instead of an ACK-only success.
+        __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
+        scan_inject_disconnect = true;
+        uint8_t sw[128]{}; apple80211req sr = {sizeof sw, reinterpret_cast<user_addr_t>(sw)};
+        assert(scan(sr) == EBUSY);
+        assert(disconnect_queued);
+        mock_now_ms += 10000;
+        assert(scan(sr) == ETIMEDOUT);
+        assert(!scan_active());
+        assert(gLastPsScanMs == 0);
+        disconnect_queued = false;
+        __atomic_store_n(&gLastDisconnectMs, 0ull, __ATOMIC_RELEASE);
+        scan_mark_done();
+    }
+
+    // R9.11 (Finding 5 gap): user kAssociate while an auto-join is authorized and the driver is still below AUTH returns EBUSY
+    // and does not submit a second CONNECT. Once the driver shows AUTH, legitimate re-association still switches.
+    {
+        gPower = true; gHwPowerOn = true; gLinkSuppressed = false; disconnect_queued = false; connect_error = 0;
+        physical = {}; physical.state = NW_STA_IDLE;
+        apple80211req arq = fixture(656, 0, 0);
+        supp_lock();
+        gActiveJoinAllowed = true; gJoinIsAuto = true;
+        __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
+        supp_unlock();
+        calls = 0;
+        assert(associate(arq) == EBUSY && calls == 0 && gActiveJoinAllowed);
+        physical.state = NW_STA_AUTH;
+        disconnect_queued = false; hold_disconnect = false;
+        assert(associate(arq) == 0 && calls == 1 && gJoinPending && !gJoinIsAuto);
     }
 
     // R9.7 (Finding 5): wifi-aj=2 auto-join completion after gUserJoin=true MUST succeed and publish UP without kEvAssocDone!

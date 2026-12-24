@@ -589,15 +589,23 @@ void on_connect_done(int result) {
     log(6, "wifi-net: ignore stale join completion without active attempt: %d", result);
     return;
   }
-  if (result == NW_RES_OK && gTargetSsidLen > 0) {
+  if (gTargetSsidLen > 0) {
     const uint8_t zeroBssid[6]{};
     const bool hasSnapBssid = memcmp(snapshot.bssid, zeroBssid, 6) != 0;
-    const bool ssidMismatch = snapshot.ssid_len > 0 &&
+    const bool hasSnapSsid = snapshot.ssid_len > 0;
+    const bool ssidMismatch = hasSnapSsid &&
         (snapshot.ssid_len != gTargetSsidLen || memcmp(snapshot.ssid, gTargetSsid, gTargetSsidLen) != 0);
     const bool bssidMismatch = gHasTargetBssid && hasSnapBssid && memcmp(snapshot.bssid, gTargetBssid, 6) != 0;
-    if (ssidMismatch || bssidMismatch) {
+    // A success is only claimed for the submitted target when the driver snapshot identifies that network.
+    // nw_wifi_connect() records the requested SSID in the driver status, so an UP snapshot with neither SSID
+    // nor BSSID cannot be attributed to this attempt and must not complete it.
+    const bool unidentified = result == NW_RES_OK && !hasSnapSsid && !hasSnapBssid;
+    // A failure whose snapshot still names a different network belongs to an older attempt: it must not clear
+    // the newer pending join. A failure with an empty snapshot cannot be attributed board-side (the driver
+    // clears the identity on teardown), so it is still delivered to the pending attempt.
+    if (ssidMismatch || bssidMismatch || unidentified) {
       supp_unlock();
-      log(6, "wifi-net: ignore stale authorization for different network");
+      log(6, "wifi-net: ignore stale or unattributable join completion %d", result);
       return;
     }
   }
@@ -1317,6 +1325,14 @@ int apple80211(bool set, apple80211req &rq) {
       }
       power_unlock();
       if (result) return ENETDOWN;
+      if (postTeardown) {
+        // The driver answered ACK-only because a DISCONNECT was queued between admission and submission.
+        // Do not report success: the caller must retry, or see ETIMEDOUT once the teardown outlives 10 s.
+        scan_mark_done();
+        const uint64_t stamped = __atomic_load_n(&gLastDisconnectMs, __ATOMIC_ACQUIRE);
+        sheng_wifi_wake();
+        return (stamped != 0 && suppression_expired_at(stamped)) ? ETIMEDOUT : EBUSY;
+      }
       if (!merged && !postTeardown) {
         sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
         gLastPsScanMs = now;
@@ -1350,6 +1366,19 @@ int apple80211(bool set, apple80211req &rq) {
           return ENETDOWN;
         }
         nw_wifi_status current{}; nw_wifi_status_get(&current);
+        if (current.state < NW_STA_AUTH) {
+          // An auto-join (wifi-aj) was submitted and is still authorized, but the driver has not yet shown it
+          // as authenticating. Do not submit a second CONNECT over it; the daemon retries on EBUSY.
+          // Once the driver reports AUTH or later, the normal switch path below supersedes it.
+          supp_lock();
+          const bool autoInFlight = gActiveJoinAllowed && !__atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE);
+          supp_unlock();
+          if (autoInFlight) {
+            power_unlock();
+            zero_secret(pass, sizeof pass); zero_secret(&a, sizeof a);
+            return EBUSY;
+          }
+        }
         if (current.state >= NW_STA_AUTH || __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE)) {
           // Switching network or superseding an in-flight join: disconnect atomically under power_lock
           // so the superseded join receives its completion notification and teardown drains before CONNECT.
