@@ -157,9 +157,18 @@ uint8_t gMac[6];
 lck_grp_t *gGrp;
 lck_mtx_t *gLock;
 bool gPower = true;
+bool gHwPowerOn = true;          // last power state committed to nw_wifi_power(); guarded by gPowerSubmitLock
+volatile uint32_t gPowerSubmitLock;
 volatile bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains (ioctls, the station callbacks, sleep/wake)
 volatile uint64_t gLinkSuppressedMs;   // continuous_ms() when it was set: a disconnect that never drains stops blocking scans after kLinkSuppressedMaxMs
+volatile uint32_t gLinkSuppressedGen;  // incremented on every disconnect so wake only clears the suppression that sleep created
+volatile uint32_t gSuppLock;
 constexpr uint64_t kLinkSuppressedMaxMs = 10000;
+volatile uint32_t gScanGen;      // incremented when a scan starts so wake never clears a scan submitted during wake
+static inline void power_lock() { while (__atomic_exchange_n(&gPowerSubmitLock, 1u, __ATOMIC_ACQUIRE) != 0u) {} }
+static inline void power_unlock() { __atomic_store_n(&gPowerSubmitLock, 0u, __ATOMIC_RELEASE); }
+static inline void supp_lock() { while (__atomic_exchange_n(&gSuppLock, 1u, __ATOMIC_ACQUIRE) != 0u) {} }
+static inline void supp_unlock() { __atomic_store_n(&gSuppLock, 0u, __ATOMIC_RELEASE); }
 bool gKeepJoin;         // wifi-aj=2: the unattended test join owns the association; the wireless daemon's disconnects are not carried out
 bool gKeyed;   // the last join used a passphrase
 uint32_t gRxFrames, gRxErrors; int gRxLastError;
@@ -249,7 +258,13 @@ void disconnect_user() {
   // leave it within seconds (run108: joined three times, "link lost: reason 3" four times, no address).
   if (gKeepJoin) { log(6, "wifi-net: a disconnect request is not carried out (wifi-aj=2)"); return; }
   const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
-  gUserJoin = true; gLinkSuppressedMs = continuous_ms(); gLinkSuppressed = true; gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0;
+  gUserJoin = true;
+  supp_lock();
+  gLinkSuppressedMs = continuous_ms();
+  gLinkSuppressed = true;
+  gLinkSuppressedGen = gLinkSuppressedGen + 1;
+  supp_unlock();
+  gAssocResult = kAssocFailed; gExternalEap = false; gAuthUpper = 0;
   nw_wifi_disconnect();
   sheng_wifi_wake();
   // A requested disconnect suppresses the station's link_lost callback. Notify
@@ -277,7 +292,13 @@ int drain_disconnect() {
 // The disconnect set off by sleep or by an explicit leave never drained (the worker did not run it, the radio stayed off): after
 // kLinkSuppressedMaxMs the suppression no longer blocks scans, so they do not keep answering EBUSY until a reboot.
 bool suppression_expired() {
-  return gLinkSuppressed && continuous_ms() - gLinkSuppressedMs >= kLinkSuppressedMaxMs;
+  supp_lock();
+  const bool sup = gLinkSuppressed;
+  const uint64_t since = gLinkSuppressedMs;
+  supp_unlock();
+  if (!sup) return false;
+  const uint64_t now = continuous_ms();
+  return now >= since && now - since >= kLinkSuppressedMaxMs;
 }
 void visible_status(nw_wifi_status &st) {
   nw_wifi_status_get(&st);
@@ -757,6 +778,7 @@ int map_state(unsigned s) { switch (s) { case NW_STA_SCANNING: return 1; case NW
 bool sleep_radio_held();
 bool system_sleeping();
 void sleep_radio_request(int sleeping);
+bool sleep_radio_recover();
 bool suppression_expired();
 int apple80211(bool set, apple80211req &rq) {
   nw_wifi_status st; visible_status(st);
@@ -772,16 +794,49 @@ int apple80211(bool set, apple80211req &rq) {
   if (set) {
     switch (type) {
     case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw);
-      // The user switches the radio on while platform sleep still holds it off and the system is awake (a wake that did not reach
-      // the radio): bring the link out of L2/M3 first, as the wake does.
-      if (next && sleep_radio_held() && !system_sleeping()) { log(6, "wifi-net: power on takes the radio back from sleep"); sleep_radio_request(0); nw_wifi_status_get(&raw); }
-      if (next == gPower && (!next || raw.state != NW_STA_OFF)) {
-        // Already on: still end a disconnect suppression left by sleep, so the daemon's scans and joins are not refused.
-        if (next && gLinkSuppressed && raw.state < NW_STA_AUTH && (!nw_wifi_teardown_pending() || suppression_expired())) { log(6, "wifi-net: power on clears the disconnect suppression"); gLinkSuppressed = false; }
-        log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; }
-      gPower = next; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake();
-      // On after off: end the disconnect suppression once the disconnect drained (otherwise visible_status ends it when it drains,
-      // or after kLinkSuppressedMaxMs), so the old station snapshot stays hidden while it drains.
+      power_lock();
+      const bool prevUser = gPower;
+      gPower = next;
+      if (!next) {
+        const bool needOff = gHwPowerOn || raw.state != NW_STA_OFF;
+        gHwPowerOn = false;
+        power_unlock();
+        if (!needOff && !prevUser) {
+          log(6, "wifi-net: power set 0 (unchanged, state %u)", raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0;
+        }
+        log(6, "wifi-net: power set 0");
+        disconnect_user();
+        nw_wifi_power(0);
+        if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(0);
+        sheng_wifi_wake();
+        post_event(kEvPowerChanged, nullptr, 0); return 0;
+      }
+      const bool held = sleep_radio_held();
+      power_unlock();
+      // The user switches the radio on while platform sleep still holds it off: bring the link out of L2/M3 through the gate first.
+      if (held) {
+        if (system_sleeping()) { post_event(kEvPowerChanged, nullptr, 0); return 0; }
+        log(6, "wifi-net: power on takes the radio back from sleep");
+        if (!sleep_radio_recover()) return EIO;
+        nw_wifi_status_get(&raw);
+      }
+      power_lock();
+      if (sleep_radio_held()) { power_unlock(); return EIO; }
+      const bool needOn = gPower && (!gHwPowerOn || (!held && raw.state == NW_STA_OFF));
+      if (needOn) gHwPowerOn = true;
+      power_unlock();
+      if (needOn) {
+        log(6, "wifi-net: power set 1");
+        nw_wifi_power(1);
+        if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
+        sheng_wifi_wake();
+      } else {
+        // Already on (or sleep_radio_leave just powered it on): still end a drained/expired suppression.
+        if (gPower && gLinkSuppressed && raw.state < NW_STA_AUTH && (!nw_wifi_teardown_pending() || suppression_expired())) {
+          log(6, "wifi-net: power on clears the disconnect suppression"); gLinkSuppressed = false;
+        }
+        log(6, "wifi-net: power set 1 (unchanged, state %u)", raw.state);
+      }
       if (gPower && gLinkSuppressed) {
         nw_wifi_status current; nw_wifi_status_get(&current);
         if (current.state < NW_STA_AUTH && (!nw_wifi_teardown_pending() || suppression_expired())) gLinkSuppressed = false;
@@ -789,10 +844,14 @@ int apple80211(bool set, apple80211req &rq) {
       post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
+      // Recover from a sleep that left the radio held off (e.g. prior L2/M3 failure) even if visible_status already cleared suppression.
+      if (sleep_radio_held()) {
+        if (system_sleeping()) return ENETDOWN;
+        log(6, "wifi-net: scan takes the radio back from sleep");
+        if (!sleep_radio_recover()) return ENETDOWN;
+      }
       if (gLinkSuppressed) {
         nw_wifi_status current; nw_wifi_status_get(&current);
-        // A sleep that kept the radio off while the system is awake ends here as well.
-        if (sleep_radio_held() && !system_sleeping()) { log(6, "wifi-net: scan takes the radio back from sleep"); sleep_radio_request(0); nw_wifi_status_get(&current); }
         if ((current.state >= NW_STA_AUTH || nw_wifi_teardown_pending()) && !suppression_expired()) return EBUSY; // preserve pending teardown
         if (suppression_expired()) log(4, "wifi-net: disconnect suppression older than %llu ms; scanning anyway", static_cast<unsigned long long>(kLinkSuppressedMaxMs));
         gLinkSuppressed = false;
@@ -835,10 +894,11 @@ int apple80211(bool set, apple80211req &rq) {
       if (psThrottle || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
-        gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+        __atomic_fetch_add(&gScanGen, 1u, __ATOMIC_ACQ_REL); __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE); gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
       const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
-      gScanning = 1; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
+      __atomic_fetch_add(&gScanGen, 1u, __ATOMIC_ACQ_REL);
+      __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE); gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
                                             frequencies ? mhz : nullptr, frequencies);
       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
@@ -1111,6 +1171,8 @@ struct sheng_wifi_sleep_gate gSleepGate;
 volatile uint32_t gSleepApplied;   // what the owner last applied: 1 asleep, 0 awake
 bool gSleepRadioOff;
 int gSleepLink;
+uint32_t gSleepSuppressedGen;
+uint32_t gSleepScanGen;
 
 bool sleep_radio_held() {
   return __atomic_load_n(&gSleepRadioHeld, __ATOMIC_ACQUIRE) != 0;
@@ -1123,14 +1185,21 @@ bool system_sleeping() {
 void sleep_radio_enter() {
   const uint32_t level = __atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
   if (!level || gSleepRadioOff) return;
-  if (!gPower) { sheng_wifi_sleep_stats[2] = sheng_wifi_sleep_stats[2] + 1; return; }
+  power_lock();
+  if (!gPower) { power_unlock(); sheng_wifi_sleep_stats[2] = sheng_wifi_sleep_stats[2] + 1; return; }
+  gHwPowerOn = false;
+  gSleepRadioOff = true;
+  __atomic_store_n(&gSleepRadioHeld, 1u, __ATOMIC_RELEASE);
+  power_unlock();
   log(6, "wifi-net: radio off for sleep");
   disconnect_user();
+  supp_lock();
+  gSleepSuppressedGen = gLinkSuppressedGen;
+  supp_unlock();
+  gSleepScanGen = __atomic_load_n(&gScanGen, __ATOMIC_ACQUIRE);
   nw_wifi_power(0);
   if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(0);
   sheng_wifi_wake();
-  gSleepRadioOff = true;
-  __atomic_store_n(&gSleepRadioHeld, 1u, __ATOMIC_RELEASE);
   gSleepLink = ShengWifiLinkOn;
   sheng_wifi_sleep_stats[0] = sheng_wifi_sleep_stats[0] + 1;
   sheng_wifi_sleep_stats[3] = 1;
@@ -1152,62 +1221,86 @@ void sleep_radio_enter() {
       gSleepLink == ShengWifiLinkL2 ? "L2" : gSleepLink == ShengWifiLinkM3 ? "M3" : "on", state);
 }
 
-// Wake: undo L2, M3, then the radio on; then end the disconnect suppression sleep set and tell the wireless daemon the power and
-// link state again, so it scans and rejoins even when a delayed lid-close reached it after its own power-on.
+// Wake: undo L2, M3, then commit radio-on atomically with user gPower; then clear only the disconnect suppression and scan state
+// from sleep and re-post power and link state.
 void sleep_radio_leave() {
   if (!gSleepRadioOff) return;
-  sheng_wifi_sleep_stats[3] = 0;
   const int link = gSleepLink;
   if (link == ShengWifiLinkL2 && sheng_wifi_link_l2) {
     const int l2Rc = sheng_wifi_link_l2(0);
     if (l2Rc != 0) {
       log(3, "wifi-net: PCIe L2 exit failed (%d); leaving radio off", l2Rc);
-      return;   // gSleepRadioOff and gSleepLink stay: a later power-on or scan retries the exit from L2
+      return;   // gSleepRadioOff, gSleepLink, gSleepRadioHeld, and stats[3] stay set for retry
     }
   }
-  gSleepLink = ShengWifiLinkOn;
-  gSleepRadioOff = false;
   if ((link == ShengWifiLinkM3 || link == ShengWifiLinkL2) && wifiM3Available()) {
     nw_wifi_m3_request(0);
     int state = NW_M3_BUSY;
-    // Wait for M3 exit (m3_run(0) only returns AWAKE or < 0) before queueing power-on,
-    // so nw_mainline_run() cannot run nw_cfg80211_set_power(true) while still in M3.
+    // Wait for M3 exit before queueing power-on so nw_mainline_run() cannot run while still in M3.
     for (unsigned ms = 0; ms < 8000 && ((state = nw_wifi_m3_state()) == NW_M3_BUSY || state == NW_M3_SUSPENDED); ms += 10) {
       sheng_wifi_wake();
       IOSleep(10);
     }
     sheng_wifi_sleep_stats[5] = static_cast<uint32_t>(state);
     if (sheng_wifi_link_note_m3) sheng_wifi_link_note_m3(state);
+    if (state == NW_M3_BUSY || state == NW_M3_SUSPENDED) {
+      log(3, "wifi-net: M3 exit timed out (m3 %d); leaving radio off", state);
+      gSleepLink = ShengWifiLinkM3;
+      return;   // keep gSleepRadioOff, gSleepRadioHeld, and stats[3] set so no power-on is queued to a parked worker
+    }
     log(6, "wifi-net: woke from M3 (m3 %d)", state);
   }
+  gSleepLink = ShengWifiLinkOn;
+  power_lock();
+  gSleepRadioOff = false;
+  sheng_wifi_sleep_stats[3] = 0;
   __atomic_store_n(&gSleepRadioHeld, 0u, __ATOMIC_RELEASE);
-  if (!gPower) return;
+  const bool wantOn = gPower && !gHwPowerOn;
+  if (wantOn) gHwPowerOn = true;
+  power_unlock();
+  if (!wantOn) return;
   log(6, "wifi-net: radio on after sleep");
   nw_wifi_power(1);
   if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
   sheng_wifi_wake();
   sheng_wifi_sleep_stats[1] = sheng_wifi_sleep_stats[1] + 1;
-  if (gLinkSuppressed) log(6, "wifi-net: wake clears the disconnect suppression");
-  gLinkSuppressed = false;
-  __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+  supp_lock();
+  const bool clearSup = gLinkSuppressed && gLinkSuppressedGen == gSleepSuppressedGen;
+  if (clearSup) gLinkSuppressed = false;
+  supp_unlock();
+  if (clearSup) log(6, "wifi-net: wake clears the disconnect suppression");
+  if (__atomic_load_n(&gScanGen, __ATOMIC_ACQUIRE) == gSleepScanGen) {
+    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+  }
   post_event(kEvPowerChanged, nullptr, 0);
   post_link(false);
 }
 
-// Applies requests until the radio matches the latest one (ShengWifiSleepGate.h). Only the owner runs the transitions, one at a time.
-void sleep_radio_request(int sleeping) {
-  if (!sheng_wifi_sleep_gate_request(&gSleepGate, sleeping)) return;
+void sleep_radio_drain_owner() {
   for (;;) {
     const uint32_t want = sheng_wifi_sleep_gate_target(&gSleepGate);
     const uint32_t applied = __atomic_load_n(&gSleepApplied, __ATOMIC_RELAXED);
     if (want != applied || (want == 0 && gSleepRadioOff)) {
       if (want) sleep_radio_enter(); else sleep_radio_leave();
-      // A failed L2 exit leaves the radio off; do not spin on it.
+      // Record the latest platform target even if L2/M3 exit failed so we do not spin without a new request.
       __atomic_store_n(&gSleepApplied, want, __ATOMIC_RELAXED);
-      if (want == 0 && gSleepRadioOff) { if (!sheng_wifi_sleep_gate_next(&gSleepGate, want)) return; continue; }
     }
     if (!sheng_wifi_sleep_gate_next(&gSleepGate, want)) return;
   }
+}
+
+// Applies platform sleep/wake requests until the radio matches the latest one (ShengWifiSleepGate.h).
+void sleep_radio_request(int sleeping) {
+  if (!sheng_wifi_sleep_gate_request(&gSleepGate, sleeping)) return;
+  sleep_radio_drain_owner();
+}
+
+// Ioctl recovery: only attempts wake when the platform is awake (never overwrites a platform sleep request).
+bool sleep_radio_recover() {
+  if (!sleep_radio_held()) return true;
+  if (system_sleeping()) return false;
+  if (sheng_wifi_sleep_gate_try_recover(&gSleepGate)) sleep_radio_drain_owner();
+  return !sleep_radio_held();
 }
 }  // namespace
 

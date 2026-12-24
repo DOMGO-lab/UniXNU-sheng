@@ -71,14 +71,27 @@ static sheng_wifi_air gAir;
 static uint64_t gLinkUpMs;
 static uint64_t continuous_ms() { return mock_now_ms; }
 static constexpr uint32_t kScanReq = 10, kScanTypeCached = 3;
-static bool gPower = true, gLinkSuppressed, gAssocModern, gJoinPending;
+static bool gPower = true, gHwPowerOn = true, gLinkSuppressed, gAssocModern, gJoinPending;
+static volatile uint32_t gPowerSubmitLock, gSuppLock, gLinkSuppressedGen, gScanGen;
+static inline void power_lock() { while (__atomic_exchange_n(&gPowerSubmitLock, 1u, __ATOMIC_ACQUIRE) != 0u) {} }
+static inline void power_unlock() { __atomic_store_n(&gPowerSubmitLock, 0u, __ATOMIC_RELEASE); }
+static inline void supp_lock() { while (__atomic_exchange_n(&gSuppLock, 1u, __ATOMIC_ACQUIRE) != 0u) {} }
+static inline void supp_unlock() { __atomic_store_n(&gSuppLock, 0u, __ATOMIC_RELEASE); }
 static uint64_t gLinkSuppressedMs;
 static constexpr uint64_t kLinkSuppressedMaxMs = 10000;
-static bool sleep_held, sleeping_now;
+static bool sleep_held, sleeping_now, recover_fail;
 static bool sleep_radio_held() { return sleep_held; }
 static bool system_sleeping() { return sleeping_now; }
 static int sleep_recoveries;
-static void sleep_radio_request(int) { sleep_recoveries++; sleep_held = false; }
+static bool sleep_radio_recover() {
+    if (!sleep_held) return true;
+    if (sleeping_now) return false;
+    sleep_recoveries++;
+    if (recover_fail) return false;
+    sleep_held = false;
+    gHwPowerOn = true;
+    return true;
+}
 static uint32_t gConnectionId, gLastCleanedConnectionId;
 static uint32_t gVirtualIfState[5];
 static int gAssocResult, calls, connect_error;
@@ -439,7 +452,34 @@ int main() {
         assert(cipher_key_set(krq) == 0 && pmk_calls == 1);
         gExternalEap = false; gAuthUpper = 0; physical.state = NW_STA_IDLE;
     }
-    puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise and Apple80211 status IOCTLs");
+    // Regression 1: L2 exit failure left sleep_held=true while visible_status cleared gLinkSuppressed.
+    // A subsequent scan MUST still trigger sleep_radio_recover() and succeed once L2 exit succeeds.
+    gPower = true; gHwPowerOn = false; gLinkSuppressed = false; sleep_held = true; sleeping_now = false;
+    recover_fail = false; sleep_recoveries = 0; scan_calls = 0; scan_error = 0;
+    physical.state = NW_STA_IDLE;
+    {
+        uint8_t scan_buf[512] = {};
+        apple80211req srq = {sizeof scan_buf, reinterpret_cast<user_addr_t>(scan_buf)};
+        assert(scan(srq) == 0);
+        assert(sleep_recoveries == 1 && !sleep_held && scan_calls == 1);
+    }
+    // Regression 2: if sleep_radio_recover() fails, kPower(1) MUST return EIO and MUST NOT call nw_wifi_power(1).
+    gPower = true; gHwPowerOn = false; sleep_held = true; sleeping_now = false; recover_fail = true;
+    power_calls = 0;
+    {
+        uint32_t in[6] = {0, 0, 1, 0, 0, 0};
+        apple80211req prq = {sizeof in, reinterpret_cast<user_addr_t>(in)};
+        assert(power(prq) == EIO);
+        assert(power_calls == 0 && sleep_held && !gHwPowerOn);
+    }
+    // Regression 3: suppression_expired() boundary at 9999 ms, 10000 ms, and concurrent newer timestamp (since > now, no underflow).
+    recover_fail = false; sleep_held = false; gHwPowerOn = true;
+    gLinkSuppressed = true; gLinkSuppressedMs = 50000;
+    mock_now_ms = 59999; assert(!suppression_expired());
+    mock_now_ms = 60000; assert(suppression_expired());
+    mock_now_ms = 49999; assert(!suppression_expired());
+    gLinkSuppressed = false;
+        puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save, 802.1X enterprise and Apple80211 status IOCTLs");
 }
 '''
 unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + ps_helper + notifications + callbacks + power + power_get + scan + auth + ps_set + cipher_key_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures

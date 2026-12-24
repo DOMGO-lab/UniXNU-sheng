@@ -1411,6 +1411,11 @@ extern "C" int sheng_wifi_link_l2(int enter) {
         s.stats[5] = s.stats[5] + 1;
         native_wifi_logf(3, "wifi: PCIe L2 exit fail lt=%02x dbi=%x d0=%x d1=%x pl=%x ph=%x pr=%x p=%u",
                          s.stats[7], dbi0, dbg0, dbg1, parfLt, pipeHalt, perstIo, polls);
+        // Restore PERST# low and LTSSM disabled so a subsequent retry starts cleanly.
+        s.parf.va[kParfLtssm / 4] = s.parf.va[kParfLtssm / 4] & ~SHENG_PCIE_PARF_LTSSM_EN;
+        __asm__ volatile("dsb sy" ::: "memory");
+        perst(s, 0);
+        IODelay(1000);
         return -5;
     }
     // cnss_pci_resume_bus: bring endpoint to D0 first, then restore saved config space (with ASPM masked), then re-enable ASPM.

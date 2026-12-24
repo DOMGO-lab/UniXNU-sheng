@@ -76,5 +76,16 @@ int main(void)
         assert((uint32_t)atomic_load(&radio_off) == gate.desired);
     }
     puts("ok concurrent sleep/wake requests converge to the latest request (200 rounds)");
+
+    // 4. Stale ioctl recovery (try_recover) must NEVER overwrite a platform WillSleep (desired == 1).
+    {
+        struct sheng_wifi_sleep_gate g = { 1u, 0u };
+        assert(sheng_wifi_sleep_gate_try_recover(&g) == 0);
+        assert(sheng_wifi_sleep_gate_target(&g) == 1u);
+        g.desired = 0u;
+        assert(sheng_wifi_sleep_gate_try_recover(&g) == 1);
+        assert(sheng_wifi_sleep_gate_next(&g, 0u) == 0);
+        puts("ok try_recover never overwrites platform sleep request");
+    }
     return 0;
 }

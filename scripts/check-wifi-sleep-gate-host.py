@@ -43,4 +43,11 @@ if 'if (gPower && gLinkSuppressed) {' not in power or 'power on clears the disco
 scan = net[net.index('case kScanReq: case kScanReqMultiple: {'):net.index('case kAssociate: {')]
 if '!suppression_expired()) return EBUSY;' not in scan:
     fail('a scan must stop answering EBUSY once the disconnect suppression is older than kLinkSuppressedMaxMs')
+
+for marker in ('sheng_wifi_sleep_gate_try_recover(&gSleepGate)', 'bool sleep_radio_recover()',
+               'M3 exit timed out', 'gSleepSuppressedGen', 'gScanGen', 'power_lock()'):
+    if marker not in net:
+        fail(f'WifiNet.cpp missing rework invariant {marker!r}')
+if scan.index('sleep_radio_recover()') > scan.index('if (gLinkSuppressed) {'):
+    fail('scan recovery must run BEFORE if (gLinkSuppressed)')
 print('wifi sleep gate wiring: PASS')
