@@ -707,6 +707,8 @@ extern volatile int32_t boot_reset_wdt_sleep[3] __attribute__((weak_import));
 extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_dpu9_ubwc_diag[10] __attribute__((weak_import));
+extern volatile uint32_t native_dpu9_live_diag[16] __attribute__((weak_import));
+extern uint32_t native_dpu9_layer_stats[2][5] __attribute__((weak_import));
 extern int sheng_display_standby_diag_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
 extern size_t native_ufs_stats_text(char *buf, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t native_wifi_aspm[6] __attribute__((weak_import));
@@ -1723,6 +1725,22 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     static const char f_d9[] BL_DC_STR = "[dpu9 ubwc] pres=%d full=%d flips=%u uerr=%u last=%#x reg=%u\n";
     DD_PUT(f_d9, native_dpu9_stats[1], native_dpu9_stats[3], native_dpu9_ubwc_diag[5], native_dpu9_ubwc_diag[6],
            native_dpu9_ubwc_diag[7], native_dpu9_ubwc_diag[8]);
+    if (&native_dpu9_live_diag) {
+      static const char f_live[] BL_DC_STR =
+        "[dpu9 hw] split=%u boot_lm=%x/%x boot_b3=%x/%x boot_v1x=%u boot_ctl=%x/%x ctl=%x/%x am=%x pm=%x b3=%x b4=%x v0fmt=%x v0op=%x\n";
+      const volatile uint32_t *v = native_dpu9_live_diag;
+      DD_PUT(f_live, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+    }
+    if (&native_dpu9_layer_stats) {
+      static const char f_layers[] BL_DC_STR =
+        "[dpu9 layers] n=0/1/2/3/4 present=%u/%u/%u/%u/%u latched=%u/%u/%u/%u/%u\n";
+      uint32_t counts[2][5];
+      for (unsigned row = 0; row < 2; ++row)
+        for (unsigned n = 0; n < 5; ++n)
+          counts[row][n] = __atomic_load_n(&native_dpu9_layer_stats[row][n], __ATOMIC_RELAXED);
+      DD_PUT(f_layers, counts[0][0], counts[0][1], counts[0][2], counts[0][3], counts[0][4],
+             counts[1][0], counts[1][1], counts[1][2], counts[1][3], counts[1][4]);
+    }
   }
   if (&sheng_panel_power_stats && &sheng_panel_power_control) {
     uint32_t pp[8];

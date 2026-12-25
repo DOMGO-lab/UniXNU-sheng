@@ -96,8 +96,8 @@ constexpr unsigned kIOAVElementScore = 24;
 constexpr uint64_t kExtColorID       = 200;
 constexpr uint64_t kExtTimingBase    = 2000;
 
-// Dedicated SM8550 DPU SMMU slots 4..7 (slots 0..3 remain exclusively for internal DSI).
-// Each slot is 32 MiB (8192 x 4 KiB pages, matching ShengUfs NativeUfs.cpp kDpuSlotBytes).
+// External DP uses slots 4..7. Internal DSI uses 0..3 and 8..11, writeback uses 12.
+// DP maps at most 32 MiB of each 64 MiB ShengUfs slot.
 constexpr unsigned kExtSmmuSlotBase = 4;
 constexpr unsigned kExtDirectSlots  = 3;    // slots 4, 5, 6 for zero-copy compositor IOSurfaces
 constexpr unsigned kExtScratchSlot  = 7;    // slot 7 for solid-black / RGhA conversion scratch
@@ -1296,6 +1296,19 @@ public:
         }
         return IOMobileFramebufferLegacy::setPowerState(ordinal, device);
     }
+
+#if defined(NATIVE_LEGACY_DIGITAL_MODE_BLOCK) && NATIVE_LEGACY_DIGITAL_MODE_BLOCK
+    IOReturn getDigitalModeBlock(task_t, uint32_t block, uint32_t offset,
+                                 const uint64_t *, uint32_t parameterCount,
+                                 uint8_t *output, size_t length) const override {
+        if (block != 65) return kIOReturnUnsupported;
+        if (offset != 0 || parameterCount != 0 || !output || length != 44) return kIOReturnBadArgument;
+        const uint32_t timingId = static_cast<uint32_t>(kExtTimingBase + activeModeIdx);
+        const uint32_t mode[11] = {0, static_cast<uint32_t>(kExtColorID), timingId};
+        memcpy(output, mode, sizeof(mode));
+        return kIOReturnSuccess;
+    }
+#endif
 
     IOReturn setDigitalOutMode(uint32_t colorID, uint32_t timingID) override {
         if (colorID != kExtColorID) return kIOReturnBadArgument;

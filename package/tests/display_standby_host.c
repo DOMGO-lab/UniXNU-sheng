@@ -488,6 +488,7 @@ static void test_recovery_targets(void)
 // Run the production wake, rollback, wait, control and diagnostic paths with
 // independent timing engines. A disable write need not clear ACTIVE.
 using IOLock = int;
+using IOSimpleLock = int;
 using IOMemoryMap = int;
 using IOBufferMemoryDescriptor = int;
 using event_t = void *;
