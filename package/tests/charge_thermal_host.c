@@ -687,16 +687,16 @@ static void test_sleep_state_machine_and_publish_guard(void) {
     const uint64_t gen = sheng_bat_sleep_request_sleep(&ss, 1000u);
     CHECK(gen == 1u);
     CHECK(sheng_bat_sleep_request_sleep(&ss, 1005u) == gen); /* idempotent: no duplicate gen */
-    CHECK(sheng_bat_sleep_deadline_ms(&ss) == 1350u);
+    CHECK(sheng_bat_sleep_deadline_ms(&ss) == 1000u + SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS);
     CHECK(sheng_bat_sleep_quiesce_poll(&ss, gen) == SHENG_BAT_SLEEP_PENDING);
     CHECK(sheng_bat_sleep_allows_normal_thermal(&ss) == 0);
 
-    /* Workloop consumes WillSleep at t=1120 -> uses shared deadline 1350 (NOT 1470!). */
+    /* Workloop consumes WillSleep at t=1120 -> uses shared deadline (NOT 1120 + QUIESCE_DEADLINE!). */
     const uint32_t act = sheng_bat_sleep_sync_pm(&ss, &b, &ct, 1120u, SHENG_BAT_BYPASS_NONE, &cancelled);
     CHECK((act & SHENG_BAT_SLEEP_ACT_ENTERED_SLEEP) != 0u);
-    CHECK(ss.release_deadline_ms == 1350u);
+    CHECK(ss.release_deadline_ms == 1000u + SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS);
     CHECK(sheng_bat_sleep_request_timeout_ms(&ss, 1120u, 2000u) == SHENG_BAT_SLEEP_REQ_TIMEOUT_MS);
-    CHECK(sheng_bat_sleep_request_timeout_ms(&ss, 1310u, 2000u) == 40u); /* clamped to remaining budget */
+    CHECK(sheng_bat_sleep_request_timeout_ms(&ss, 1000u + SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS - 40u, 2000u) == 40u); /* clamped to remaining budget */
     CHECK(sheng_bat_sleep_quiesce_poll(&ss, gen) == SHENG_BAT_SLEEP_PENDING);
     CHECK(sheng_bat_sleep_allows_normal_thermal(&ss) == 0);
     CHECK(b.thermal_wanted == 0 && b.fcc_wanted == SHENG_CT_FCC_DEFAULT_UA);
@@ -1097,12 +1097,66 @@ static void test_r3_restored_sleep_regressions(void) {
     const uint64_t g5 = sheng_bat_sleep_request_sleep(&ss, 5000u);
     sheng_bat_sleep_sync_pm(&ss, &b, &ct, 5005u, SHENG_BAT_BYPASS_NONE, &cancelled);
     CHECK(sheng_battmgr_next(&b, req) == 24u);
-    CHECK(sheng_bat_sleep_evaluate(&ss, &b, 5351u, SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_TIMED_OUT);
+    b.thermal_result = -60;
+    b.thermal_set_ambiguous = 1u;
+    b.value[BmThermalLevel] = 8;
+    b.valid |= UINT64_C(1) << BmThermalLevel;
+    b.fcc_result = -5;
+    b.fcc_set_ambiguous = 1u;
+    b.value[BmChargeCurrent] = 7100000;
+    b.valid |= UINT64_C(1) << BmChargeCurrent;
+    CHECK(sheng_bat_sleep_evaluate(&ss, &b, 5000u + SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS + 1u,
+                                   SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_TIMED_OUT);
     CHECK(sheng_bat_sleep_quiesce_poll(&ss, g5) == SHENG_BAT_SLEEP_TIMED_OUT);
     CHECK(ss.release_timeouts == 1u && ss.release_needed == 0u);
     CHECK(b.thermal_wanted == -1 && b.fcc_wanted == 0u);
     CHECK(ss.last_term_diag.valid == 1u && ss.last_term_diag.outcome == SHENG_BAT_SLEEP_TIMED_OUT);
     CHECK(ss.last_term_diag.thermal_wanted == 0 && ss.last_term_diag.fcc_wanted == SHENG_CT_FCC_DEFAULT_UA);
+    CHECK(ss.last_term_diag.thermal_result == -60 && ss.last_term_diag.thermal_ambig == 1u &&
+          ss.last_term_diag.thermal_rb == 8);
+    CHECK(ss.last_term_diag.fcc_result == -5 && ss.last_term_diag.fcc_ambig == 1u &&
+          ss.last_term_diag.fcc_rb == 7100000);
+
+    /* Explicit 700/150 ms deadline and diagnostic boundary checks. */
+    CHECK(SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS == 700u);
+    CHECK(SHENG_BAT_SLEEP_REQ_TIMEOUT_MS == 150u);
+    {
+        ShengBatterySleepState bs;
+        ShengBattmgr bb;
+        ShengChargeThermal bct;
+        uint64_t bc = 0u;
+        sheng_bat_sleep_init(&bs, 1u);
+        sheng_battmgr_init(&bb);
+        sheng_ct_init(&bct);
+        sheng_bat_sleep_on_channel_up(&bs, &bb, 1000u);
+        (void)sheng_bat_sleep_request_sleep(&bs, 1000u);
+        sheng_bat_sleep_sync_pm(&bs, &bb, &bct, 1000u, SHENG_BAT_BYPASS_NONE, &bc);
+        CHECK(sheng_bat_sleep_request_timeout_ms(&bs, 1549u, 2000u) == 150u); /* 151 ms left */
+        CHECK(sheng_bat_sleep_request_timeout_ms(&bs, 1550u, 2000u) == 150u); /* 150 ms left */
+        CHECK(sheng_bat_sleep_request_timeout_ms(&bs, 1551u, 2000u) == 149u); /* 149 ms left */
+        CHECK(sheng_bat_sleep_shorten_timeout_ms(&bs, 1550u, 1600u, 2000u) == 50u); /* preserves shorter timeout */
+        CHECK(sheng_bat_sleep_request_timeout_ms(&bs, 1700u, 2000u) == 1u);   /* expired clamps to minimum 1 ms */
+        CHECK(sheng_bat_sleep_evaluate(&bs, &bb, 1699u, SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_PENDING);
+        CHECK(sheng_bat_sleep_evaluate(&bs, &bb, 1700u, SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_TIMED_OUT);
+        /* Independent thermal vs FCC ambiguity + NULL snapshot + invalid readback bits. */
+        sheng_bat_sleep_init(&bs, 1u);
+        sheng_battmgr_init(&bb);
+        sheng_bat_sleep_on_channel_up(&bs, &bb, 2000u);
+        (void)sheng_bat_sleep_request_sleep(&bs, 2000u);
+        sheng_bat_sleep_sync_pm(&bs, &bb, &bct, 2000u, SHENG_BAT_BYPASS_NONE, &bc);
+        bb.thermal_set_ambiguous = 1u;
+        bb.fcc_set_ambiguous = 0u;
+        bb.valid = 0u;
+        bb.thermal_result = -60;
+        bb.fcc_result = 0;
+        sheng_bat_sleep_capture_diag(&bs, &bb, 1u, SHENG_BAT_SLEEP_FAILED);
+        CHECK(bs.last_term_diag.thermal_ambig == 1u && bs.last_term_diag.fcc_ambig == 0u);
+        CHECK(bs.last_term_diag.thermal_rb == -1 && bs.last_term_diag.fcc_rb == -1);
+        sheng_bat_sleep_capture_diag(&bs, NULL, 1u, SHENG_BAT_SLEEP_CHANNEL_DOWN);
+        CHECK(bs.last_term_diag.thermal_ambig == 0u && bs.last_term_diag.fcc_ambig == 0u);
+        CHECK(bs.last_term_diag.thermal_result == 0 && bs.last_term_diag.fcc_result == 0);
+        CHECK(bs.last_term_diag.thermal_rb == -1 && bs.last_term_diag.fcc_rb == -1);
+    }
 }
 
 static void test_r3_audit_fixes(void) {
@@ -1183,9 +1237,10 @@ static void test_r3_audit_fixes(void) {
     CHECK(sheng_battmgr_next(&b, req) == 24u);
     make_bat_set_resp(resp, SHENG_BATTMGR_PROP_CHARGE_CURRENT, SHENG_CT_FCC_DEFAULT_UA, 0);
     CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
-    CHECK(sheng_bat_sleep_evaluate(&ss, &b, 2400u, SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_TIMED_OUT);
+    CHECK(sheng_bat_sleep_evaluate(&ss, &b, 2000u + SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS + 50u,
+                                   SHENG_BAT_BYPASS_NONE) == SHENG_BAT_SLEEP_TIMED_OUT);
     CHECK(sheng_bat_sleep_quiesce_poll(&ss, gb) == SHENG_BAT_SLEEP_TIMED_OUT);
-    CHECK(sheng_bat_sleep_can_pump(&ss, 2400u) == 0);
+    CHECK(sheng_bat_sleep_can_pump(&ss, 2000u + SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS + 50u) == 0);
 
     /* R3 I7: GLINK reconnect within same sleep gen preserves prior retry budget across reset! */
     /* Fresh sleep state: gb above timed out with unverified bypass which I7-3A now preserves across wake. */
@@ -1255,8 +1310,9 @@ static void test_r3_audit_fixes(void) {
     sheng_bat_sleep_request_sleep(&ss, 5000u);
     sheng_bat_sleep_sync_pm(&ss, &b, &ct, 5005u, SHENG_BAT_BYPASS_PENDING, &cancelled);
     CHECK(sheng_bat_sleep_shorten_timeout_ms(&ss, 5010u, 7010u, 2000u) == SHENG_BAT_SLEEP_REQ_TIMEOUT_MS);
-    CHECK(sheng_bat_sleep_shorten_timeout_ms(&ss, 5330u, 7330u, 2000u) == 20u); /* clamped to remaining deadline */
-    CHECK(sheng_bat_sleep_shorten_timeout_ms(&ss, 5010u, 5060u, 2000u) == 50u); /* never extends 50 ms to 100 ms */
+    CHECK(sheng_bat_sleep_shorten_timeout_ms(&ss, 5000u + SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS - 20u,
+                                             7000u + SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS - 20u, 2000u) == 20u); /* clamped to remaining deadline */
+    CHECK(sheng_bat_sleep_shorten_timeout_ms(&ss, 5010u, 5060u, 2000u) == 50u); /* never extends 50 ms to req timeout */
 
     /* R3 M2: sheng_battmgr_send_failed() returns BmCycleDone on 3rd failure of last normal GET prop. */
     sheng_battmgr_init(&b);
@@ -1676,8 +1732,8 @@ static void test_r6_audit_fixes(void) {
         (void)sheng_bat_sleep_request_sleep(&ss, 1000u);
         CHECK((sheng_bat_sleep_sync_pm(&ss, &bm, &ct, 1000u, SHENG_BAT_BYPASS_NONE, &cgen) &
                SHENG_BAT_SLEEP_ACT_ENTERED_SLEEP) != 0u);
-        CHECK(ss.release_deadline_ms == 1350u);
-        /* Wake at 2000ms (past prior 1350ms deadline) */
+        CHECK(ss.release_deadline_ms == 1000u + SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS);
+        /* Wake at 2000ms (past prior deadline) */
         sheng_bat_sleep_request_wake(&ss);
         CHECK((sheng_bat_sleep_sync_pm(&ss, &bm, &ct, 2000u, SHENG_BAT_BYPASS_NONE, &cgen) &
                SHENG_BAT_SLEEP_ACT_WOKE) != 0u);

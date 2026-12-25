@@ -541,10 +541,14 @@ class ShengBattery : public IOPMPowerSource {
             sheng_adsp_cancel_tag(channel, d.gen, inFlightReqId, &curCancelled);
             if (curCancelled || sheng_adsp_result(&tx) == SHENG_TX_DROPPED) (void)retireUnsent();
         }
-        IOLog("sheng battery: sleep thermal release %s (gen=%llu th=%d/%d tries=%u fcc=%u/%u tries=%u)\n",
+        IOLog("sheng battery: sleep thermal release %s (gen=%llu th=%d/%d tries=%u res=%d amb=%u rb_c=%d fcc=%u/%umA tries=%u res=%d amb=%u rb_c=%duA ext=%d to=%u err=%u ref=%d)\n",
               sheng_bat_sleep_status_name(d.outcome), (unsigned long long)d.gen,
               (int)d.thermal_wanted, (int)d.thermal_acked, (unsigned)d.thermal_tries,
-              (unsigned)(d.fcc_wanted / 1000u), (unsigned)(d.fcc_acked / 1000u), (unsigned)d.fcc_tries);
+              (int)d.thermal_result, (unsigned)d.thermal_ambig, (int)d.thermal_rb,
+              (unsigned)(d.fcc_wanted / 1000u), (unsigned)(d.fcc_acked / 1000u), (unsigned)d.fcc_tries,
+              (int)d.fcc_result, (unsigned)d.fcc_ambig, (int)d.fcc_rb,
+              lastExternal, (unsigned)bm.timeouts, (unsigned)bm.errors,
+              (int)__atomic_load_n(&native_battery_stats[15], __ATOMIC_RELAXED));
     }
 
     void evaluateSleepState() {
@@ -613,9 +617,15 @@ class ShengBattery : public IOPMPowerSource {
                 lastCtProfile = out.profile;
                 lastCtLevel = out.thermal_level;
                 lastCtFccMa = fccMa;
-                IOLog("sheng battery: charge-thermal prof=%u v=%d lvl=%u fcc=%umA jeita=%u fb=%u\n",
-                      (unsigned)out.profile, (int)out.virtual_mc, (unsigned)out.thermal_level,
-                      (unsigned)fccMa, (unsigned)out.jeita_tier, (unsigned)out.sensor_fallback);
+                if (out.virtual_mc == SHENG_CT_TEMP_NONE) {
+                    IOLog("sheng battery: charge-thermal prof=%u v=none lvl=%u fcc=%umA jeita=%u fb=%u\n",
+                          (unsigned)out.profile, (unsigned)out.thermal_level,
+                          (unsigned)fccMa, (unsigned)out.jeita_tier, (unsigned)out.sensor_fallback);
+                } else {
+                    IOLog("sheng battery: charge-thermal prof=%u v=%d lvl=%u fcc=%umA jeita=%u fb=%u\n",
+                          (unsigned)out.profile, (int)out.virtual_mc, (unsigned)out.thermal_level,
+                          (unsigned)fccMa, (unsigned)out.jeita_tier, (unsigned)out.sensor_fallback);
+                }
             }
         }
         recordChargeThermalStats();

@@ -54,8 +54,8 @@ enum {
 };
 
 enum {
-    SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS = 350u,
-    SHENG_BAT_SLEEP_REQ_TIMEOUT_MS      = 100u,
+    SHENG_BAT_SLEEP_QUIESCE_DEADLINE_MS = 700u,
+    SHENG_BAT_SLEEP_REQ_TIMEOUT_MS      = 150u,
     SHENG_BAT_SLEEP_SEND_BACKOFF_MS     = 20u
 };
 
@@ -67,8 +67,14 @@ typedef struct {
     int8_t   thermal_acked;
     uint8_t  thermal_tries;
     uint8_t  fcc_tries;
+    uint8_t  thermal_ambig;
+    uint8_t  fcc_ambig;
     uint32_t fcc_wanted;
     uint32_t fcc_acked;
+    int32_t  thermal_result;
+    int32_t  fcc_result;
+    int32_t  thermal_rb;
+    int32_t  fcc_rb;
     uint8_t  valid;
 } ShengBatSleepDiag;
 
@@ -171,7 +177,7 @@ static inline int sheng_bat_sleep_is_terminal(uint32_t status)
     return status != SHENG_BAT_SLEEP_PENDING;
 }
 
-/* PM-thread: idempotently ensure sleep is requested and establish the single shared 350 ms deadline. */
+/* PM-thread: idempotently ensure sleep is requested and establish the single shared quiesce deadline. */
 static inline uint64_t sheng_bat_sleep_request_sleep(ShengBatterySleepState *s, uint64_t now_ms)
 {
     if (!s) return 0u;
@@ -278,17 +284,29 @@ static inline void sheng_bat_sleep_capture_diag(ShengBatterySleepState *s, const
         s->last_term_diag.thermal_acked = bm->thermal_acked;
         s->last_term_diag.thermal_tries = bm->thermal_tries > s->sleep_thermal_tries
                                           ? bm->thermal_tries : s->sleep_thermal_tries;
+        s->last_term_diag.thermal_ambig = bm->thermal_set_ambiguous;
+        s->last_term_diag.thermal_result = bm->thermal_result;
+        s->last_term_diag.thermal_rb = ((bm->valid >> BmThermalLevel) & 1u) ? bm->value[BmThermalLevel] : -1;
         s->last_term_diag.fcc_wanted = bm->fcc_wanted;
         s->last_term_diag.fcc_acked = bm->fcc_acked;
         s->last_term_diag.fcc_tries = bm->fcc_tries > s->sleep_fcc_tries
                                       ? bm->fcc_tries : s->sleep_fcc_tries;
+        s->last_term_diag.fcc_ambig = bm->fcc_set_ambiguous;
+        s->last_term_diag.fcc_result = bm->fcc_result;
+        s->last_term_diag.fcc_rb = ((bm->valid >> BmChargeCurrent) & 1u) ? bm->value[BmChargeCurrent] : -1;
     } else {
         s->last_term_diag.thermal_wanted = -1;
         s->last_term_diag.thermal_acked = -1;
         s->last_term_diag.thermal_tries = s->sleep_thermal_tries;
+        s->last_term_diag.thermal_ambig = 0u;
+        s->last_term_diag.thermal_result = 0;
+        s->last_term_diag.thermal_rb = -1;
         s->last_term_diag.fcc_wanted = 0u;
         s->last_term_diag.fcc_acked = 0u;
         s->last_term_diag.fcc_tries = s->sleep_fcc_tries;
+        s->last_term_diag.fcc_ambig = 0u;
+        s->last_term_diag.fcc_result = 0;
+        s->last_term_diag.fcc_rb = -1;
     }
     s->last_term_diag.valid = 1u;
 }
