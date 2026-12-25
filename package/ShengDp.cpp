@@ -90,6 +90,10 @@ struct ShengDpState {
     bool toggleLaneMapReq;
     bool cycleModeReq;
 
+    enum RcgUpdate : uint8_t { RcgIdle, RcgPending, RcgReparentPending };
+    RcgUpdate auxRcgUpdatePending;
+    RcgUpdate linkRcgUpdatePending;
+    RcgUpdate pixelRcgUpdatePending;
     bool auxClkOn;
     bool linkClkOn; // Own LINK_RCG from the first PLL vote until confirmed reparent.
     bool linkBranchOwned;
@@ -134,6 +138,7 @@ struct ShengDpState {
     ShengDpHotplugCb hotplugCb;
     void *hotplugCtx;
     bool linkReady; // The current link can be replayed to a new registration.
+    bool serviceReplacePending; // A delayed service stop invalidated that link.
     bool plugPending;     // Callback captured, still waiting for the first successful start.
     bool hotplugReported; // A started display is owed a disconnect, even between modes.
     static constexpr unsigned kMaxStartRetries = 3;
@@ -247,9 +252,23 @@ bool dispccBranch(uintptr_t cc, uint32_t cbcrOff, bool enable) {
     return true;
 }
 
-bool dispccUpdateRcg(uintptr_t cc, uint32_t cmdOff) {
+bool dispccUpdateRcg(uintptr_t cc, uint32_t cmdOff, uint32_t cfg, ShengDpState::RcgUpdate &pending) {
+    // The RCG accepts only one UPDATE at a time. Leave CFG untouched until
+    // the old command drains. Only an oscillator UPDATE can finish rollback.
+    if (!waitMask(cc, cmdOff, 1u, 0u, 2000, 5)) {
+        if (!pending) pending = ShengDpState::RcgPending;
+        return false;
+    }
+    const bool reparented = pending == ShengDpState::RcgReparentPending;
+    pending = ShengDpState::RcgIdle;
+    if (reparented && !cfg) return true;
+
+    wr32(cc, cmdOff + 4u, cfg);
+    pending = cfg ? ShengDpState::RcgPending : ShengDpState::RcgReparentPending;
     wr32(cc, cmdOff, rd32(cc, cmdOff) | 1u);
-    return waitMask(cc, cmdOff, 1u, 0u, 2000, 5);
+    if (!waitMask(cc, cmdOff, 1u, 0u, 2000, 5)) return false;
+    pending = ShengDpState::RcgIdle;
+    return true;
 }
 
 bool dispccEnableAuxClk(ShengDpState *st) {
@@ -264,8 +283,7 @@ bool dispccEnableAuxClk(ShengDpState *st) {
     }
     st->snap.disp_gdsc = gdsc;
     if (!(gdsc & (1u << 31))) return false;
-    wr32(cc, SHENG_DISPCC_DPTX0_AUX_RCG + 4u, 0u); // BI_TCXO src=0
-    dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_AUX_RCG);
+    if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_AUX_RCG, 0u, st->auxRcgUpdatePending)) return false;
     const bool ok = dispccBranch(cc, SHENG_DISPCC_DPTX0_AUX_CBCR, true);
     st->snap.disp_aux_cbcr = rd32(cc, SHENG_DISPCC_DPTX0_AUX_CBCR);
     st->auxClkOn = ok;
@@ -273,13 +291,12 @@ bool dispccEnableAuxClk(ShengDpState *st) {
 }
 
 bool dispccEnableLinkClks(ShengDpState *st) {
-    if (!st->dispCc.va || st->linkClkOn) return false;
+    if (!st->dispCc.va || st->linkClkOn || st->linkRcgUpdatePending) return false;
     const uintptr_t cc = st->dispCc.va;
     // Each write may take effect even if its acknowledgment times out.
     st->linkClkOn = true;
     // disp_cc_parent_map_7: src=1 = P_DP0_PHY_PLL_LINK_CLK
-    wr32(cc, SHENG_DISPCC_DPTX0_LINK_RCG + 4u, (1u << 8) | 0u);
-    if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_LINK_RCG)) return false;
+    if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_LINK_RCG, 1u << 8, st->linkRcgUpdatePending)) return false;
     st->linkBranchOwned = true;
     if (!dispccBranch(cc, SHENG_DISPCC_DPTX0_LINK_CBCR, true)) return false;
     st->intfBranchOwned = true;
@@ -296,15 +313,14 @@ bool dispccDisablePixelClk(ShengDpState *st) {
     const uintptr_t cc = st->dispCc.va;
     dispccBranch(cc, SHENG_DISPCC_DPTX0_PIXEL0_CBCR, false);
     if (!waitMask(cc, SHENG_DISPCC_DPTX0_PIXEL0_CBCR, 1u << 31, 1u << 31, 200, 5)) return false;
-    wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 4u, 0u);
-    if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG)) return false;
+    if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG, 0u, st->pixelRcgUpdatePending)) return false;
     st->pixelClkOn = st->pixelClkOffPending = false;
     return true;
 }
 
 bool dispccDisableLinkClks(ShengDpState *st) {
-    if ((st->pixelClkOn || st->pixelClkOffPending) && !dispccDisablePixelClk(st)) return false;
-    if (!st->linkClkOn) return true;
+    if ((st->pixelClkOn || st->pixelClkOffPending || st->pixelRcgUpdatePending) && !dispccDisablePixelClk(st)) return false;
+    if (!st->linkClkOn && !st->linkRcgUpdatePending) return true;
     if (!st->dispCc.va) return false;
     const uintptr_t cc = st->dispCc.va;
     st->linkClksReady = false;
@@ -316,8 +332,7 @@ bool dispccDisableLinkClks(ShengDpState *st) {
     if (st->linkBranchOwned && waitMask(cc, SHENG_DISPCC_DPTX0_LINK_CBCR, 1u << 31, 1u << 31, 200, 5))
         st->linkBranchOwned = false;
     if (st->intfBranchOwned || st->linkBranchOwned) return false;
-    wr32(cc, SHENG_DISPCC_DPTX0_LINK_RCG + 4u, 0u);
-    if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_LINK_RCG)) return false;
+    if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_LINK_RCG, 0u, st->linkRcgUpdatePending)) return false;
     st->linkClkOn = false;
     return true;
 }
@@ -330,7 +345,7 @@ void dispccDisableAuxClk(ShengDpState *st) {
 }
 
 bool dispccEnablePixelClk(ShengDpState *st, uint32_t pclkHalfKhz, uint32_t linkRateKhz) {
-    if (!st->dispCc.va || !pclkHalfKhz || st->pixelClkOffPending) return false;
+    if (!st->dispCc.va || !pclkHalfKhz || st->pixelClkOffPending || st->pixelRcgUpdatePending) return false;
     const uintptr_t cc = st->dispCc.va;
     // disp_cc_parent_map_4: src=2 = P_DP0_PHY_PLL_VCO_DIV_CLK (RBR: 810 MHz, HBR/HBR2/HBR3: 1350 MHz)
     const uint32_t vcoDivKhz = (linkRateKhz == 162000u) ? 810000u : 1350000u;
@@ -349,8 +364,7 @@ bool dispccEnablePixelClk(ShengDpState *st, uint32_t pclkHalfKhz, uint32_t linkR
         wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 0x0cu, 0u);
         wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 0x10u, 0u);
     }
-    wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 4u, cfg);
-    if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG) ||
+    if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG, cfg, st->pixelRcgUpdatePending) ||
         !dispccBranch(cc, SHENG_DISPCC_DPTX0_PIXEL0_CBCR, true)) {
         dispccDisablePixelClk(st);
         return false;
@@ -377,7 +391,8 @@ bool phyAuxInit(ShengDpState *st, bool fourLane, bool reverse) {
     }
     // Never assert DP_PHY_CTRL SW_RESET_PLL or power down PHY lanes while DISPCC link/pixel0
     // clocks are still running and parented to the DP PHY PLL (causes SM8550 MDSS NOC hang).
-    if (st->dpuActive || st->pixelClkOn || st->pixelClkOffPending || st->linkClkOn || st->phyPowered) {
+    if (st->dpuActive || st->pixelClkOn || st->pixelClkOffPending || st->linkClkOn || st->phyPowered ||
+        st->linkRcgUpdatePending || st->pixelRcgUpdatePending) {
         if (!dpQuiesceLinkLocked(st, true)) return false;
     }
     if (&qcom_qmp_set_dp_mode) {
@@ -1155,7 +1170,7 @@ bool dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {
         }
         if (st->linkClksReady) dpCtrlMainlinkDisable(st);
     }
-    if (!dispccDisableLinkClks(st)) return false;
+    if (!dispccDisableLinkClks(st) || st->linkRcgUpdatePending || st->pixelRcgUpdatePending) return false;
     if (st->phyPowered || !keepAux) {
         phyPowerOff(st, keepAux);
     }
@@ -1543,7 +1558,7 @@ void deliverHotplugLocked(ShengDpState *st, bool connected) {
 void disconnectHotplugLocked(ShengDpState *st) {
     // Withdraw replay before dropping the lock for the disconnect callback.
     // The diagnostic snapshot stays trained until teardown has finished.
-    st->linkReady = st->modeRestartFailed = false;
+    st->linkReady = st->modeRestartFailed = st->serviceReplacePending = false;
     if (st->plugPending) {
         ++st->hotplugGeneration;
         st->plugPending = false;
@@ -1798,7 +1813,8 @@ void dpWorker(void *param, wait_result_t) {
 
             // Never reset DP PHY PLL or disable DISPCC link/pixel0 clocks while DPU INTF_0 is scanning out:
             // detach ShengExternalDisplay and stop INTF_0 first before any re-discovery or retrain.
-            const bool needHardwareReconfig = active && (dirty || reprobe || tpgOn || toggleMap || cycleMode);
+            const bool needHardwareReconfig = active &&
+                (dirty || reprobe || tpgOn || (tpgOff && st->dpLevel >= 3u) || toggleMap || cycleMode);
             if (needHardwareReconfig) disconnectHotplugLocked(st);
 
             // A newer TPG request supersedes this one. Preserve other pending
@@ -2010,7 +2026,7 @@ uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t 
             // A plug may be waiting for the display gate. Withdraw it now,
             // but keep a running display's disconnect (including a mode cut).
             if (st->plugPending || st->hotplugReported) ++st->hotplugGeneration;
-            st->plugPending = st->linkReady = st->modeRestartFailed = false;
+            st->plugPending = st->linkReady = st->modeRestartFailed = st->serviceReplacePending = false;
             st->snap.trained = st->snap.active_mode_valid = 0u;
             st->startRetries = 0;
         }
@@ -2206,7 +2222,12 @@ void sheng_dp_set_hotplug_cb(ShengDpHotplugCb cb, void *ctx) {
     st->hotplugCb = cb;
     st->hotplugCtx = cb ? ctx : nullptr;
     st->hotplugReported = false;
-    if (cb && st->linkReady && !st->systemSleeping && !st->dpuStopping && st->dpLevel >= 3u &&
+    if (cb && st->serviceReplacePending) {
+        // Consume this request once. The worker drains any remaining detach
+        // before rediscovery, and a failed start shares the normal budget.
+        st->serviceReplacePending = false;
+        retryStreamLocked(st);
+    } else if (cb && st->linkReady && !st->systemSleeping && !st->dpuStopping && st->dpLevel >= 3u &&
         st->snap.trained && st->snap.dp_active && !st->snap.tpg_enabled &&
         sheng_dp_sink_ready_for_display(st->dpLevel, st->snap.dpcd_ok,
             st->snap.dpcd.downstream_present, st->snap.sink_count,
@@ -2310,6 +2331,12 @@ bool sheng_dp_dpu_stop(void) {
     if (!stopped) {
         st->quiescePending = true;
         if (st->dpuRestarting) st->modeRestartFailed = true;
+        // Service shutdown unregisters before retiring its mappings. Only
+        // losing a replayable link here warrants a replacement activation.
+        if (!st->hotplugCb && st->linkReady) {
+            st->linkReady = false;
+            st->serviceReplacePending = true;
+        }
     }
     IOLockUnlock(st->lock);
     return stopped;

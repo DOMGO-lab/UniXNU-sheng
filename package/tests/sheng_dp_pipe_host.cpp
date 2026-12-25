@@ -42,9 +42,8 @@ static void vsync() {if (timing) latch();}
 static bool starved() {return live.merge == 3 && live.fetch != 0x30;}
 
 static constexpr uintptr_t kCc = 0x30000000;
-static uint32_t branch, rcg, branchEnables, activeDelay, flushDelay;
-static bool updateFails, branchFails, fetchStuck, mainlinkReady = true;
-static bool offFails, reparentFails, rcgToPll;
+static uint32_t branch, branchEnables, activeDelay, flushDelay;
+static bool branchFails, offFails, fetchStuck, mainlinkReady = true;
 struct LinkBranch {
     uint32_t value = 1u << 31;
     unsigned disables = 0;
@@ -55,9 +54,33 @@ struct LinkBranch {
     }
 };
 static LinkBranch linkBranch, intfBranch;
-static bool linkToPll, linkUpdateFails, linkReparentFails;
-static unsigned linkRcg, linkReparents, mainlinkDisables;
-static unsigned disables, reparents, pllResets, powerOffs, p0Writes;
+// UPDATE snapshots CFG. A second command while busy is ignored, and
+// releasing the first acknowledgment applies only its original parent.
+struct Rcg {
+    bool cfgPll = false, pendingPll = false, livePll = false, busy = false;
+    bool stallEnable = false, stallReparent = false;
+    unsigned reparents = 0, overlaps = 0;
+    void configure(uint32_t cfg) {
+        if (busy) { ++overlaps; return; }
+        cfgPll = cfg != 0;
+    }
+    void update() {
+        if (busy) { ++overlaps; return; }
+        busy = true;
+        pendingPll = cfgPll;
+        if (!pendingPll) ++reparents;
+    }
+    uint32_t read() {
+        if (busy && !(pendingPll ? stallEnable : stallReparent)) {
+            livePll = pendingPll;
+            busy = false;
+        }
+        return busy;
+    }
+    bool safe() const { return !busy && !livePll && !overlaps; }
+};
+static Rcg linkRcg, pixelRcg;
+static unsigned mainlinkDisables, disables, pllResets, powerOffs, p0Writes;
 static ShengDpState *gDp;
 static uint32_t gDpLevel = 3, gPanRxCount, gPanLastLen, gPanLastOp, gPanLastRes, gPanEnAcked, gPanAckSent, gEarlyAltValid;
 static ShengDpAltmodeEvent gEarlyAlt;
@@ -74,10 +97,10 @@ void sheng_display_standby_release_ext_clock() {
 static uint32_t rd32(uintptr_t base, uint32_t off) {
     if (base == kCc) {
         if (off == SHENG_DISPCC_DPTX0_PIXEL0_CBCR) return branch;
-        if (off == SHENG_DISPCC_DPTX0_PIXEL0_RCG) return rcg;
+        if (off == SHENG_DISPCC_DPTX0_PIXEL0_RCG) return pixelRcg.read();
         if (off == SHENG_DISPCC_DPTX0_LINK_CBCR) return linkBranch.value;
         if (off == SHENG_DISPCC_DPTX0_INTF_CBCR) return intfBranch.value;
-        if (off == SHENG_DISPCC_DPTX0_LINK_RCG) return linkRcg;
+        if (off == SHENG_DISPCC_DPTX0_LINK_RCG) return linkRcg.read();
         return 1u << 31;
     }
     if (base != kMdss) return mainlinkReady;
@@ -90,13 +113,10 @@ static uint32_t rd32(uintptr_t base, uint32_t off) {
 static void wr32(uintptr_t base, uint32_t off, uint32_t v) {
     if (base == kCc && off == SHENG_DISPCC_DPTX0_LINK_CBCR) linkBranch.write(v & 1u);
     if (base == kCc && off == SHENG_DISPCC_DPTX0_INTF_CBCR) intfBranch.write(v & 1u);
-    if (base == kCc && off == SHENG_DISPCC_DPTX0_LINK_RCG + 4u) linkToPll = v != 0;
+    if (base == kCc && off == SHENG_DISPCC_DPTX0_LINK_RCG + 4u) linkRcg.configure(v);
     if (base == kCc && off == SHENG_DISPCC_DPTX0_LINK_RCG) {
-        if (!linkToPll) {
-            CHECK(linkBranch.value == (1u << 31) && intfBranch.value == (1u << 31));
-            ++linkReparents;
-        }
-        linkRcg = linkToPll ? linkUpdateFails : linkReparentFails;
+        if (!linkRcg.cfgPll) CHECK(linkBranch.value == (1u << 31) && intfBranch.value == (1u << 31));
+        linkRcg.update();
     }
     if (base == kCc && off == SHENG_DISPCC_DPTX0_PIXEL0_CBCR) {
         if (v & 1u) ++branchEnables;
@@ -104,18 +124,16 @@ static void wr32(uintptr_t base, uint32_t off, uint32_t v) {
         const bool off = (v & 1u) ? branchFails : !offFails;
         branch = (v & 1u) | (off ? 1u << 31 : 0u);
     }
-    if (base == kCc && off == SHENG_DISPCC_DPTX0_PIXEL0_RCG + 4u) rcgToPll = v != 0;
-    if (base == kCc && off == SHENG_DISPCC_DPTX0_PIXEL0_RCG) {
-        if (!rcgToPll) ++reparents;
-        rcg = rcgToPll ? updateFails : reparentFails;
-    }
+    if (base == kCc && off == SHENG_DISPCC_DPTX0_PIXEL0_RCG + 4u) pixelRcg.configure(v);
+    if (base == kCc && off == SHENG_DISPCC_DPTX0_PIXEL0_RCG) pixelRcg.update();
     if (base == kDp + SHENG_DP_P0_OFF) {
         CHECK(!gDp->pixelClkOffPending && gDp->pixelClkOn);
         ++p0Writes;
     }
     if (base == kDp + SHENG_DP_LINK_OFF) CHECK(gDp->linkClksReady);
     if (base == kDp + SHENG_DP_AHB_OFF && off == SHENG_DP_PHY_CTRL && (v & 4u)) {
-        CHECK(!gDp->linkClkOn && !gDp->pixelClkOn && !gDp->pixelClkOffPending && !linkRcg && !linkToPll);
+        CHECK(!gDp->linkClkOn && !gDp->pixelClkOn && !gDp->pixelClkOffPending && linkRcg.safe() && pixelRcg.safe());
+        CHECK(!gDp->linkRcgUpdatePending && !gDp->pixelRcgUpdatePending);
         ++pllResets;
     }
     if (base != kMdss) return;
@@ -183,7 +201,8 @@ static void dpCtrlMainlinkDisable(ShengDpState *st) {
 static void dispccDisableAuxClk(ShengDpState *st) {st->auxClkOn = false;}
 static void phyPowerOff(ShengDpState *st, bool) {
     CHECK(!st->pixelClkOn && !st->pixelClkOffPending && !st->linkClkOn);
-    CHECK(!st->linkBranchOwned && !st->intfBranchOwned && !linkToPll && !linkRcg);
+    CHECK(!st->linkBranchOwned && !st->intfBranchOwned && linkRcg.safe() && pixelRcg.safe());
+    CHECK(!st->linkRcgUpdatePending && !st->pixelRcgUpdatePending);
     ++powerOffs;
     st->phyPowered = false;
 }
@@ -390,17 +409,17 @@ static void clockShutdown() {
         st.phyPowered = true;
         CHECK(dispccEnableLinkClks(&st));
         CHECK(dispccEnablePixelClk(&st, 74250, 270000));
-        const auto off = powerOffs, resets = pllResets, tries = disables, updates = reparents;
+        const auto off = powerOffs, resets = pllResets, tries = disables, updates = pixelRcg.reparents;
         offFails = stalledBranch;
-        reparentFails = !stalledBranch;
+        pixelRcg.stallReparent = !stalledBranch;
         CHECK(!teardownDpLocked(&st, false, false, false));
         CHECK(st.pixelClkOn && st.pixelClkOffPending && st.phyPowered && st.linkClkOn && st.quiescePending && !st.dirty);
         const auto writes = p0Writes;
         CHECK(!phyAuxInit(&st, false, false));
         CHECK(!dispccEnablePixelClk(&st, 74250, 270000));
-        CHECK(disables == tries + 2 && reparents == updates + (stalledBranch ? 0 : 2));
+        CHECK(disables == tries + 2 && pixelRcg.reparents == updates + (stalledBranch ? 0 : 1));
         CHECK(p0Writes == writes && powerOffs == off && pllResets == resets);
-        offFails = reparentFails = false;
+        offFails = pixelRcg.stallReparent = false;
         CHECK(phyAuxInit(&st, false, false));
         CHECK(!st.pixelClkOn && !st.pixelClkOffPending && !st.phyPowered && !st.linkClkOn);
         CHECK(disables == tries + 3 && powerOffs == off + 1 && pllResets == resets + 1 && p0Writes == writes);
@@ -414,6 +433,28 @@ static void clockShutdown() {
     }
 }
 
+static void delayedPixelUpdate() {
+    IOLock lock{};
+    ShengDpState st{};
+    st.lock = &lock; gDp = &st;
+    st.dispCc.va = kCc; st.dpMmio.va = kDp; st.qmpPhy.va = 0x40000000; st.gcc39.va = 0x50000000;
+    st.phyPowered = true;
+    CHECK(dispccEnableLinkClks(&st));
+    const auto off = powerOffs, resets = pllResets, updates = pixelRcg.reparents;
+    pixelRcg.stallEnable = pixelRcg.stallReparent = true;
+    CHECK(!dispccEnablePixelClk(&st, 74250, 270000));
+    CHECK(st.pixelClkOffPending && st.pixelRcgUpdatePending && pixelRcg.busy && pixelRcg.pendingPll);
+    CHECK(!phyAuxInit(&st, false, false) && pixelRcg.reparents == updates && !pixelRcg.overlaps);
+    pixelRcg.stallEnable = false;
+    CHECK(!dpQuiesceLinkLocked(&st, true));
+    CHECK(pixelRcg.livePll && pixelRcg.busy && !pixelRcg.pendingPll && st.pixelRcgUpdatePending);
+    CHECK(!phyAuxInit(&st, false, false) && st.phyPowered && st.linkClkOn);
+    CHECK(powerOffs == off && pllResets == resets && pixelRcg.reparents == updates + 1);
+    pixelRcg.stallReparent = false;
+    CHECK(phyAuxInit(&st, false, false) && !st.pixelRcgUpdatePending && !st.pixelClkOffPending);
+    CHECK(powerOffs == off + 1 && pllResets == resets + 1 && pixelRcg.safe() && pixelRcg.reparents == updates + 1);
+}
+
 // Run the production worker up to its next poll, without starting a permanent thread.
 static void workerPass() {
     struct Poll {};
@@ -425,34 +466,45 @@ static void workerPass() {
 
 static void linkClockShutdown() {
     IOLock lock{};
-    enum Failure { Partial, LinkOff, IntfOff, Reparent, EnableRcg };
-    for (Failure fault : {Partial, LinkOff, IntfOff, Reparent, EnableRcg}) {
+    enum Failure { LinkOn, IntfOn, LinkOff, IntfOff, Reparent, EnableRcg };
+    for (Failure fault : {LinkOn, IntfOn, LinkOff, IntfOff, Reparent, EnableRcg}) {
         ShengDpState st{};
         st.lock = &lock; gDp = &st;
         st.dispCc.va = kCc; st.dpMmio.va = kDp; st.qmpPhy.va = 0x40000000; st.gcc39.va = 0x50000000;
         st.phyPowered = true;
-        intfBranch.stallOn = fault == Partial;
-        linkUpdateFails = fault == EnableRcg;
-        const bool enabled = fault != Partial && fault != EnableRcg;
+        linkBranch.stallOn = fault == LinkOn;
+        intfBranch.stallOn = fault == IntfOn;
+        linkRcg.stallEnable = fault == EnableRcg;
+        const bool enabled = fault != LinkOn && fault != IntfOn && fault != EnableRcg;
         CHECK(dispccEnableLinkClks(&st) == enabled);
-        CHECK(st.linkClkOn && st.linkClksReady == enabled && linkToPll);
-        if (fault == Partial) CHECK(linkBranch.value == 1u && (intfBranch.value >> 31));
-        const auto off = powerOffs, resets = pllResets, writes = mainlinkDisables, updates = linkReparents;
+        CHECK(st.linkClkOn && st.linkClksReady == enabled && linkRcg.livePll == (fault != EnableRcg));
+        if (fault == LinkOn) CHECK(st.linkBranchOwned && !st.intfBranchOwned && (linkBranch.value >> 31));
+        if (fault == IntfOn) CHECK(linkBranch.value == 1u && (intfBranch.value >> 31));
+        const auto off = powerOffs, resets = pllResets, writes = mainlinkDisables, updates = linkRcg.reparents;
         const auto links = linkBranch.disables, intfs = intfBranch.disables;
-        linkBranch.stallOff = fault == LinkOff || fault == Partial;
+        linkBranch.stallOff = fault == LinkOff || fault == LinkOn || fault == IntfOn;
         intfBranch.stallOff = fault == IntfOff;
-        linkReparentFails = fault == Reparent || fault == EnableRcg;
+        linkRcg.stallReparent = fault == Reparent || fault == EnableRcg;
         CHECK(!teardownDpLocked(&st, false, false, false));
         CHECK(st.linkClkOn && !st.linkClksReady && st.phyPowered && st.quiescePending && !st.dirty);
         CHECK(st.linkBranchOwned == linkBranch.stallOff && st.intfBranchOwned == intfBranch.stallOff);
         CHECK(!phyAuxInit(&st, false, false) && !dispccEnableLinkClks(&st));
         CHECK(linkBranch.disables == links + (fault != EnableRcg) + linkBranch.stallOff);
-        CHECK(intfBranch.disables == intfs + (fault != EnableRcg) + intfBranch.stallOff);
-        CHECK(mainlinkDisables == writes + enabled && linkReparents == updates + (linkReparentFails ? 2 : 0));
+        CHECK(intfBranch.disables == intfs + (fault != EnableRcg && fault != LinkOn) + intfBranch.stallOff);
+        CHECK(mainlinkDisables == writes + enabled && linkRcg.reparents == updates + (fault == Reparent));
+        if (fault == EnableRcg) {
+            CHECK(st.linkRcgUpdatePending && linkRcg.busy && linkRcg.pendingPll && !linkRcg.overlaps);
+            linkRcg.stallEnable = false;
+            workerPass(); // Only the PLL selection completes.
+            CHECK(st.linkClkOn && st.linkRcgUpdatePending && st.quiescePending && st.phyPowered);
+            CHECK(linkRcg.livePll && linkRcg.busy && !linkRcg.pendingPll && linkRcg.reparents == updates + 1);
+            CHECK(!phyAuxInit(&st, false, false));
+        }
         CHECK(powerOffs == off && pllResets == resets);
-        intfBranch.stallOn = linkBranch.stallOff = intfBranch.stallOff = linkReparentFails = linkUpdateFails = false;
+        linkBranch.stallOn = intfBranch.stallOn = linkBranch.stallOff = intfBranch.stallOff = linkRcg.stallReparent = false;
         workerPass();
-        CHECK(!st.quiescePending && !st.phyPowered && !st.linkClkOn && !linkToPll && !linkRcg);
+        CHECK(!st.quiescePending && !st.phyPowered && !st.linkClkOn && !st.linkRcgUpdatePending);
+        CHECK(linkRcg.safe() && linkRcg.reparents == updates + 1);
         CHECK(powerOffs == off + 1 && mainlinkDisables == writes + enabled);
         CHECK(phyAuxInit(&st, false, false) && pllResets == resets + 1);
     }
@@ -557,6 +609,65 @@ static void activationBudget() {
     }
 }
 
+static void replaceService() {
+    enum Case { BeforeDrain, AfterDrain, FailedStarts, Unplug };
+    for (Case scenario : {BeforeDrain, AfterDrain, FailedStarts, Unplug}) {
+        IOLock lock{};
+        ShengDpState st{};
+        setupSink(st, lock);
+        struct Display { unsigned plugs = 0; bool fail = false; } first, next;
+        const auto connect = [](bool on, void *ctx, uint64_t gen) {
+            auto &display = *static_cast<Display *>(ctx);
+            CHECK(on && sheng_dp_hotplug_current(ctx, gen));
+            ++display.plugs;
+            mainlinkReady = !display.fail;
+            CHECK(sheng_dp_dpu_start_checked(&gDp->snap.edid.modes[0], 0, 0, true, ctx, gen) == !display.fail);
+            mainlinkReady = true;
+        };
+        sheng_dp_set_hotplug_cb(connect, &first);
+        st.dirty = true;
+        workerPass();
+        CHECK(first.plugs == 1 && st.hotplugReported && st.dpuActive);
+        const auto before = discoveries;
+        // shutdownDisplay unregisters, then retireMappings times out.
+        sheng_dp_set_hotplug_cb(nullptr, &first);
+        fetchStuck = true;
+        CHECK(!sheng_dp_dpu_stop() && st.dpuStopping && st.serviceReplacePending && !st.linkReady);
+        if (scenario == BeforeDrain) sheng_dp_set_hotplug_cb(connect, &next);
+        workerPass();
+        CHECK(st.quiescePending && reserved && !next.plugs && discoveries == before);
+        fetchStuck = false;
+        if (scenario != BeforeDrain) {
+            workerPass();
+            CHECK(!st.quiescePending && !reserved && !st.snap.trained && !st.linkReady);
+            CHECK(sheng_dp_dpu_stop()); // recoverScanout releases the retired mappings.
+            workerPass();
+            CHECK(st.serviceReplacePending && !st.startRetries && discoveries == before);
+            if (scenario == Unplug) postAlt(false);
+            next.fail = scenario == FailedStarts;
+            sheng_dp_set_hotplug_cb(connect, &next);
+        }
+        CHECK(!next.plugs && !st.serviceReplacePending);
+        for (unsigned i = 0; i < 8; ++i) workerPass();
+        CHECK(first.plugs == 1 && !st.dirty && !st.quiescePending);
+        if (scenario == Unplug) {
+            CHECK(!next.plugs && !st.dpuActive && !st.startRetries);
+        } else if (next.fail) {
+            CHECK(next.plugs == ShengDpState::kMaxStartRetries && st.startRetries == next.plugs);
+            CHECK(discoveries == before + next.plugs && !st.linkReady && !st.dpuActive);
+            sheng_dp_set_hotplug_cb(nullptr, &next);
+            sheng_dp_set_hotplug_cb(connect, &next);
+            workerPass();
+            CHECK(discoveries == before + ShengDpState::kMaxStartRetries);
+        } else {
+            CHECK(next.plugs == 1 && discoveries == before + 1 && st.hotplugReported && st.dpuActive);
+            CHECK(st.linkReady && !st.startRetries && timing);
+        }
+        sheng_dp_set_hotplug_cb(nullptr, &next);
+        CHECK(dpQuiesceLinkLocked(&st, true));
+    }
+}
+
 static void pendingControls() {
     for (bool newerOff : {false, true}) {
         IOLock lock{};
@@ -598,9 +709,9 @@ static void hotplugRecovery() {
         d.generation = generation;
         if (on) {
             ++d.plugs;
-            updateFails = d.fail; // Fail the frontend activation, after discovery programmed the stream.
+            pixelRcg.stallEnable = d.fail; // Fail the frontend activation, after discovery programmed the stream.
             CHECK(sheng_dp_dpu_start(&gDp->snap.edid.modes[0], 0, 0, true) == !d.fail);
-            updateFails = false;
+            pixelRcg.stallEnable = false;
         } else {
             ++d.unplugs;
             CHECK(!gDp->linkReady && sheng_dp_dpu_stop());
@@ -675,8 +786,16 @@ static void hotplugRecovery() {
     workerPass();
     CHECK(st.snap.tpg_enabled && !st.dpuActive && !st.linkReady);
     CHECK(!sheng_dp_control(1, 5));
+    offFails = true;
+    const auto tpgTrains = trains.size();
+    for (unsigned i = 0; i < 4; ++i) {
+        workerPass();
+        CHECK(st.tpgOffReq && st.quiescePending && st.pixelClkOffPending && st.phyPowered);
+        CHECK(!st.linkReady && !st.startRetries && trains.size() == tpgTrains && display.plugs == 10);
+    }
+    offFails = false;
     workerPass();
-    CHECK(!st.snap.tpg_enabled && st.dpuActive && st.linkReady && display.plugs == 11);
+    CHECK(!st.tpgOffReq && !st.snap.tpg_enabled && st.dpuActive && st.linkReady && display.plugs == 11);
     st.alt.mux_ctrl = SHENG_DP_MUX_USB3_ONLY;
     st.dirty = true;
     workerPass();
@@ -701,10 +820,12 @@ int main() {
         CHECK(!sheng_dp_dpu_start(&dual, 0, 0, true));
         st.snap.link_lanes = 4;
         const auto enables = branchEnables;
-        updateFails = true;
+        pixelRcg.stallEnable = true;
         CHECK(!sheng_dp_dpu_start(&dual, 0, 0, true));
         CHECK(branchEnables == enables && !(branch & 1u) && !st.pixelClkOn && releaseCalls == calls);
-        updateFails = false;
+        CHECK(st.pixelClkOffPending && st.pixelRcgUpdatePending && pixelRcg.busy);
+        pixelRcg.stallEnable = false;
+        CHECK(dispccDisablePixelClk(&st) && pixelRcg.safe());
         branchFails = true;
         CHECK(!sheng_dp_dpu_start(&dual, 0, 0, true));
         CHECK(releaseCalls == calls && !st.dpuActiveFlag && !st.pixelClkOn && reg.empty());
@@ -788,9 +909,11 @@ int main() {
     }
     modeChanges();
     clockShutdown();
+    delayedPixelUpdate();
     linkClockShutdown();
     stalePlug();
     activationBudget();
+    replaceService();
     pendingControls();
     hotplugRecovery();
     hotplugDrain(true);

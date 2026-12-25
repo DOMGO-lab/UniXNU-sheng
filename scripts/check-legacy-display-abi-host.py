@@ -141,7 +141,8 @@ def check_external_flips(out, mac, gop):
         section(EXTERNAL, '    struct DirectSlot {', '    bool logicalPM;') +
         section(EXTERNAL, '    static constexpr unsigned kValidatedCap', '    const OriginalLegacySwapRequest *fenceFor;') +
         section(EXTERNAL, '    bool isValidated(', '    bool vsyncWanted(') +
-        section(EXTERNAL, '    static void retireDirectSlot(', '    bool publishEdidProperties(') +
+        section(EXTERNAL, '    static void retireDirectSlot(', '    bool publishIoavProperties(') +
+        section(EXTERNAL, '    bool publishEdidProperties(', '    void publishChildEdid(') +
         section(EXTERNAL, '    static void fenceTimerFired(', '    static bool dispClockReady(') +
         section(EXTERNAL, '    static void recoverScanout()', '    void free() override') +
         section(EXTERNAL, '    void kickOnce()', '    void announcePowered(') +

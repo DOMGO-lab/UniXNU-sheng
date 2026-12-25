@@ -92,6 +92,21 @@ static unsigned connects, disconnects;
 static uint32_t native_external_display_active;
 static uint64_t generation;
 static bool edidOk = true, invalidateAtStart, invalidateAtEdid, invalidateAtPower;
+static bool rawAllocationOk = true, rawPropertyOk = true;
+static unsigned rawWrites, childUpdates, rawReleases;
+unsigned sheng_dp_get_edid(uint8_t *out, unsigned capacity) {
+    assert(capacity >= 128);
+    out[8] = 0x42;
+    return 128;
+}
+struct OSData {
+    static OSData *withBytes(const uint8_t *bytes, unsigned len) {
+        static OSData data;
+        assert(len == 128 && bytes[8] == 0x42);
+        return rawAllocationOk ? &data : nullptr;
+    }
+    void release() { ++rawReleases; }
+};
 bool sheng_dp_hotplug_current(void *, uint64_t token) { return token == generation; }
 void native_legacy_hotplug_notify(void *, uint64_t state) {
     assert(state == native_external_display_active);
@@ -162,9 +177,20 @@ struct Gate {
         return action(owner, a, b, nullptr, nullptr);
     }
 };
+struct IOWorkLoop {
+    bool gated = false;
+    IOReturn runAction(IOReturn (*action)(OSObject *, void *, void *, void *, void *), OSObject *owner, void *arg) {
+        assert(!gated);
+        gated = true;
+        const auto result = action(owner, arg, nullptr, nullptr, nullptr);
+        gated = false;
+        return result;
+    }
+};
 void IOSleep(unsigned ms) { assert(ms == 1); ++generation; }
 struct OriginalLegacySwapRequest {
     uint8_t data[kRequestNext + 8]{};
+    void setNext(const OriginalLegacySwapRequest *next) { memcpy(data + kRequestNext, &next, sizeof(next)); }
     explicit OriginalLegacySwapRequest(OSObject *s = nullptr) {
         uint32_t rect[] = {0, 0, 2, 2};
         memcpy(data + kRequestRect0, rect, sizeof(rect));
@@ -212,7 +238,15 @@ struct IOMobileFramebufferLegacy : OSObject {
 struct External : IOMobileFramebufferLegacy {
     using ShengExternalDisplay = External;
 #include "external-swaps.inc"
-    External() : validated{} {}
+    External() : validated{}, nextSpeculative(0) {}
+    IOWorkLoop loop;
+    IOWorkLoop *getWorkLoop() { return &loop; }
+    const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *r) {
+        assert(loop.gated);
+        const OriginalLegacySwapRequest *next;
+        memcpy(&next, r->data + kRequestNext, sizeof(next));
+        return next;
+    }
     DirectSlot directSlots[kExtDirectSlots]{};
     static constexpr unsigned kSwapInfoRing = 6;
     SwapInfo swapInfo[kSwapInfoRing]{};
@@ -223,12 +257,28 @@ struct External : IOMobileFramebufferLegacy {
     unsigned modeCount = 2, activeModeIdx = 0, activeTimingID = kExtTimingBase, vsyncHz = 60;
     unsigned properties = 0, dimensions = 0, announcements = 0;
     void installBootDimensions(unsigned w, unsigned h) { assert(w == activeWidth && h == activeHeight); ++dimensions; }
-    void setProperty(const char *, unsigned, unsigned) { ++properties; }
+    uint32_t publicWidth = 2, publicHeight = 2, publicTiming = kExtTimingBase;
+    void setProperty(const char *key, unsigned value, unsigned bits) {
+        assert(bits == 32);
+        if (!strcmp(key, "DisplayWidth")) publicWidth = value;
+        else if (!strcmp(key, "DisplayHeight")) publicHeight = value;
+        else { assert(!strcmp(key, "DPTimingModeId")); publicTiming = value; }
+        ++properties;
+    }
+    bool setProperty(const char *key, OSData *data) {
+        assert(!strcmp(key, "NativeDisplayEDID") && data);
+        ++rawWrites;
+        return rawPropertyOk;
+    }
+    void publishChildEdid(const uint8_t *edid, OSData *data) {
+        assert(data && edid[8] == 0x42 && rawPropertyOk);
+        ++childUpdates;
+    }
     void announcePowered(bool on) {
         if (on && invalidateAtPower) ++generation;
         ++announcements;
     }
-    bool publishEdidProperties(unsigned selected) {
+    bool publishIoavProperties(unsigned selected) {
         assert(selected == 1);
         if (invalidateAtEdid) ++generation;
         return edidOk;
@@ -344,16 +394,17 @@ static void companionChanges() {
     assert(d.enqueue(&req));
     d.kickOnce();
     assert(d.fence.armed && d.head == &req && !pending && submits == oldSubmits && a.wires == 1);
-    // Validation runs ahead of the family queue. Fill all sixteen real
-    // slots and keep validating while the replacement waits on slot zero.
+    // Speculation can rotate through the other fifteen slots while a
+    // retry waits on slot zero. Its budget and timer must survive.
     static_assert(External::kValidatedCap == 16);
     OriginalLegacySwapRequest speculative[20];
     assert(d.validated[0] == &req && d.directRetryFor == &req);
     for (unsigned i = 0; i < 20; ++i) {
-        assert(d.validateSwap(&speculative[i]) == (i < 15));
+        assert(d.validateSwap(&speculative[i]));
+        if (i >= 15) assert(!d.isValidated(&speculative[i - 15]));
         assert(d.isValidated(&req) && d.head == &req && d.fence.armed && d.directRetries == 1);
     }
-    assert(d.validateSwap(&req) && gExtStats[7] == 5);
+    assert(d.validateSwap(&req) && d.directRetryFor == &req);
     unmapOk = true;
     changeDuringSubmit = true;
     d.fence.armed = false;
@@ -372,10 +423,42 @@ static void companionChanges() {
     assert(!d.directSlots[linear].ubwc.active && a.wires && b.wires && s->wires == 3);
     d.confirm();
     assert(!d.head && !d.directRetryFor && !d.isValidated(&req) && d.finished == 2);
-    assert(d.validateSwap(&speculative[19])); // the retired slot can now be reused
-    d.clearValidated();
+    assert(d.validateSwap(&speculative[0]) && d.validated[0] == &speculative[0]);
     d.releaseDirectSlots();
     assert(!a.wires && !b.wires && !s->wires);
+}
+
+static void abandonedValidations() {
+    External d;
+    constexpr unsigned cap = External::kValidatedCap;
+    OriginalLegacySwapRequest speculative[cap * 3], fresh;
+    // No queue insertion, retirement or cleanup for the speculative swaps.
+    for (unsigned i = 0; i < cap * 3; ++i) {
+        assert(d.validateSwap(&speculative[i]));
+        if (i >= cap) assert(!d.isValidated(&speculative[i - cap]));
+    }
+    assert(d.enqueue(&fresh) && !d.isValidated(&speculative[cap * 2]));
+    d.kickOnce();
+    assert(d.latchArmed && d.latchRequest == &fresh);
+    d.confirm();
+    assert(d.finished == 1 && !d.failed && !d.isValidated(&fresh));
+
+    // A full queue has no victims. A fence retry remains protected even
+    // if it disappears from the visible queue before its timer fires.
+    External full;
+    for (unsigned i = 0; i < cap; ++i) {
+        assert(full.validateSwap(&speculative[i]));
+        if (i) speculative[i - 1].setNext(&speculative[i]);
+    }
+    full.head = speculative;
+    assert(!full.validateSwap(&fresh) && gExtStats[7] == 5);
+    full.fenceFor = &speculative[cap - 1];
+    speculative[cap - 2].setNext(nullptr);
+    assert(!full.validateSwap(&fresh) && full.isValidated(full.fenceFor));
+    speculative[cap - 3].setNext(nullptr);
+    assert(full.validateSwap(&fresh) && !full.isValidated(&speculative[cap - 2]));
+    assert(full.isValidated(full.fenceFor));
+    for (unsigned i = 0; i < cap - 2; ++i) assert(full.isValidated(&speculative[i]));
 }
 
 static void companionFailures() {
@@ -477,6 +560,16 @@ static void initialPlug() {
     edidOk = false;
     plug();
     edidOk = true;
+    const auto writes = rawWrites, children = childUpdates, released = rawReleases;
+    rawAllocationOk = false;
+    plug();
+    rawAllocationOk = true;
+    assert(rawWrites == writes && rawReleases == released && !d.connected && starts == count);
+    rawPropertyOk = false;
+    plug();
+    rawPropertyOk = true;
+    assert(rawWrites == writes + 1 && rawReleases == released + 1 && childUpdates == children);
+    assert(!d.connected && starts == count && !d.properties && connects == plugs);
     invalidateAtEdid = true;
     plug(); // invalidation between EDID setup and start
     invalidateAtEdid = false;
@@ -486,6 +579,10 @@ static void initialPlug() {
     plug();
     startOk = true;
     assert(starts == count + 1 && lastStart.h_active == 1280 && !active && !d.connected);
+    assert(d.modeCount == 2 && d.setDigitalOutMode(kExtColorID, kExtTimingBase + 1) == kIOReturnNotReady);
+    assert(starts == count + 1 && !d.properties && !d.dimensions && refreshUpdates == refresh);
+    assert(d.publicWidth == 2 && d.publicHeight == 2 && d.publicTiming == kExtTimingBase);
+    checkMode(0, 60);
     invalidateAtStart = true;
     plug(); // the pipe came up but the delivery was withdrawn before publication
     invalidateAtStart = false;
@@ -499,8 +596,14 @@ static void initialPlug() {
     plug();
     invalidateAtPower = false;
     assert(!active && !d.connected && !native_external_display_active && connects == plugs);
+    assert(!d.dimensions && !d.properties && refreshUpdates == refresh && !memcmp(stats, gExtStats + 1, sizeof(stats)));
+    assert(d.publicWidth == 2 && d.publicHeight == 2 && d.publicTiming == kExtTimingBase);
+    assert(d.activeWidth == 2 && d.activeHeight == 2 && d.vsyncInterval == 16);
+    checkMode(0, 60);
     plug();
     assert(active && d.connected && native_external_display_active && connects == plugs + 1);
+    assert(d.publicWidth == 1280 && d.publicHeight == 720 && d.publicTiming == kExtTimingBase + 1);
+    assert(childUpdates > children && rawWrites == rawReleases);
     assert(d.activeWidth == 1280 && d.activeHeight == 720 && d.vsyncInterval == 20000000);
     checkMode(1, 50);
     d.dpHotplugCallback(false, &d, ++generation);
@@ -653,6 +756,7 @@ int main() {
     active = true;
     failuresAndPower();
     companionChanges();
+    abandonedValidations();
     companionFailures();
     initialPlug();
     modeFailure();

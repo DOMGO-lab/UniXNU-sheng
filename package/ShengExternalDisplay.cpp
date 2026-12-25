@@ -281,6 +281,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
     static constexpr unsigned kValidatedCap = 16;
     const OriginalLegacySwapRequest *volatile validated[kValidatedCap];
+    unsigned nextSpeculative; // Rotation cursor, used only on the display gate.
     const OriginalLegacySwapRequest *fenceFor;
     uint32_t fenceTarget;
     uint64_t fenceSince;
@@ -355,8 +356,38 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             if (__atomic_compare_exchange_n(&validated[i], &expected, request, false,
                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED) || expected == request) return true;
         }
-        // Validation can run ahead of the family queue. Every occupied
-        // slot may still be needed by a queued swap or its retry timer.
+        // Validation can run off-loop and never reach the family queue.
+        // Only the gate can distinguish abandoned entries from live swaps.
+        IOWorkLoop *loop = getWorkLoop();
+        return loop && loop->runAction([](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<ShengExternalDisplay *>(owner);
+            const auto *req = *static_cast<const OriginalLegacySwapRequest **>(arg);
+            return self->replaceSpeculativeOnGate(req) ? kIOReturnSuccess : kIOReturnNotReady;
+        }, this, &request) == kIOReturnSuccess;
+    }
+    bool replaceSpeculativeOnGate(const OriginalLegacySwapRequest *request) {
+        if (isValidated(request)) return true;
+        const OriginalLegacySwapRequest *queued[kValidatedCap];
+        unsigned count = 0;
+        for (auto *node = pendingSwapRequest(); node; node = queuedAfter(node)) {
+            if (count == kValidatedCap) return false;
+            queued[count++] = node;
+        }
+        // Compare saved addresses only. Dereference requests exclusively
+        // through the live queue above, including those behind a priority head.
+        for (unsigned n = 0; n < kValidatedCap; ++n) {
+            const unsigned i = (nextSpeculative + n) % kValidatedCap;
+            auto *entry = __atomic_load_n(&validated[i], __ATOMIC_ACQUIRE);
+            if (entry && (entry == directRetryFor || entry == fenceFor || entry == latchRequest)) continue;
+            unsigned j = 0;
+            while (j < count && queued[j] != entry) ++j;
+            if (j < count) continue;
+            if (__atomic_compare_exchange_n(&validated[i], &entry, request, false,
+                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                nextSpeculative = (i + 1) % kValidatedCap;
+                return true;
+            }
+        }
         return false;
     }
     void removeValidated(const OriginalLegacySwapRequest *request) {
@@ -660,7 +691,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         return selected;
     }
 
-    bool publishEdidProperties(unsigned selected) {
+    bool publishIoavProperties(unsigned selected) {
         const auto &preferred = modes[selected];
         char mfg[4] = {};
         char name[16] = {};
@@ -793,31 +824,38 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         OSSafeReleaseNULL(timingColors);
         OSSafeReleaseNULL(color);
 
+        return done;
+    }
+
+    bool publishEdidProperties(unsigned selected) {
+        if (!publishIoavProperties(selected)) return false;
         uint8_t edid[512] = {};
         const unsigned edidLen = sheng_dp_get_edid(edid, sizeof(edid));
-        if (edidLen >= 128u) {
-            OSData *edidData = OSData::withBytes(edid, edidLen);
-            if (edidData) {
-                setProperty("NativeDisplayEDID", edidData);
-                if (childDisplay) {
-                    childDisplay->setProperty("IODisplayEDID", edidData);
-                    childDisplay->setProperty("DisplayVendorID", static_cast<unsigned long long>((edid[8] << 8) | edid[9]), 32);
-                    childDisplay->setProperty("DisplayProductID", static_cast<unsigned long long>(edid[10] | (edid[11] << 8)), 32);
-                } else if (!displayChildAttached) {
-                    displayChildAttached = true;
-                    retain();
-                    thread_t th = nullptr;
-                    if (kernel_thread_start(attachChildDisplayThread, this, &th) == KERN_SUCCESS && th) {
-                        thread_deallocate(th);
-                    } else {
-                        displayChildAttached = false;
-                        release();
-                    }
-                }
-                edidData->release();
+        if (edidLen < 128u) return true;
+        OSData *edidData = OSData::withBytes(edid, edidLen);
+        if (!edidData) return false;
+        const bool done = setProperty("NativeDisplayEDID", edidData);
+        if (done) publishChildEdid(edid, edidData);
+        edidData->release();
+        return done;
+    }
+
+    void publishChildEdid(const uint8_t *edid, OSData *edidData) {
+        if (childDisplay) {
+            childDisplay->setProperty("IODisplayEDID", edidData);
+            childDisplay->setProperty("DisplayVendorID", static_cast<unsigned long long>((edid[8] << 8) | edid[9]), 32);
+            childDisplay->setProperty("DisplayProductID", static_cast<unsigned long long>(edid[10] | (edid[11] << 8)), 32);
+        } else if (!displayChildAttached) {
+            displayChildAttached = true;
+            retain();
+            thread_t th = nullptr;
+            if (kernel_thread_start(attachChildDisplayThread, this, &th) == KERN_SUCCESS && th) {
+                thread_deallocate(th);
+            } else {
+                displayChildAttached = false;
+                release();
             }
         }
-        return done;
     }
 
     static void attachChildDisplayThread(void *ctx, wait_result_t) {
@@ -1290,13 +1328,15 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 (void)stopPipe();
                 return;
             }
-            publishActiveMode(selected);
+            // Power notification can withdraw this delivery synchronously.
+            // Keep the previous public timing until the callback returns.
             announcePowered(true);
             if (!sheng_dp_hotplug_current(this, generation)) {
                 announcePowered(false);
                 (void)stopPipe();
                 return;
             }
+            publishActiveMode(selected);
             connected = true;
             __atomic_store_n(&native_external_display_active, 1u, __ATOMIC_RELEASE);
             gExtStats[0] = 1;
@@ -1397,6 +1437,7 @@ public:
         stopPending = pmOff = blankNeeded = transferred = false;
         directRetryFor = nullptr;
         reportRequest = nullptr;
+        nextSpeculative = 0;
         activeWidth = 1920;
         activeHeight = 1080;
         vsyncHz = 60;
@@ -1531,6 +1572,7 @@ public:
 #endif
 
     IOReturn setDigitalOutMode(uint32_t colorID, uint32_t timingID) override {
+        if (!connected || stopPending) return kIOReturnNotReady;
         if (colorID != kExtColorID) return kIOReturnBadArgument;
         if (timingID < kExtTimingBase || timingID >= kExtTimingBase + modeCount) return kIOReturnBadArgument;
         const unsigned idx = timingID - static_cast<uint32_t>(kExtTimingBase);
@@ -1539,8 +1581,7 @@ public:
                                    (m.v_active != activeHeight) || (m.refresh_hz != vsyncHz) ||
                                    (m.pixel_clock_khz != activeMode.pixel_clock_khz);
 
-        if (stopPending) return kIOReturnNotReady;
-        const bool restart = connected && (timingChanged || !sheng_dp_dpu_is_active());
+        const bool restart = timingChanged || !sheng_dp_dpu_is_active();
         if (restart) {
             if (!dispClockReady()) return kIOReturnNotReady;
             cancelTransfers();
