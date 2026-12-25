@@ -116,19 +116,19 @@ typedef struct {
     uint8_t write_due;          /* 1 if ADSP properties should be updated */
 } ShengCtOutput;
 
-/* Official sheng [MONITOR-BAT] table (thermal-normal.conf / thermal-chg-only.conf). */
+/* Scheme B [MONITOR-BAT] thresholds for the sheng virtual sensor. */
 static const ShengCtMonitorStep kShengCtMonitorBat[SHENG_CT_MONITOR_LEVELS] SHENG_CT_RO_CONST = {
-    { 33000, 31000,  300u },
-    { 34000, 33000,  700u },
-    { 35000, 34000,  700u },
-    { 37000, 35000,  800u },
-    { 38500, 37000,  900u },
-    { 39000, 38500, 1000u },
-    { 39500, 39300, 1000u },
-    { 41000, 40000, 1100u },
-    { 42000, 41000, 1300u },
-    { 43000, 42000, 1400u },
-    { 44500, 43000, 1400u },
+    { 38000, 36000,  300u },
+    { 39500, 38000,  700u },
+    { 40000, 38500,  700u },
+    { 40500, 39500,  800u },
+    { 41000, 40000,  900u },
+    { 41500, 40500, 1000u },
+    { 41800, 41000, 1000u },
+    { 42000, 41000, 1100u },
+    { 43000, 42000, 1300u },
+    { 44000, 43000, 1400u },
+    { 44500, 43500, 1400u },
     { 45000, 44500, 1500u },
 };
 

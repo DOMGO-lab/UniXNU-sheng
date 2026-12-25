@@ -251,8 +251,29 @@ static void test_virtual_sensor_and_glitch_filter(void) {
     CHECK(out.virtual_mc == 46000 && st.glitch_streak == 0u);
 }
 
+static void test_scheme_b_screen_on(void) {
+    ShengChargeThermal st;
+    ShengCtInput in = {};
+    ShengCtOutput out = {};
+    sheng_ct_init(&st);
+    in.external = in.board_valid = 1u;
+    in.panel_off = 0u;
+    in.max_level = 15u;
+    in.dt_ms = SHENG_CT_POLL_MS;
+    /* Keep the pack below JEITA. With these inputs the virtual sensor reads quiet - 150 mC. */
+    in.battery_mc = in.cpu_mc = in.wifi_mc = in.charger0_mc = 35000;
+    const int32_t v[] = {34000, 37999, 38000, 39499, 39500, 45000};
+    const uint8_t lvl[] = {0, 0, 3, 3, 7, 15};
+    for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]); ++i) {
+        in.quiet_mc = v[i] + 150;
+        sheng_ct_step(&st, &in, &out);
+        CHECK(out.profile == SHENG_CT_PROFILE_NORMAL && !out.sensor_fallback && !out.jeita_tier);
+        CHECK(out.virtual_mc == v[i] && out.thermal_level == lvl[i]);
+    }
+}
+
 static void test_monitor_bat_all_12_steps(void) {
-    /* Walk through all 12 official [MONITOR-BAT] steps in NORMAL profile (screen ON),
+    /* Walk through all 12 Scheme B [MONITOR-BAT] steps in NORMAL profile (screen ON),
      * then verify hysteresis on cooldown and 0 in CHG-ONLY & TGAME profiles. */
     const int32_t expected_lvl[12] = { 3, 7, 7, 8, 9, 10, 10, 11, 13, 14, 14, 15 };
     ShengChargeThermal st;
@@ -263,14 +284,23 @@ static void test_monitor_bat_all_12_steps(void) {
     in.dt_ms = 2000u;
     in.max_level = 15u;
 
-    /* Below 33 C -> level 0 */
-    in.battery_mc = 32000;
+    /* Just below 38 C the screen-on level is still zero. */
+    in.battery_mc = 37999;
     sheng_ct_step(&st, &in, &out);
     CHECK(out.thermal_level == 0u);
 
     /* Ramp up through every exact trigger threshold (steps < 10 C so glitch filter never fires). */
     for (unsigned i = 0; i < SHENG_CT_MONITOR_LEVELS; ++i) {
-        in.battery_mc = kShengCtMonitorBat[i].trig_mc;
+        const ShengCtMonitorStep *step = &kShengCtMonitorBat[i];
+        CHECK(step->clr_mc < step->trig_mc);
+        CHECK(!i || step->trig_mc > kShengCtMonitorBat[i - 1].trig_mc);
+        CHECK(!i || step->clr_mc >= kShengCtMonitorBat[i - 1].clr_mc);
+        uint16_t flags = 0;
+        CHECK(sheng_ct_hyst_monitor(&flags, step->trig_mc - 1) < (int)i);
+        CHECK(sheng_ct_hyst_monitor(&flags, step->trig_mc) == (int)i);
+        CHECK(sheng_ct_hyst_monitor(&flags, step->clr_mc + 1) == (int)i);
+        CHECK(sheng_ct_hyst_monitor(&flags, step->clr_mc) < (int)i);
+        in.battery_mc = step->trig_mc;
         sheng_ct_step(&st, &in, &out);
         CHECK((int32_t)out.thermal_level == expected_lvl[i]);
     }
@@ -283,11 +313,12 @@ static void test_monitor_bat_all_12_steps(void) {
     sheng_ct_step(&st, &in, &out);
     CHECK(out.thermal_level == 14u);
 
-    /* Cool below 31 C -> level returns to 0. */
-    const int32_t cool_steps[] = { 41000, 37000, 33000, 31000 };
+    /* The first step stays active down to its 36 C clear threshold. */
+    const int32_t cool_steps[] = { 41000, 38000, 36001, 36000 };
     for (unsigned i = 0; i < 4u; ++i) {
         in.battery_mc = cool_steps[i];
         sheng_ct_step(&st, &in, &out);
+        if (i == 2u) CHECK(out.thermal_level == 3u);
     }
     CHECK(out.thermal_level == 0u);
 
@@ -2275,6 +2306,7 @@ static void test_r6_audit_fixes(void) {
 int main(void) {
     test_adc5_find_and_scale();
     test_virtual_sensor_and_glitch_filter();
+    test_scheme_b_screen_on();
     test_monitor_bat_all_12_steps();
     test_sic_bat_pid_all_profiles_and_jeita();
     test_battmgr_op_battery_set();

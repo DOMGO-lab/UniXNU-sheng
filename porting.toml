@@ -1774,6 +1774,11 @@ next_action = ["Measure PD/PPS and MiPPS input power, both charge pumps and batt
 
 [[area.evidence]]
 kind = "source"
+reference = "package/ShengChargeThermal.h"
+result = "Scheme B starts screen-on charge throttling at a virtual temperature of 38 C. Level 7 starts at 39.5 C and level 15 at 45 C. The three SIC current profiles, pack JEITA thresholds and USB thermistor limits are unchanged. Charging on hardware awaits measurement."
+
+[[area.evidence]]
+kind = "source"
 reference = "package/ShengDisplayStandby.cpp"
 result = "The clock gate and external reservation share the interrupt lock. A failed first clock audit defers SPI attachment and preserves external callback and enable requests until the register bank is accessible."
 
@@ -2340,6 +2345,11 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/tests/charge_thermal_host.c"
+result = "The screen-on test varies the virtual temperature with a 35 C pack to isolate the monitor from JEITA. It checks levels 0, 7 and 15 at 34, 39.5 and 45 C and exercises all twelve trigger and clear boundaries."
 
 [[area.evidence]]
 kind = "source"
