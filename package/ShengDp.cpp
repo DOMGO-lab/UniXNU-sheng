@@ -91,6 +91,7 @@ struct ShengDpState {
     bool auxClkOn;
     bool linkClkOn;
     bool pixelClkOn;
+    bool pixelClkOffPending; // P0 access is unsafe until shutdown completes and the clock is enabled again.
     bool phyAuxReady;
     bool phyPowered;
     bool dpuActive;
@@ -127,7 +128,9 @@ struct ShengDpState {
 
     ShengDpHotplugCb hotplugCb;
     void *hotplugCtx;
+    bool linkReady; // The current link can be replayed to a new registration.
     bool hotplugReported;
+    unsigned startRetries;
     uint64_t hotplugGeneration;
     unsigned hotplugInFlight;
 
@@ -274,21 +277,24 @@ bool dispccEnableLinkClks(ShengDpState *st) {
     return st->linkClkOn;
 }
 
-void dispccDisablePixelClk(ShengDpState *st) {
-    if (!st->dispCc.va) return;
+bool dispccDisablePixelClk(ShengDpState *st) {
+    // An enable write may have landed even when CLK_OFF never cleared.
+    // Keep the PLL pinned through both acknowledgments, including on rollback.
+    st->pixelClkOffPending = true;
+    if (!st->dispCc.va) return false;
     const uintptr_t cc = st->dispCc.va;
-    // The branch enable write may have landed even when CLK_OFF never cleared.
-    st->pixelClkOn = false;
     dispccBranch(cc, SHENG_DISPCC_DPTX0_PIXEL0_CBCR, false);
-    (void)waitMask(cc, SHENG_DISPCC_DPTX0_PIXEL0_CBCR, 1u << 31, 1u << 31, 200, 5);
+    if (!waitMask(cc, SHENG_DISPCC_DPTX0_PIXEL0_CBCR, 1u << 31, 1u << 31, 200, 5)) return false;
     wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 4u, 0u);
-    (void)dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG);
+    if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG)) return false;
+    st->pixelClkOn = st->pixelClkOffPending = false;
+    return true;
 }
 
-void dispccDisableLinkClks(ShengDpState *st) {
-    if (!st->dispCc.va) return;
+bool dispccDisableLinkClks(ShengDpState *st) {
+    if ((st->pixelClkOn || st->pixelClkOffPending) && !dispccDisablePixelClk(st)) return false;
+    if (!st->dispCc.va) return !st->linkClkOn;
     const uintptr_t cc = st->dispCc.va;
-    if (st->pixelClkOn) dispccDisablePixelClk(st);
     if (st->linkClkOn) {
         st->linkClkOn = false;
         __asm__ volatile("dsb sy" ::: "memory");
@@ -299,6 +305,7 @@ void dispccDisableLinkClks(ShengDpState *st) {
         wr32(cc, SHENG_DISPCC_DPTX0_LINK_RCG + 4u, 0u);
         dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_LINK_RCG);
     }
+    return true;
 }
 
 void dispccDisableAuxClk(ShengDpState *st) {
@@ -309,7 +316,7 @@ void dispccDisableAuxClk(ShengDpState *st) {
 }
 
 bool dispccEnablePixelClk(ShengDpState *st, uint32_t pclkHalfKhz, uint32_t linkRateKhz) {
-    if (!st->dispCc.va || !pclkHalfKhz) return false;
+    if (!st->dispCc.va || !pclkHalfKhz || st->pixelClkOffPending) return false;
     const uintptr_t cc = st->dispCc.va;
     // disp_cc_parent_map_4: src=2 = P_DP0_PHY_PLL_VCO_DIV_CLK (RBR: 810 MHz, HBR/HBR2/HBR3: 1350 MHz)
     const uint32_t vcoDivKhz = (linkRateKhz == 162000u) ? 810000u : 1350000u;
@@ -356,7 +363,7 @@ bool phyAuxInit(ShengDpState *st, bool fourLane, bool reverse) {
     }
     // Never assert DP_PHY_CTRL SW_RESET_PLL or power down PHY lanes while DISPCC link/pixel0
     // clocks are still running and parented to the DP PHY PLL (causes SM8550 MDSS NOC hang).
-    if (st->dpuActive || st->pixelClkOn || st->linkClkOn || st->phyPowered) {
+    if (st->dpuActive || st->pixelClkOn || st->pixelClkOffPending || st->linkClkOn || st->phyPowered) {
         if (!dpQuiesceLinkLocked(st, true)) return false;
     }
     if (&qcom_qmp_set_dp_mode) {
@@ -1122,12 +1129,13 @@ bool dpDpuStopLocked(ShengDpState *st) {
 }
 
 bool dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {
+    st->linkReady = false;
     if (st->dpuActive && !dpDpuStopLocked(st)) return false;
     if (st->dpMmio.va) {
         // Clear P0 TPG/timing engine while pixel0_clk is still running, and disable mainlink
         // while link_clk is still running. Never touch DP_P0/DP_LINK after disabling clocks or
         // resetting the DP PHY PLL (causes immediate SM8550 MDSS NOC hang).
-        if (st->pixelClkOn) {
+        if (st->pixelClkOn && !st->pixelClkOffPending) {
             const uintptr_t p0 = st->dpMmio.va + SHENG_DP_P0_OFF;
             wr32(p0, SHENG_DP_P0_TPG_MAIN_CTRL, 0u);
             wr32(p0, SHENG_DP_P0_BIST_ENABLE, 0u);
@@ -1135,7 +1143,10 @@ bool dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {
         }
         if (st->linkClkOn) dpCtrlMainlinkDisable(st);
     }
-    dispccDisableLinkClks(st);
+    if (!dispccDisableLinkClks(st)) {
+        st->dirty = true;
+        return false;
+    }
     if (st->phyPowered || !keepAux) {
         phyPowerOff(st, keepAux);
     }
@@ -1190,7 +1201,6 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
     if (!sheng_display_standby_acquire_ext_clock()) {
         st->snap.active_mode_valid = 0u;
         dispccDisablePixelClk(st);
-        st->dirty = true;
         return false;
     }
     const uintptr_t m = st->mdss.va;
@@ -1219,7 +1229,6 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
         st->snap.active_mode_valid = 0u;
         dispccDisablePixelClk(st);
         sheng_display_standby_release_ext_clock();
-        st->dirty = true;
         return false;
     }
 
@@ -1334,7 +1343,6 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
         if (!dpQuiesceLinkLocked(st, true))
             IOLog("sheng dp: CTL_1 detach pending, retaining DMA4/5 and clocks\n");
         st->snap.trained = st->snap.active_mode_valid = 0u;
-        st->dirty = true;
         return false;
     }
     st->dpuWidth = plan.width;
@@ -1415,6 +1423,15 @@ bool dpDpuFlipLocked(ShengDpState *st, uint32_t iova, uint32_t stride,
     return true;
 }
 
+// Discovery and the initial CTL_1 start share a retry budget. Only a successful
+// activation or a new external event replenishes it. The worker polls at 100 ms.
+void retryStreamLocked(ShengDpState *st) {
+    if (st->startRetries < 3u) {
+        ++st->startRetries;
+        st->dirty = true;
+    }
+}
+
 bool trainAndStartLocked(ShengDpState *st, bool fourLane, bool reverse, bool enableTpg, bool sendVideo) {
     if (!st->snap.dpcd_ok) return false;
     const uint8_t phyMaxLanes = fourLane ? 4u : 2u;
@@ -1463,6 +1480,7 @@ bool trainAndStartLocked(ShengDpState *st, bool fourLane, bool reverse, bool ena
         (void)sheng_dp_pick_best_mode(&st->snap.edid, st->snap.link_lanes, st->snap.link_rate_khz, &mode);
     }
     const bool ok = dpProgramStream(st, mode, enableTpg, sendVideo);
+    if (!ok && st->dpLevel >= 3u && !enableTpg) retryStreamLocked(st);
     IOLog("sheng dp: trained %u/%uln map=%x mode=%ux%u@%u tpg=%u rdy=%u(%x)\n",
           st->snap.link_rate_khz, st->snap.link_lanes, st->laneMap,
           mode.h_active, mode.v_active, mode.refresh_hz,
@@ -1504,7 +1522,10 @@ void deliverHotplugLocked(ShengDpState *st, bool connected) {
 
 void notifyHotplugUnlocked(ShengDpState *st, bool connected) {
     IOLockLock(st->lock);
-    if (!(connected && st->systemSleeping) && st->hotplugReported != connected)
+    // Withdraw replay before dropping the lock for the disconnect callback.
+    // The diagnostic snapshot stays trained until teardown has finished.
+    if (!connected) st->linkReady = false;
+    if ((!connected || (st->linkReady && !st->systemSleeping)) && st->hotplugReported != connected)
         deliverHotplugLocked(st, connected);
     IOLockUnlock(st->lock);
 }
@@ -1573,7 +1594,7 @@ int dpSettleIrqLocked(ShengDpState *st) {
 // HPD pulse, a link that is good or becomes good again in time.
 bool dpKeepRunningLocked(ShengDpState *st, const ShengDpAltmodeEvent &ev, bool fourLane, bool reverse) {
     if (st->dpuStopping || !st->appliedActive || st->appliedFourLane != fourLane || st->appliedReverse != reverse || st->snap.trained == 0u) return false;
-    if (st->dpLevel >= 3u && !((st->dpuActive || st->dpuRestarting) && st->hotplugReported)) return false;
+    if (st->dpLevel >= 3u && !(st->linkReady && (st->dpuActive || st->dpuRestarting) && st->hotplugReported)) return false;
     if (!ev.hpd_irq && st->irqWaitedMs == 0u) return true;
     return st->phyAuxReady && dpSettleIrqLocked(st) != SHENG_DP_IRQ_LOST;
 }
@@ -1696,17 +1717,22 @@ void dpWorker(void *param, wait_result_t) {
             IOSleep(100);
             continue;
         }
+        // A failed enable can leave a shutdown outstanding even after the
+        // last activation attempt. Finish the rollback without another plug.
+        if (st->pixelClkOffPending && !st->dirty) (void)dispccDisablePixelClk(st);
         const bool dirty = st->dirty;
         const bool reprobe = st->reprobeReq;
         const bool diagReq = st->diagProbeReq;
         const bool tearReq = st->teardownReq;
         const bool tpgOn = st->tpgOnReq;
-        const bool tpgOff = st->tpgOffReq;
+        // Discard only the redundant control, never a coalesced HPD or probe.
+        const bool tpgOff = st->tpgOffReq && st->snap.tpg_enabled;
         const bool toggleMap = st->toggleLaneMapReq;
         const bool cycleMode = st->cycleModeReq;
         st->dirty = st->reprobeReq = st->diagProbeReq = st->teardownReq = false;
         st->tpgOnReq = st->tpgOffReq = st->toggleLaneMapReq = st->cycleModeReq = false;
         const ShengDpAltmodeEvent ev = st->alt;
+        const auto altCount = st->snap.alt_count;
         IOLockUnlock(st->lock);
 
         if (&sheng_ext_recover_scanout) sheng_ext_recover_scanout();
@@ -1741,18 +1767,11 @@ void dpWorker(void *param, wait_result_t) {
 
             // Never reset DP PHY PLL or disable DISPCC link/pixel0 clocks while DPU INTF_0 is scanning out:
             // detach ShengExternalDisplay and stop INTF_0 first before any re-discovery or retrain.
-            const bool needHardwareReconfig = active && !tpgOff && (dirty || reprobe || tpgOn || toggleMap || cycleMode);
-            if (needHardwareReconfig) {
-                IOLockLock(st->lock);
-                const bool liveNow = st->hotplugReported || st->dpuActive;
-                IOLockUnlock(st->lock);
-                if (liveNow) {
-                    notifyHotplugUnlocked(st, false);
-                }
-            }
+            const bool needHardwareReconfig = active && (dirty || reprobe || tpgOn || toggleMap || cycleMode);
+            if (needHardwareReconfig) notifyHotplugUnlocked(st, false);
 
             IOLockLock(st->lock);
-            if (st->systemSleeping) {
+            if (st->systemSleeping || altCount != st->snap.alt_count || st->teardownReq) {
                 IOLockUnlock(st->lock);
                 IOSleep(100);
                 continue;
@@ -1793,16 +1812,16 @@ void dpWorker(void *param, wait_result_t) {
                     st->snap.stage = 4u;
                     wantHotplugOff = true;
                 } else {
-                    if (dirty || reprobe || !st->snap.dpcd_ok) {
-                        (void)runDpDiscoveryLocked(st, fourLane != 0, reverse != 0, ev.hpd_state != 0u, forceProbe);
-                    }
-                    const bool sinkReady = sheng_dp_sink_ready_for_display(
+                    const bool discovered = (!dirty && !reprobe && st->snap.dpcd_ok) ||
+                        runDpDiscoveryLocked(st, fourLane != 0, reverse != 0, ev.hpd_state != 0u, forceProbe);
+                    const bool sinkReady = discovered && sheng_dp_sink_ready_for_display(
                         st->dpLevel, st->snap.dpcd_ok, st->snap.dpcd.downstream_present,
                         st->snap.sink_count, st->snap.edid.valid, st->snap.edid.mode_count,
                         forceProbe ? 1 : 0) != 0;
                     const bool wantTpg = tpgOn || (!tpgOff && st->dpLevel == 2u);
                     const bool wantTrain = sinkReady && (wantTpg || toggleMap || cycleMode || st->dpLevel >= 2u);
-                    if (tpgOff && !st->dpuActive && st->snap.trained && st->snap.active_mode_valid) {
+                    if (tpgOff && !needHardwareReconfig && st->dpLevel < 3u &&
+                        !st->dpuActive && st->snap.trained && st->snap.active_mode_valid) {
                         (void)dpProgramStream(st, st->snap.active_mode, false, false);
                     } else if (wantTrain) {
                         const bool sendVid = wantTpg || (st->dpLevel == 2u);
@@ -1810,7 +1829,8 @@ void dpWorker(void *param, wait_result_t) {
                             st->appliedActive = true;
                             st->appliedFourLane = (fourLane != 0);
                             st->appliedReverse = (reverse != 0);
-                            if (st->dpLevel >= 3u && !wantTpg) wantHotplugOn = true;
+                            st->linkReady = st->dpLevel >= 3u && !wantTpg;
+                            wantHotplugOn = st->linkReady;
                         }
                     } else {
                         if (st->snap.dpcd_ok && !sinkReady) {
@@ -1823,7 +1843,7 @@ void dpWorker(void *param, wait_result_t) {
                         if (!ev.hpd_state || !sinkReady) wantHotplugOff = true;
                     }
                 }
-            } else if (st->phyAuxReady || st->auxClkOn || st->linkClkOn || st->pixelClkOn ||
+            } else if (st->phyAuxReady || st->auxClkOn || st->linkClkOn || st->pixelClkOn || st->pixelClkOffPending ||
                        st->phyPowered || st->dpuActive || st->snap.stage > 2u || st->hotplugReported) {
                 wantHotplugOff = true;
             } else {
@@ -1937,6 +1957,11 @@ uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t 
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (st && st->lock) {
         IOLockLock(st->lock);
+        if (st->alt.mux_ctrl != ev.mux_ctrl || st->alt.orientation != ev.orientation ||
+            st->alt.svid != ev.svid || st->alt.hpd_state != ev.hpd_state) {
+            st->linkReady = false;
+            st->startRetries = 0;
+        }
         st->alt = ev;
         st->snap.alt_valid = 1u;
         ++st->snap.alt_count;
@@ -2004,12 +2029,15 @@ int sheng_dp_control(int set, int value) {
     bool needPanReenable = false;
     if (value == 1) {
         st->reprobeReq = true;
+        st->startRetries = 0;
         needPanReenable = !st->snap.alt_valid || !sheng_dp_altmode_is_acked();
     }
     else if (value == 2) st->diagProbeReq = true;
     else if (value == 3) st->teardownReq = true;
-    else if (value == 4) st->tpgOnReq = true;
-    else if (value == 5) st->tpgOffReq = true;
+    else if (value == 4 || value == 5) {
+        st->tpgOnReq = value == 4;
+        st->tpgOffReq = value == 5;
+    }
     else if (value == 6) st->toggleLaneMapReq = true;
     else if (value == 7) st->cycleModeReq = true;
     IOLockUnlock(st->lock);
@@ -2119,7 +2147,7 @@ void sheng_dp_set_hotplug_cb(ShengDpHotplugCb cb, void *ctx) {
     st->hotplugCb = cb;
     st->hotplugCtx = cb ? ctx : nullptr;
     st->hotplugReported = false;
-    if (cb && !st->systemSleeping && !st->dpuStopping && st->dpLevel >= 3u &&
+    if (cb && st->linkReady && !st->systemSleeping && !st->dpuStopping && st->dpLevel >= 3u &&
         st->snap.trained && st->snap.dp_active && !st->snap.tpg_enabled &&
         sheng_dp_sink_ready_for_display(st->dpLevel, st->snap.dpcd_ok,
             st->snap.dpcd.downstream_present, st->snap.sink_count,
@@ -2144,10 +2172,30 @@ bool sheng_dp_dpu_start(const struct ShengDpTiming *mode, uint32_t iova, uint32_
     if (!st || !st->lock || !mode) return false;
     IOLockLock(st->lock);
     const bool restart = st->dpuActive || st->dpuRestarting;
+    const bool wasReady = st->linkReady;
     const bool ok = dpDpuStartLocked(st, *mode, iova, stride, solid_black);
     st->dpuRestarting = false;
-    if (!ok && restart) st->dirty = true;   // no picture any more: the worker finds the display again
+    if (!ok && !st->systemSleeping) {
+        st->linkReady = false;
+        if (restart || (st->hotplugReported && !wasReady)) {
+            // A failed mode change still owes the frontend a disconnect,
+            // even if another mode request arrived before the worker ran.
+            st->dirty = true;
+        } else {
+            // The frontend never connected. Invalidate this delivery so a
+            // successful rediscovery can issue a new connect generation.
+            if (st->hotplugReported) {
+                st->hotplugReported = false;
+                ++st->hotplugGeneration;
+            }
+            retryStreamLocked(st);
+        }
+    }
     if (ok) {
+        st->startRetries = 0;
+        // Mode retraining quiesces the link. Restore only an existing
+        // connection, never a snapshot withdrawn by an intervening unplug.
+        st->linkReady = wasReady;
         st->keepMode = *mode;
         memcpy(st->keepEdid, st->edidRaw, sizeof(st->keepEdid));
         st->keepSince = mach_absolute_time();
@@ -2238,11 +2286,12 @@ void sheng_dp_sleep_quiesce(void) {
     if (!st || !st->lock) return;
     IOLockLock(st->lock);
     st->systemSleeping = true;
+    st->linkReady = false;
     st->wakePending = false;
     const bool reverse = st->snap.reverse != 0u;
     const bool sendSinkD3 = st->alt.hpd_state != 0u;
     const bool hadHw = st->dpuActive || st->phyAuxReady || st->auxClkOn || st->linkClkOn ||
-                       st->pixelClkOn || st->phyPowered || st->hotplugReported;
+                       st->pixelClkOn || st->pixelClkOffPending || st->phyPowered || st->hotplugReported;
     IOLockUnlock(st->lock);
 
     if (hadHw) {
@@ -2266,6 +2315,7 @@ void sheng_dp_sleep_wake(void) {
     st->systemSleeping = false;
     if (wasSleeping) {
         st->wakePending = true;
+        st->startRetries = 0;
         if (st->snap.alt_valid) st->dirty = true;
     }
     IOLockUnlock(st->lock);

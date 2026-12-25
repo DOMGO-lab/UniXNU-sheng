@@ -80,7 +80,7 @@ struct IOMobileFramebufferLegacy {
 struct External : IOMobileFramebufferLegacy {
     Timer fence, latch;
     Timer *fenceTimer = &fence, *latchTimer = &latch;
-    void *fenceFor = this, *latchRequest = this;
+    void *fenceFor = this, *latchRequest = this, *directRetryFor = this;
     int pendingSlot = 2, fenceTarget = 3, fenceSince = 4;
     bool fenceCaptured = true, transferred = true, validated = true, latchArmed = true;
     bool blankNeeded = false, stopPending = false;
@@ -91,7 +91,7 @@ struct External : IOMobileFramebufferLegacy {
 void IOMobileFramebufferLegacy::clear_up_swap_queue_gated() {
     auto &d = *static_cast<External *>(this);
     assert(!d.transferred && !d.validated && !d.latchRequest && d.pendingSlot == (d.latchArmed ? 2 : -1));
-    assert(!d.fenceFor && !d.fenceTarget && !d.fenceSince && !d.fenceCaptured);
+    assert(!d.fenceFor && !d.fenceTarget && !d.fenceSince && !d.fenceCaptured && !d.directRetryFor);
     assert(d.fence.cancels == d.cleanups + 1 && d.latch.cancels == (d.latchArmed ? 0u : 1u));
     ++d.cleanups;
 }
@@ -132,10 +132,10 @@ def check_external_flips(out, mac, gop):
                                      'static constexpr unsigned kLegacyCurrentSwap=', 'static constexpr unsigned kRequestDropReasons=',
                                      'static constexpr unsigned kLegacySwapInfoTime='))]
     (out / 'external-helpers.inc').write_text('\n'.join(constants) + '\n' +
-        section(EXTERNAL, 'constexpr unsigned kExtSmmuSlotBase', '// [0]=conn') +
+        section(EXTERNAL, 'constexpr uint64_t kExtColorID', '// [0]=conn') +
         section(EXTERNAL, 'inline bool extIsBgra(', '// Explicit PoC') +
-        section(backend, 'constexpr unsigned kScanoutMaxSlots', 'struct UbwcRegistryEntry') +
-        section(backend, 'uint64_t gScanoutSlotPa[', 'uint32_t gUbwcEntryCount') +
+        section(backend, 'constexpr unsigned kUbwcMaxEntries', 'uint32_t gUbwcEntryCount') +
+        section(backend, '#ifndef SHENG_DPU9_HOST_TEST\nbool native_dpu_retain_ubwc_companion(', 'void sheng_dpu9_backend_probe(') +
         section(backend, 'void native_dpu_set_scanout_slot(', 'bool native_adreno_note_ubwc_surface('))
     (out / 'external-swaps.inc').write_text(
         section(EXTERNAL, '    struct DirectSlot {', '    bool logicalPM;') +
@@ -143,7 +143,7 @@ def check_external_flips(out, mac, gop):
         section(EXTERNAL, '    void armLatch(', '    static bool dispClockReady(') +
         section(EXTERNAL, '    static void recoverScanout()', '    void free() override') +
         section(EXTERNAL, '    void kickOnce()', '    static void dpHotplugCallback(') +
-        section(EXTERNAL, '    bool validateSwap(', '    void kickSwapQueue()') +
+        section(EXTERNAL, '    IOReturn setDigitalOutMode(', '    void kickSwapQueue()') +
         section(EXTERNAL, '#if defined(NATIVE_LEGACY_MACOS)', '    IOReturn doSwapInfoNotify('))
     exe = out / 'external-flips'
     subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-address',
@@ -151,7 +151,7 @@ def check_external_flips(out, mac, gop):
                     '-fsanitize=address,undefined', '-I', out, '-I', gop,
                     ROOT / 'package/tests/sheng_external_display_host.cpp', '-o', exe], check=True)
     subprocess.run([exe], check=True)
-    print('PASS: CTL_1 cancellation, PM blank, failed reports, UBWC remap, deferred stop, restart and plane-zero stride (ASan/UBSan)')
+    print('PASS: CTL_1 cancellation, PM blank, failed reports, UBWC limits and retries, deferred stop, mode restart and plane-zero stride (ASan/UBSan)')
 
 
 def check_display_objects(out, mac, gop):

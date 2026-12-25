@@ -264,6 +264,8 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     uint64_t lastVsyncSent;
 
     DirectSlot directSlots[kExtDirectSlots];
+    const OriginalLegacySwapRequest *directRetryFor;
+    unsigned directRetries;
     uint64_t *pageList;
     uint64_t directClock;
     int shownSlot;
@@ -522,6 +524,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     }
 
     static constexpr int kRetryDirect = -2;
+    static constexpr int kInvalidDirect = -3;
     int mapDirectSlot(OSObject *surface, IOMemoryDescriptor *memory) {
         if (!pageList || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state >> 31)) {
             return -1;
@@ -551,13 +554,6 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         }
         if (pick < 0) return kRetryDirect;
 
-        const unsigned smmuSlot = kExtSmmuSlotBase + static_cast<unsigned>(pick);
-        DirectSlot &slot = directSlots[pick];
-        if (slot.surface) {
-            if (!native_ufs_dpu_map(smmuSlot, nullptr, 0)) return kRetryDirect;
-            retireDirectSlot(smmuSlot, slot);
-        }
-
         const IOByteCount memLen = memory->getLength();
         if (!memLen || memLen > static_cast<IOByteCount>(kExtMaxPages) * 4096u) return -1;
         if (memory->prepare() != kIOReturnSuccess) return -1;
@@ -565,27 +561,40 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         IOByteCount seg0Len = 0;
         const addr64_t anchorPa = memory->getPhysicalSegment(0, &seg0Len, kIOMemoryMapperNone);
         IOMemoryDescriptor *compMem = nullptr;
+        const auto abandon = [&](int result) {
+            if (compMem) {
+                compMem->complete();
+                compMem->release();
+            }
+            memory->complete();
+            return result;
+        };
         ShengDpUbwc ubwc = {};
         if (anchorPa && !(anchorPa & 0xfffu) &&
             &native_dpu_ubwc_ready && native_dpu_ubwc_ready() &&
             &native_dpu_retain_ubwc_companion) {
             uint32_t uTotal = 0u, uOff = 0u, uPitch = 0u, uFlag = 0u;
             if (native_dpu_retain_ubwc_companion(anchorPa, &compMem, &uTotal, &uOff, &uPitch, &uFlag)) {
-                IOMemoryDescriptor *checkMem = compMem ? compMem : memory;
-                if (sheng_dp_ubwc_covers(uTotal, uOff, uPitch, uFlag, activeWidth, activeHeight) &&
-                    checkMem->getLength() >= uTotal &&
-                    checkMem->getLength() <= static_cast<IOByteCount>(kExtMaxPages) * 4096u) {
-                    ubwc = {static_cast<uint8_t>(1u), uOff, uPitch, uFlag, uTotal};
-                } else if (compMem) {
-                    compMem->complete();
-                    compMem->release();
-                    compMem = nullptr;
-                }
+                ubwc = {1u, uOff, uPitch, uFlag, uTotal};
             }
         }
 
+        // Check the retained snapshot before evicting anything. A registered
+        // surface with an unusable layout has no linear fallback.
+        const DirectSlot candidate{surface, memory, compMem, 0u, directClock, anchorPa, ubwc};
+        if (!backingMatches(candidate)) return abandon(kRetryDirect);
         IOMemoryDescriptor *mapMem = compMem ? compMem : memory;
         const IOByteCount mapLen = mapMem->getLength();
+        if (ubwc.active && (!sheng_dp_ubwc_covers(ubwc.total_bytes, ubwc.pixel_offset, ubwc.pixel_pitch,
+                                                  ubwc.flag_pitch, activeWidth, activeHeight) ||
+                            mapLen < ubwc.total_bytes || mapLen > static_cast<IOByteCount>(kExtMaxPages) * 4096u))
+            return abandon(kInvalidDirect);
+        const unsigned smmuSlot = kExtSmmuSlotBase + static_cast<unsigned>(pick);
+        DirectSlot &slot = directSlots[pick];
+        if (slot.surface) {
+            if (!native_ufs_dpu_map(smmuSlot, nullptr, 0)) return abandon(kRetryDirect);
+            retireDirectSlot(smmuSlot, slot);
+        }
         unsigned count = 0;
         bool ok = (mapLen > 0 && mapLen <= static_cast<IOByteCount>(kExtMaxPages) * 4096u);
         for (IOByteCount off = 0; off < mapLen && ok; ) {
@@ -603,23 +612,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             off += segLen;
         }
         const uint32_t iova = ok ? native_ufs_dpu_map(smmuSlot, pageList, count) : 0u;
-        if (!iova) {
-            if (compMem) {
-                compMem->complete();
-                compMem->release();
-            }
-            memory->complete();
-            return -1;
-        }
+        if (!iova) return abandon(ubwc.active ? kInvalidDirect : -1);
         surface->retain();
         memory->retain();
-        slot.surface        = surface;
-        slot.memory         = memory;
-        slot.compMemory     = compMem;
-        slot.iova           = iova;
-        slot.used           = directClock;
-        slot.anchorPhysical = anchorPa;
-        slot.ubwc           = ubwc;
+        slot = candidate;
+        slot.iova = iova;
         if (&native_dpu_set_scanout_slot) native_dpu_set_scanout_slot(smmuSlot, anchorPa);
         return pick;
     }
@@ -954,6 +951,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     // Only a confirmed latch may authorize family presentation reports.
     bool retireSwap(const OriginalLegacySwapRequest *request, bool shown) {
         if (!activateOnlyPendingSwap(request)) return false;
+        directRetryFor = nullptr;
         removeValidated(request);
         reportRequest = shown ? request : nullptr;
         IOMobileFramebufferLegacy::completeCurrentSwap();
@@ -968,10 +966,30 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         if (retired) kickSwapQueue();
     }
 
+    void retryDirect(const OriginalLegacySwapRequest *request, int stale = -1) {
+        // A registry change can race the final submit. Release the stale
+        // mapping only after both CTL_1 and the SMMU have let go.
+        if (stale >= 0 && stale != shownSlot && stale != pendingSlot) {
+            const unsigned slot = kExtSmmuSlotBase + static_cast<unsigned>(stale);
+            if (native_ufs_dpu_map(slot, nullptr, 0)) retireDirectSlot(slot, directSlots[stale]);
+        }
+        if (directRetryFor != request) {
+            directRetryFor = request;
+            directRetries = 0;
+        }
+        if (fenceTimer && directRetries < 3u) {
+            ++directRetries;
+            fenceTimer->setTimeoutUS(2000);
+        } else {
+            failTransfer(request);
+        }
+    }
+
     void cancelTransfers() {
         if (fenceTimer) fenceTimer->cancelTimeout();
         if (latchTimer) latchTimer->cancelTimeout();
         fenceFor = nullptr;
+        directRetryFor = nullptr;
         fenceCaptured = false;
         latchRequest = nullptr;
         transferred = true;
@@ -993,11 +1011,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         return true;
     }
 
-    bool startPipe() {
+    bool startPipe(const ShengDpTiming &mode) {
         if (stopPending || latchArmed) return false;
-        const bool scratchReady = ensureScratch(activeWidth, activeHeight);
-        if (sheng_dp_dpu_start(&activeMode, scratchReady ? scratchIova : 0u,
-                                scratchReady ? scratchStride : activeWidth * 4u, true)) return true;
+        const bool scratchReady = ensureScratch(mode.h_active, mode.v_active);
+        if (sheng_dp_dpu_start(&mode, scratchReady ? scratchIova : 0u,
+                                scratchReady ? scratchStride : mode.h_active * 4u, true)) return true;
         // SEND_VIDEO may have failed after enabling INTF_0.
         stopPending = sheng_dp_dpu_is_active();
         if (stopPending && latchTimer) latchTimer->setTimeoutMS(100);
@@ -1080,6 +1098,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         if (!logicalPM || !connected || transferred || latchArmed || pmOff || stopPending) return;
         const OriginalLegacySwapRequest *request = pendingSwapRequest();
         if (!request || !isValidated(request)) return;
+        // A queue kick can beat the timer. Leave no outstanding retry when
+        // this attempt succeeds or exhausts its budget.
+        if (directRetryFor && fenceTimer) fenceTimer->cancelTimeout();
         if (!latchTimer || !dispClockReady() || !sheng_dp_dpu_is_active()) {
             failTransfer(request);
             return;
@@ -1136,9 +1157,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
         if (extIsBgra(fmt, planes) && srcStride <= 0xffffu) {
             const int slotIdx = mapDirectSlot(surface, memory);
+            if (slotIdx == kInvalidDirect) {
+                failTransfer(request);
+                return;
+            }
             if (slotIdx == kRetryDirect) {
-                if (fenceTimer) fenceTimer->setTimeoutUS(2000);
-                else failTransfer(request);
+                retryDirect(request);
                 return;
             }
             if (slotIdx >= 0) {
@@ -1147,13 +1171,14 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 const uint32_t effStride = u ? u->pixel_pitch : static_cast<uint32_t>(srcStride);
                 const uint32_t fcBefore = sheng_dp_dpu_frame_count();
                 if (!backingMatches(ds)) {
-                    if (fenceTimer) fenceTimer->setTimeoutUS(2000);
-                    else failTransfer(request);
+                    retryDirect(request, slotIdx);
                     return;
                 }
                 if (sheng_dp_dpu_flip_ubwc_checked(ds.iova, effStride, activeWidth, activeHeight, u,
                                                    ds.anchorPhysical, ds.compMemory)) {
                     armLatch(request, slotIdx, fcBefore);
+                } else if (!backingMatches(ds)) {
+                    retryDirect(request, slotIdx);
                 } else {
                     failTransfer(request);
                 }
@@ -1252,7 +1277,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             setProperty("DPTimingModeId", activeTimingID, 32);
             native_legacy_set_refresh_properties(this);
 
-            if (!startPipe()) {
+            if (!startPipe(activeMode)) {
                 IOLog("sheng ext: DPU start failed %ux%u@%u\n", activeWidth, activeHeight, vsyncHz);
                 return;
             }
@@ -1360,6 +1385,7 @@ public:
         // Real Apple Silicon Macs report 0 (no color remap) so mirroring uses Metal GPU cloning.
         colorRemapMode = 0;
         stopPending = pmOff = blankNeeded = transferred = false;
+        directRetryFor = nullptr;
         reportRequest = nullptr;
         activeWidth = 1920;
         activeHeight = 1080;
@@ -1504,10 +1530,11 @@ public:
                                    (m.pixel_clock_khz != activeMode.pixel_clock_khz);
 
         if (stopPending) return kIOReturnNotReady;
-        if (connected && timingChanged) {
+        const bool restart = connected && (timingChanged || !sheng_dp_dpu_is_active());
+        if (restart) {
             if (!dispClockReady()) return kIOReturnNotReady;
             cancelTransfers();
-            if (!stopPipe()) return kIOReturnNotReady;
+            if (!stopPipe() || !startPipe(m)) return kIOReturnNotReady;
         }
         activeModeIdx  = idx;
         activeMode     = m;
@@ -1528,8 +1555,7 @@ public:
         gExtStats[3] = vsyncHz;
         gExtStats[4] = activeTimingID;
 
-        if (connected && timingChanged) {
-            if (!startPipe()) return kIOReturnNotReady;
+        if (restart) {
             announcePowered(true);
             armFallbackVsync();
             IOLog("sheng ext: mode %ux%u@%u tid=%u\n", activeWidth, activeHeight, vsyncHz, activeTimingID);
@@ -1642,6 +1668,7 @@ public:
         // the armed flip latches or the pipe stops, even across repeated clears.
         if (latchTimer && !latchArmed && !blankNeeded && !stopPending) latchTimer->cancelTimeout();
         fenceFor = nullptr;
+        directRetryFor = nullptr;
         fenceTarget = 0;
         fenceSince = 0;
         fenceCaptured = false;

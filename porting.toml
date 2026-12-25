@@ -440,6 +440,16 @@ next_action = ["Record frame timing, pixel format and presentation evidence for 
 
 [[area.evidence]]
 kind = "source"
+reference = "package/ShengDp.cpp"
+result = "PIXEL0 shutdown waits for the branch to stop and the root clock to switch back to the oscillator. A timeout blocks PHY shutdown and PLL reset. The worker withdraws hotplug replay before disconnect and ignores redundant TPG-off requests. Failed initial stream programming invalidates the connection and allows up to three rediscovery attempts."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengExternalDisplay.cpp"
+result = "A connected display publishes a mode change after scanout starts. Invalid UBWC layouts retire unshown. A registry change or failed slot eviction allows three retries at 2 ms intervals per swap. Hardware checks for clock shutdown, hotplug recovery and mode changes remain pending."
+
+[[area.evidence]]
+kind = "source"
 reference = "package/ShengExternalDisplay.cpp"
 result = "Only a confirmed latch produces presentation reports. Power management queues a blank behind the pending swap. A changed UBWC companion or layout needs a current mapping outside the pinned slots. Stop frees page-list storage and transfers any unconfirmed scanout pins to the DP worker. The internal backend keeps the sheng BGRA unpack order across video and UBWC restarts. Device checks for hotplug, 30 Hz stop and sleep remain pending."
 
@@ -2345,6 +2355,16 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/tests/sheng_dp_pipe_host.cpp"
+result = "The register model stalls PIXEL0 branch shutdown and oscillator selection separately, checks retries before PLL reset and runs the DP worker through registration after disconnect, TPG-off with pending work and failed initial activation."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/tests/sheng_external_display_host.cpp"
+result = "The external display tests repeat a failed mode request, pair an 8 MiB anchor with a 40 MiB companion and exercise repeated registry changes and failed evictions. They check descriptor lifetimes and verify that an unshown swap produces no presentation report."
 
 [[area.evidence]]
 kind = "source"

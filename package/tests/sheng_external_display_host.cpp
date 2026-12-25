@@ -4,13 +4,16 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <initializer_list>
 #include "../ShengDpCore.h"
 #include "NativeLegacyRequest.h"
 
 using IOByteCount = uint64_t;
 using addr64_t = uint64_t;
 using IOReturn = int;
-enum { kIOReturnSuccess, kIOReturnUnsupported, kIOMemoryMapperNone, kIOMapAnywhere, kIOMapReadOnly, kIOMapCopybackCache };
+enum { kIOReturnSuccess, kIOReturnUnsupported, kIOReturnBadArgument, kIOReturnNotReady,
+       kIOMemoryMapperNone, kIOMapAnywhere, kIOMapReadOnly, kIOMapCopybackCache };
+#define IOLog(...) ((void)0)
 void flush_dcache64(addr64_t, unsigned, int) {}
 void extCleanDcachePoC(uintptr_t, uint64_t) {}
 bool extConvertHalfToBgra(void *, uint64_t, uint64_t, const void *, uint64_t, uint64_t, uint32_t, uint32_t) {
@@ -34,10 +37,10 @@ struct IOMemoryDescriptor : IOMemoryMap {
     uint64_t length = 32;
     uint64_t getLength() { return length; }
     uint64_t anchor = 0;
-    unsigned wires = 0;
+    unsigned wires = 0, retains = 0;
     bool metaCast(const char *) { return true; }
-    void retain() {}
-    void release() {}
+    void retain() { ++retains; }
+    void release() { assert(retains); --retains; }
     IOMemoryMap *map(unsigned) { return this; }
     int prepare() { ++wires; return 0; }
     void complete() {
@@ -61,54 +64,57 @@ uint64_t native_legacy_surface_width(OSObject *) { return 2; }
 uint64_t native_legacy_surface_height(OSObject *) { return 2; }
 bool descriptorOk = true;
 IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *s) { return descriptorOk ? s : nullptr; }
+static bool gUbwcLock = true;
+void ubwcLock() {}
+void ubwcUnlock() {}
+void syncUbwcDiag() {}
 #include "external-helpers.inc"
 
 uint32_t native_ufs_dpu_state = 1u << 31;
 static bool unmapOk = true, stopOk = true, clockOk = true, sinkOn = true;
-static unsigned unmaps, blanks, submits;
+static unsigned maps, unmaps, blanks, submits;
 uint32_t native_ufs_dpu_map(unsigned k, const uint64_t *p, unsigned) {
     if (!p) {
         if (!unmapOk) return 0;
         ++unmaps;
-    }
+    } else ++maps;
     return k << 24;
 }
-static IOMemoryDescriptor *companion;
-static uint64_t registryAnchor;
-static uint32_t registryPitch = 256;
-static bool changeDuringSubmit;
-bool native_dpu_ubwc_companion_matches_layout(uint64_t a, const void *c, bool active,
-                                              uint32_t total, uint32_t off, uint32_t row, uint32_t flags) {
-    if (!companion || a != registryAnchor) return !active;
-    return active && c == companion && total == 8192 && off == 4096 && row == registryPitch && flags == 64;
-}
+static auto &entry = gUbwcEntries[0];
+static bool changeDuringSubmit, changeAtFlip;
 bool native_dpu_ubwc_ready() { return true; }
-bool native_dpu_retain_ubwc_companion(uint64_t a, IOMemoryDescriptor **c, uint32_t *total,
-                                      uint32_t *off, uint32_t *row, uint32_t *flags) {
-    if (!companion || a != registryAnchor) return false;
-    *c = companion;
-    companion->prepare();
-    *total = 8192; *off = 4096; *row = registryPitch; *flags = 64;
-    return true;
-}
 
 uint32_t frame, directStride, directIova, gExtStats[12];
-bool pending, active = true, flipOk = true;
+bool pending, active = true, flipOk = true, startOk = true;
+static unsigned starts, refreshUpdates;
+static ShengDpTiming lastStart;
+void native_legacy_set_refresh_properties(void *) { ++refreshUpdates; }
+void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
 uint64_t mach_absolute_time() { return frame; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 bool sheng_dp_dpu_is_active() { return active; }
-bool sheng_dp_dpu_stop() { if (stopOk) pending = false; return stopOk; }
-bool sheng_dp_dpu_start(ShengDpTiming *, uint32_t, uint32_t, bool) { return stopOk; }
+bool sheng_dp_dpu_stop() { if (stopOk) active = pending = false; return stopOk; }
+bool sheng_dp_dpu_start(const ShengDpTiming *mode, uint32_t, uint32_t, bool) {
+    ++starts;
+    lastStart = *mode;
+    active = startOk;
+    return stopOk && startOk;
+}
 bool sheng_dp_set_sink_power(bool on) { return sinkOn = on; }
 bool sheng_dp_dpu_flush_pending() { return pending; }
 uint32_t sheng_dp_dpu_frame_count() {
-    if (changeDuringSubmit) { registryPitch += 256; changeDuringSubmit = false; }
+    if (changeDuringSubmit) { entry.pixelPitch += 256; changeDuringSubmit = false; }
     return frame;
 }
 bool sheng_dp_dpu_flip_ubwc_checked(uint32_t iova, uint32_t stride, unsigned, unsigned, const ShengDpUbwc *u,
                                     uint64_t anchor, const void *comp) {
     assert(!pending);
-    if (u) assert(comp == companion && anchor == registryAnchor && u->pixel_pitch == registryPitch);
+    if (u) assert(comp == entry.compDesc && anchor == entry.physical && u->pixel_pitch == entry.pixelPitch);
+    if (changeAtFlip) {
+        entry.pixelPitch += 256;
+        changeAtFlip = false;
+        return false;
+    }
     ++submits;
     directIova = iova;
     directStride = stride;
@@ -162,6 +168,7 @@ struct IOMobileFramebufferLegacy {
         }
     }
     virtual bool are_timings_enabled() const = 0;
+    virtual IOReturn setDigitalOutMode(uint32_t, uint32_t) = 0;
     virtual bool validateSwap(const OriginalLegacySwapRequest *) = 0;
     virtual void clear_up_swap_queue_gated() { ++cleanups; }
 };
@@ -173,7 +180,14 @@ struct External : IOMobileFramebufferLegacy {
     unsigned swapInfoRead = 0, swapInfoWrite = 0;
     const OriginalLegacySwapRequest *reportRequest = nullptr;
     bool blankNeeded = false, pmOff = false, stopPending = false;
-    ShengDpTiming activeMode{};
+    ShengDpTiming activeMode{}, modes[2]{};
+    unsigned modeCount = 2, activeModeIdx = 0, activeTimingID = kExtTimingBase, vsyncHz = 60;
+    unsigned properties = 0, dimensions = 0, announcements = 0;
+    void installBootDimensions(unsigned w, unsigned h) { assert(w == activeWidth && h == activeHeight); ++dimensions; }
+    void setProperty(const char *, unsigned, unsigned) { ++properties; }
+    void announcePowered(bool on) { assert(on); ++announcements; }
+    unsigned directRetries = 0;
+    const OriginalLegacySwapRequest *directRetryFor = nullptr;
     uint64_t hwVblankAbs = 0, vsyncInterval = 16;
     void armFallbackVsync() {}
     uint64_t pages[2]{}, *pageList = pages, directClock = 0;
@@ -242,16 +256,17 @@ static void failuresAndPower() {
     assert(d.failed == 6 && !d.validated && d.latchArmed && releases == before + 1);
     stopOk = false;
     assert(!d.stopPipe() && d.stopPending && s.wires && d.latchArmed);
-    assert(!d.startPipe() && d.stopPending && s.wires); // cannot replace scratch during recovery
+    assert(!d.startPipe(d.activeMode) && d.stopPending && s.wires); // cannot replace scratch during recovery
     stopOk = true;
     d.checkLatchComplete();
     assert(!d.stopPending && !s.wires && !d.latchArmed);
     d.connected = false;
     stopOk = false;
-    assert(!d.startPipe() && d.stopPending && d.latch.armed); // late SEND_VIDEO failure
+    assert(!d.startPipe(d.activeMode) && d.stopPending && d.latch.armed); // late SEND_VIDEO failure
     stopOk = true;
     d.checkLatchComplete();
     assert(!d.stopPending);
+    active = true;
 }
 
 static void companionChanges() {
@@ -262,8 +277,7 @@ static void companionChanges() {
     a.length = b.length = 8192;
     a.anchor = 0xa1000;
     b.anchor = 0xb1000;
-    registryAnchor = s->anchor;
-    companion = &a;
+    entry = {s->anchor, &a, 8192, 4096, 256, 64, 1};
     OriginalLegacySwapRequest req(s);
     assert(d.validateSwap(&req));
     d.kickOnce();
@@ -273,7 +287,7 @@ static void companionChanges() {
     assert(a.wires == 1 && d.directSlots[oldSlot].compMemory == &a);
     // Eviction blocked: never submit the pinned stale slot or a CPU copy.
     for (int i = 1; i <= 2; ++i) assert(d.mapDirectSlot(s + i, s + i) >= 0);
-    companion = &b;
+    entry.compDesc = &b;
     unmapOk = false;
     const auto oldSubmits = submits;
     assert(d.validateSwap(&req));
@@ -283,17 +297,117 @@ static void companionChanges() {
     changeDuringSubmit = true;
     d.kickOnce(); // same descriptor, layout changed after mapping
     assert(!pending && submits == oldSubmits && d.validated == &req);
+    changeAtFlip = true;
+    d.kickOnce(); // replacement while waiting for the DP lock
+    assert(!pending && d.fence.armed && !b.wires && !b.retains && a.wires == 1);
     d.kickOnce();
-    assert(pending && d.pendingSlot != oldSlot && directIova != oldIova && directStride == 512);
+    assert(pending && !d.fence.armed && d.pendingSlot != oldSlot && directIova != oldIova && directStride == 768);
     assert(d.directSlots[d.pendingSlot].compMemory == &b && a.wires && b.wires && s->wires == 2);
     // The pending slot must also survive a return to linear backing.
-    companion = nullptr;
+    entry = {};
     const int linear = d.mapDirectSlot(s, s);
     assert(linear >= 0 && linear != oldSlot && linear != d.pendingSlot);
     assert(!d.directSlots[linear].ubwc.active && a.wires && b.wires && s->wires == 3);
     d.confirm();
     d.releaseDirectSlots();
     assert(!a.wires && !b.wires && !s->wires);
+}
+
+static void companionFailures() {
+    External d;
+    OSObject s;
+    IOMemoryDescriptor c;
+    s.anchor = 0x2000000;
+    s.length = 8u << 20;
+    c.anchor = 0x4000000;
+    c.length = 40u << 20;
+    OriginalLegacySwapRequest req(&s);
+    const auto before = releases, beforeMaps = maps, beforeSubmits = submits;
+    auto invalid = [&] {
+        const auto failures = d.failed;
+        assert(d.validateSwap(&req));
+        d.kickOnce();
+        assert(d.failed == failures + 1 && !d.finished && !d.validated && !d.latchArmed && !d.fence.armed);
+        assert(!s.wires && !s.retains && !c.wires && !c.retains && !native_adreno_is_dpu_scanout_surface(s.anchor));
+        assert(maps == beforeMaps && submits == beforeSubmits && !pending && releases == before && !d.timestamp());
+    };
+    entry = {s.anchor, &c, 40u << 20, 4096, 256, 64, 1};
+    invalid(); // 8 MiB anchor with a 40 MiB companion
+    entry.totalBytes = 8192;
+    invalid(); // allocation itself exceeds the external window
+    c.length = 4096;
+    invalid(); // truncated descriptor
+    c.length = 8192;
+    entry.pixelPitch = 4096;
+    invalid(); // insufficient rows
+    entry.compDesc = nullptr;
+    invalid(); // registered in-place UBWC also cannot be treated as linear
+
+    // Each request gets three timer retries. A request address can be reused.
+    entry = {s.anchor, &c, 8192, 4096, 256, 64, 1};
+    for (bool churn : {true, false}) {
+        OSObject other[3];
+        if (!churn) {
+            for (unsigned i = 0; i < 3; ++i) {
+                other[i].anchor = 0x20000 + i * 4096;
+                assert(d.mapDirectSlot(&other[i], &other[i]) >= 0);
+            }
+            unmapOk = false;
+        }
+        const auto failures = d.failed;
+        assert(d.validateSwap(&req));
+        for (unsigned attempt = 0; attempt < 4; ++attempt) {
+            changeDuringSubmit = churn;
+            d.kickOnce();
+            assert(d.fence.armed == (attempt < 3) && !pending && !d.latchArmed && !s.wires && !c.wires);
+            assert(!s.retains && !c.retains && releases == before && submits == beforeSubmits);
+        }
+        assert(d.failed == failures + 1 && !d.validated && !d.directRetryFor && !d.finished);
+        if (!churn) for (auto &o : other) assert(o.wires && native_adreno_is_dpu_scanout_surface(o.anchor));
+        unmapOk = true;
+        d.releaseDirectSlots();
+        for (auto &o : other) assert(!o.wires && !o.retains);
+    }
+    assert(d.validateSwap(&req));
+    d.kickOnce();
+    d.confirm();
+    assert(d.finished == 1 && releases == before + 1);
+    d.releaseDirectSlots();
+    assert(!s.wires && !s.retains && !c.wires && !c.retains);
+    entry = {};
+}
+
+static void modeFailure() {
+    External d;
+    d.modes[0].h_active = d.modes[0].v_active = 2;
+    d.modes[0].refresh_hz = 60;
+    d.activeMode = d.modes[0];
+    d.modes[1].h_active = 1280;
+    d.modes[1].v_active = 720;
+    d.modes[1].refresh_hz = 50;
+    d.modes[1].pixel_clock_khz = 74250;
+    const auto count = starts, refresh = refreshUpdates;
+    uint32_t stats[4];
+    memcpy(stats, gExtStats + 1, sizeof(stats));
+    startOk = false;
+    assert(d.setDigitalOutMode(kExtColorID, kExtTimingBase + 1) == kIOReturnNotReady);
+    assert(!active && starts == count + 1 && lastStart.h_active == 1280 && lastStart.v_active == 720);
+    assert(!d.activeModeIdx && d.activeTimingID == kExtTimingBase && d.activeMode.h_active == 2);
+    assert(d.activeWidth == 2 && d.activeHeight == 2 && d.vsyncHz == 60 && d.vsyncInterval == 16);
+    assert(!d.dimensions && !d.properties && !d.announcements && refreshUpdates == refresh);
+    assert(!memcmp(stats, gExtStats + 1, sizeof(stats)));
+    startOk = true;
+    assert(d.setDigitalOutMode(kExtColorID, kExtTimingBase + 1) == kIOReturnSuccess);
+    assert(active && starts == count + 2 && d.activeModeIdx == 1 && d.activeTimingID == kExtTimingBase + 1);
+    assert(d.activeWidth == 1280 && d.activeHeight == 720 && d.vsyncHz == 50 && d.vsyncInterval == 20000000);
+    assert(d.dimensions == 1 && d.properties == 3 && d.announcements == 1 && refreshUpdates == refresh + 1);
+    assert(gExtStats[1] == 1280 && gExtStats[2] == 720 && gExtStats[3] == 50 && gExtStats[4] == d.activeTimingID);
+    // A request for the last public mode also needs a restart if the pipe was cut.
+    startOk = false;
+    assert(d.setDigitalOutMode(kExtColorID, kExtTimingBase) == kIOReturnNotReady);
+    startOk = true;
+    assert(d.setDigitalOutMode(kExtColorID, kExtTimingBase + 1) == kIOReturnSuccess);
+    assert(active && starts == count + 4 && lastStart.h_active == 1280);
 }
 
 static void restartAndRecovery() {
@@ -409,5 +523,7 @@ int main() {
     active = true;
     failuresAndPower();
     companionChanges();
+    companionFailures();
+    modeFailure();
     restartAndRecovery();
 }

@@ -20,22 +20,29 @@ def function(signature):
     return source[start:end]
 
 
-types = [function(s) + ';' for s in ('struct MmioWin {', 'struct ShengDpState {')]
+types = [function(s) + ';' for s in ('struct RegPair {', 'static const RegPair kQmpV4AuxCfg',
+                                     'struct MmioWin {', 'struct ShengDpState {')]
 code = [function(s) for s in ('bool waitMask(', 'bool dispccBranch(', 'bool dispccUpdateRcg(',
-                              'void dispccDisablePixelClk(', 'bool dispccEnablePixelClk(', 'bool dpProgramStream(', 'void dpDpuWriteSsppFrame(', 'void dpDpuResetUbwcPipe(', 'void dpDpuObserveUbwcErrors(',
+                              'bool dispccDisablePixelClk(', 'bool dispccDisableLinkClks(', 'bool dispccEnablePixelClk(',
+                              'bool dpProgramStream(', 'void dpDpuWriteSsppFrame(', 'void dpDpuResetUbwcPipe(', 'void dpDpuObserveUbwcErrors(',
                               'void dpDpuProgramSspp(', 'bool dpDpuStopLocked(', 'bool dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {', 'bool dpDpuStartLocked(',
-                              'bool dpDpuFlipLocked(', 'void deliverHotplugLocked(', 'void notifyHotplugUnlocked(',
+                              'bool dpDpuFlipLocked(', 'bool phyAuxInit(', 'void retryStreamLocked(', 'bool trainAndStartLocked(',
+                              'void clearSinkInfo(', 'void deliverHotplugLocked(', 'void notifyHotplugUnlocked(',
                               'bool sheng_dp_hotplug_current(', 'void sheng_dp_set_hotplug_cb(',
                               'bool teardownDpLocked(', 'void sheng_dp_sleep_quiesce(', 'int dpSettleIrqLocked(',
                               'bool dpKeepRunningLocked(', 'uint32_t dpMsSince(', 'bool sheng_dp_get_resume_mode(', 'bool sheng_dp_dpu_start(',
+                              'int sheng_dp_control(', 'void dpWorker(',
                               'bool sheng_dp_dpu_stop(', 'bool sheng_dp_dpu_flush_pending(', 'uint32_t sheng_dp_dpu_frame_count(')]
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp)
     (out / 'sheng-dp-types.inc').write_text('\n\n'.join(types) + '\n')
-    (out / 'sheng-dp-pipe.inc').write_text('\n\n'.join(code) + '\n')
+    # Host register writes are synchronous, including on non-ARM builders.
+    (out / 'sheng-dp-pipe.inc').write_text(('\n\n'.join(code) + '\n').replace(
+        '__asm__ volatile("dsb sy" ::: "memory");', 'std::atomic_thread_fence(std::memory_order_seq_cst);'))
     exe = out / 'sheng-dp-pipe-host'
     subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-tautological-pointer-compare',
                     '-Wno-pointer-bool-conversion', '-Wno-address', '-Wno-unknown-warning-option', '-O1', '-g',
-                    '-fsanitize=address,undefined', '-I', str(PACKAGE), '-I', str(out),
+                    '-fsanitize=' + ('thread' if os.getenv('SHENG_DP_TSAN') == '1' else 'address,undefined'),
+                    '-I', str(PACKAGE), '-I', str(out),
                     str(PACKAGE / 'tests/sheng_dp_pipe_host.cpp'), '-o', str(exe)], check=True)
     raise SystemExit(subprocess.run([str(exe)], env={**os.environ, 'UBSAN_OPTIONS': 'halt_on_error=1'}).returncode)

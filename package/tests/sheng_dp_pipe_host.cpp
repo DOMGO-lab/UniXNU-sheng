@@ -18,6 +18,7 @@
 struct IOMemoryMap;
 struct IOLock {std::mutex mutex; std::condition_variable wake; int depth;};
 enum {THREAD_UNINT};
+#define SHENG_DP_RO_CONST
 #include "sheng-dp-types.inc"
 
 static std::atomic<unsigned> checks;
@@ -43,6 +44,9 @@ static bool starved() {return live.merge == 3 && live.fetch != 0x30;}
 static constexpr uintptr_t kCc = 0x30000000;
 static uint32_t branch, rcg, branchEnables, activeDelay, flushDelay;
 static bool updateFails, branchFails, fetchStuck, mainlinkReady = true;
+static bool offFails, reparentFails, rcgToPll;
+static unsigned disables, reparents, pllResets, powerOffs, p0Writes;
+static ShengDpState *gDp;
 static bool reserved, gated;
 bool sheng_display_standby_acquire_ext_clock() {
     CHECK(!reserved);
@@ -53,7 +57,11 @@ void sheng_display_standby_release_ext_clock() {
     reserved = false;
 }
 static uint32_t rd32(uintptr_t base, uint32_t off) {
-    if (base == kCc) return off == SHENG_DISPCC_DPTX0_PIXEL0_CBCR ? branch : rcg;
+    if (base == kCc) {
+        if (off == SHENG_DISPCC_DPTX0_PIXEL0_CBCR) return branch;
+        if (off == SHENG_DISPCC_DPTX0_PIXEL0_RCG) return rcg;
+        return 1u << 31;
+    }
     if (base != kMdss) return mainlinkReady;
     CHECK(reserved);
     if (off == SHENG_DPU_CTL1 + 0x018) return pending;
@@ -64,9 +72,20 @@ static uint32_t rd32(uintptr_t base, uint32_t off) {
 static void wr32(uintptr_t base, uint32_t off, uint32_t v) {
     if (base == kCc && off == SHENG_DISPCC_DPTX0_PIXEL0_CBCR) {
         if (v & 1u) ++branchEnables;
-        branch = (v & 1u) | (branchFails || !(v & 1u) ? 1u << 31 : 0u);
+        else ++disables;
+        const bool off = (v & 1u) ? branchFails : !offFails;
+        branch = (v & 1u) | (off ? 1u << 31 : 0u);
     }
-    if (base == kCc && off == SHENG_DISPCC_DPTX0_PIXEL0_RCG) rcg = updateFails;
+    if (base == kCc && off == SHENG_DISPCC_DPTX0_PIXEL0_RCG + 4u) rcgToPll = v != 0;
+    if (base == kCc && off == SHENG_DISPCC_DPTX0_PIXEL0_RCG) {
+        if (!rcgToPll) ++reparents;
+        rcg = rcgToPll ? updateFails : reparentFails;
+    }
+    if (base == kDp + SHENG_DP_P0_OFF) {
+        CHECK(!gDp->pixelClkOffPending && gDp->pixelClkOn);
+        ++p0Writes;
+    }
+    if (base == kDp + SHENG_DP_AHB_OFF && off == SHENG_DP_PHY_CTRL && (v & 4u)) ++pllResets;
     if (base != kMdss) return;
     CHECK(reserved);
     reg[off] = v;
@@ -79,7 +98,6 @@ static void wr32(uintptr_t base, uint32_t off, uint32_t v) {
     }
 }
 static std::vector<unsigned> retimer;
-static ShengDpState *gDp;
 static int qcom_ps5169_set_mode(uint8_t mode, bool, uint16_t *id) {retimer.push_back(mode); *id = 0x6987; return 0;}
 static int qcom_qmp_set_dp_mode(bool, bool, bool) {return 0;}
 static void sheng_ext_vblank_enable(bool) {}
@@ -120,12 +138,29 @@ static bool dpTrainAt(ShengDpState *st, uint32_t rate, uint8_t, bool) {
 }
 static void dpCtrlConfigLink(ShengDpState *, unsigned) {}
 static void dpCtrlMainlinkDisable(ShengDpState *) {}
-static void dispccDisableLinkClks(ShengDpState *st) {st->linkClkOn = st->pixelClkOn = false;}
 static void dispccDisableAuxClk(ShengDpState *st) {st->auxClkOn = false;}
-static void phyPowerOff(ShengDpState *st, bool) {st->phyPowered = false;}
+static void phyPowerOff(ShengDpState *st, bool) {
+    CHECK(!st->pixelClkOn && !st->pixelClkOffPending && !st->linkClkOn);
+    ++powerOffs;
+    st->phyPowered = false;
+}
 static bool dpcdWriteByte(ShengDpState *, uint32_t, uint8_t) {return true;}
 static bool fsaConfigure(ShengDpState *, bool, bool) {return true;}
-static void clearSinkInfo(ShengDpState *) {}
+using wait_result_t = int;
+static int current_thread() { return 0; }
+static void thread_set_thread_name(int, const char *) {}
+static void sheng_ext_recover_scanout() {}
+static void probeHardwareReadOnly(ShengDpState *) {}
+static void sheng_battery_pan_reenable() {}
+bool sheng_dp_altmode_is_acked() { return true; }
+bool sheng_display_standby_wait_awake() { return true; }
+static unsigned discoveries;
+static bool runDpDiscoveryLocked(ShengDpState *st, bool, bool, bool, bool) {
+    CHECK(!st->linkReady && !st->hotplugReported && !st->dpuActive && !st->pixelClkOffPending);
+    ++discoveries;
+    st->phyAuxReady = true;
+    return true;
+}
 static uint64_t nowMs;
 static uint64_t mach_absolute_time() {return nowMs * 1000000ull;}
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) {*ns = t;}
@@ -176,7 +211,7 @@ static void modeChanges() {
         st.dispCc.va = kCc; st.mdss.va = kMdss; st.dpMmio.va = kDp; st.dpLevel = 3; st.phyAuxReady = st.linkClkOn = true;
         st.snap.trained = 1; st.snap.link_rate_khz = 270000; st.snap.link_lanes = 2; st.snap.edid_bytes = 256;
         std::memset(st.edidRaw, 0x5a, sizeof(st.edidRaw));
-        st.appliedActive = st.hotplugReported = true;
+        st.appliedActive = st.hotplugReported = st.linkReady = true;
         dockSays(1, 0x77, 1);
         ShengDpTiming t;
         CHECK(!sheng_dp_get_resume_mode(&t));       // a cable just plugged in has nothing to come back to
@@ -266,6 +301,7 @@ static void hotplugDrain(bool replay) {
     st.dpLevel = 3;
     st.snap.dp_active = st.snap.dpcd_ok = st.snap.edid.valid = st.snap.edid.mode_count = 1;
     st.snap.trained = replay;
+    st.linkReady = true;
     struct Display { std::atomic<bool> entered{false}, resume{false}; };
     auto *d = new Display;
     draining = false;
@@ -295,6 +331,131 @@ static void hotplugDrain(bool replay) {
     delivery.join();
     stop.join();
     CHECK(stopped && !st.hotplugInFlight);
+}
+
+static void clockShutdown() {
+    IOLock lock{};
+    for (bool stalledBranch : {false, true}) {
+        ShengDpState st{};
+        st.lock = &lock; gDp = &st;
+        st.dispCc.va = kCc; st.dpMmio.va = kDp; st.qmpPhy.va = 0x40000000; st.gcc39.va = 0x50000000;
+        st.phyPowered = st.linkClkOn = true;
+        CHECK(dispccEnablePixelClk(&st, 74250, 270000));
+        const auto off = powerOffs, resets = pllResets, tries = disables, updates = reparents;
+        offFails = stalledBranch;
+        reparentFails = !stalledBranch;
+        CHECK(!teardownDpLocked(&st, false, false, false));
+        CHECK(st.pixelClkOn && st.pixelClkOffPending && st.phyPowered && st.linkClkOn && st.dirty);
+        const auto writes = p0Writes;
+        CHECK(!phyAuxInit(&st, false, false));
+        CHECK(!dispccEnablePixelClk(&st, 74250, 270000));
+        CHECK(disables == tries + 2 && reparents == updates + (stalledBranch ? 0 : 2));
+        CHECK(p0Writes == writes && powerOffs == off && pllResets == resets);
+        offFails = reparentFails = false;
+        CHECK(phyAuxInit(&st, false, false));
+        CHECK(!st.pixelClkOn && !st.pixelClkOffPending && !st.phyPowered && !st.linkClkOn);
+        CHECK(disables == tries + 3 && powerOffs == off + 1 && pllResets == resets + 1 && p0Writes == writes);
+
+        // Even the first failed enable can own a branch with no previous "on" state.
+        st.phyPowered = branchFails = offFails = true;
+        CHECK(!dispccEnablePixelClk(&st, 74250, 270000));
+        CHECK(!st.pixelClkOn && st.pixelClkOffPending && !dpQuiesceLinkLocked(&st, true) && st.phyPowered);
+        branchFails = offFails = false;
+        CHECK(dpQuiesceLinkLocked(&st, true) && !st.pixelClkOffPending && !st.phyPowered);
+    }
+}
+
+// Run the production worker up to its next poll, without starting a permanent thread.
+static void workerPass() {
+    struct Poll {};
+    asleep = [] { throw Poll{}; };
+    try { dpWorker(gDp, 0); } catch (const Poll &) {}
+    asleep = nullptr;
+    CHECK(!gDp->lock->depth);
+}
+
+static void hotplugRecovery() {
+    IOLock lock{};
+    ShengDpState st{};
+    st.lock = &lock; gDp = &st;
+    st.dpLevel = 3; st.dispCc.va = kCc; st.mdss.va = kMdss; st.dpMmio.va = kDp;
+    st.alt.svid = SHENG_DP_SVID; st.alt.mux_ctrl = SHENG_DP_MUX_USB3_DP; st.alt.hpd_state = 1;
+    st.snap.alt_valid = st.snap.dpcd_ok = st.snap.edid.valid = st.snap.edid.mode_count = 1;
+    st.snap.dpcd.max_lanes = st.snap.link_lanes = 2;
+    st.snap.dpcd.max_link_rate_khz = 270000;
+    st.snap.edid.modes[0] = timingOf(1920, 1080, 148500);
+    struct Display {
+        unsigned plugs = 0, unplugs = 0;
+        bool fail = true;
+        uint64_t generation = 0;
+    } display;
+    const auto cb = [](bool on, void *ctx, uint64_t generation) {
+        auto &d = *static_cast<Display *>(ctx);
+        CHECK(sheng_dp_hotplug_current(ctx, generation) && generation > d.generation);
+        d.generation = generation;
+        if (on) {
+            ++d.plugs;
+            updateFails = d.fail; // Fail the frontend activation, after discovery programmed the stream.
+            CHECK(sheng_dp_dpu_start(&gDp->snap.edid.modes[0], 0, 0, true) == !d.fail);
+            updateFails = false;
+        } else {
+            ++d.unplugs;
+            CHECK(!gDp->linkReady && sheng_dp_dpu_stop());
+        }
+    };
+    sheng_dp_set_hotplug_cb(cb, &display);
+    st.dirty = true;
+    workerPass();
+    CHECK(display.plugs == 1 && st.dirty && !st.linkReady && !st.hotplugReported && !st.dpuActive);
+    CHECK(!sheng_dp_hotplug_current(&display, display.generation));
+    display.fail = false;
+    workerPass();
+    CHECK(display.plugs == 2 && !display.unplugs && st.dpuActive && st.linkReady && st.hotplugReported);
+    CHECK(!st.startRetries && !st.dirty);
+
+    // Registration in the gap between disconnect and teardown cannot replay the trained snapshot.
+    notifyHotplugUnlocked(&st, false);
+    CHECK(st.snap.trained && !st.linkReady && display.unplugs == 1);
+    sheng_dp_set_hotplug_cb(cb, &display);
+    CHECK(display.plugs == 2 && !st.hotplugReported && !st.dpuActive);
+    st.dirty = true;
+    workerPass();
+    CHECK(display.plugs == 3 && st.dpuActive && st.linkReady);
+
+    const auto before = discoveries;
+    const auto trained = trains.size();
+    const auto generation = st.hotplugGeneration;
+    CHECK(!sheng_dp_control(1, 5));
+    workerPass();
+    CHECK(st.dpuActive && timing && st.hotplugGeneration == generation && trains.size() == trained);
+    CHECK(!sheng_dp_control(1, 5) && !sheng_dp_control(1, 1));
+    workerPass();
+    CHECK(discoveries == before + 1 && display.unplugs == 2 && display.plugs == 4 && st.dpuActive);
+    CHECK(!sheng_dp_control(1, 5));
+    st.dirty = true;
+    st.alt.orientation = SHENG_DP_ORI_REVERSE;
+    workerPass();
+    CHECK(discoveries == before + 2 && st.appliedReverse && display.unplugs == 3 && display.plugs == 5);
+
+    display.fail = true;
+    CHECK(!sheng_dp_control(1, 1));
+    for (unsigned i = 0; i < 8; ++i) workerPass();
+    CHECK(display.plugs == 9 && !st.dirty && !st.hotplugReported && !st.linkReady && !st.dpuActive);
+    display.fail = false;
+    CHECK(!sheng_dp_control(1, 1));
+    workerPass();
+    CHECK(display.plugs == 10 && st.dpuActive && !st.startRetries);
+    // A real TPG transition must still detach and then reconnect CTL_1.
+    CHECK(!sheng_dp_control(1, 4));
+    workerPass();
+    CHECK(st.snap.tpg_enabled && !st.dpuActive && !st.linkReady);
+    CHECK(!sheng_dp_control(1, 5));
+    workerPass();
+    CHECK(!st.snap.tpg_enabled && st.dpuActive && st.linkReady && display.plugs == 11);
+    st.alt.mux_ctrl = SHENG_DP_MUX_USB3_ONLY;
+    st.dirty = true;
+    workerPass();
+    CHECK(!st.linkReady && !st.dpuActive && !reserved);
 }
 
 int main() {
@@ -335,6 +496,7 @@ int main() {
         releaseOk = true;
         // Failure after handoff must stop CTL_1 and request rediscovery.
         mainlinkReady = false;
+        st.startRetries = 0;
         st.dirty = false;
         CHECK(!sheng_dp_dpu_start(&dual, 0, 0, true));
         CHECK(releaseCalls == calls + 2 && !st.dpuActiveFlag && !st.dpuActive && !timing);
@@ -398,6 +560,8 @@ int main() {
         CHECK(retimer[0] == (mux == SHENG_DP_MUX_USB3_DP ? SHENG_PS5169_USB : SHENG_PS5169_SAFE));
     }
     modeChanges();
+    clockShutdown();
+    hotplugRecovery();
     hotplugDrain(true);
     hotplugDrain(false);
     std::printf("PASS sheng dp pipe: %u checks\n", checks.load());
