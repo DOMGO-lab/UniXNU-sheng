@@ -170,6 +170,7 @@ constexpr uint32_t kCtlFlushLm0          = 1u << 6;
 constexpr uint32_t kCtlFlushLm1          = 1u << 7;
 constexpr uint32_t kCtlFlushCtl          = 1u << 17;
 constexpr uint32_t kCtlBorderEn          = 1u << 24;
+constexpr uint32_t kDma45PipeMask        = (1u << 8) | (1u << 9);
 
 constexpr uint64_t kStopFlushTimeoutNs   = 50ull * 1000000ull;
 
@@ -292,14 +293,6 @@ struct KernelMmio {
 };
 
 KernelMmio gKernelMmio;
-IOLock *gDpu9HwLock = nullptr;
-
-inline void hwLock() {
-    if (gDpu9HwLock) IOLockLock(gDpu9HwLock);
-}
-inline void hwUnlock() {
-    if (gDpu9HwLock) IOLockUnlock(gDpu9HwLock);
-}
 
 uint32_t kRdMdss(void *c, uint32_t off) { return static_cast<KernelMmio *>(c)->mdss.rd32(off); }
 void     kWrMdss(void *c, uint32_t off, uint32_t v) { static_cast<KernelMmio *>(c)->mdss.wr32(off, v); }
@@ -340,10 +333,11 @@ uint32_t kFdtHbb(void *) {
     }
     return 0u;
 }
-#else
-inline void hwLock() {}
-inline void hwUnlock() {}
 #endif
+
+IOLock *gDpu9HwLock = nullptr;
+inline void hwLock() { IOLockLock(gDpu9HwLock); }
+inline void hwUnlock() { IOLockUnlock(gDpu9HwLock); }
 
 struct Vig0QosSnapshot {
     uint32_t fetchCfg;
@@ -424,10 +418,6 @@ struct ScanoutBusyTracker {
             if (j == n) return true;
         }
         return false;
-    }
-
-    bool hasArmed() const {
-        return __atomic_load_n(&armedCount, __ATOMIC_ACQUIRE) != 0u;
     }
 
     bool isEmpty() const {
@@ -571,6 +561,8 @@ struct Dpu9State {
     native_dpu::FetchLayout lastLayout{};
     sm8550_dpu9::rm::Plan lastPlan{};
     uint32_t pendingFlushMask = 0u;
+    // A submission can observe an earlier latch before the consumer polls it.
+    uint32_t pendingLatchAcks = 0u;
     static constexpr unsigned kNoPresent = native_dpu::kMaxLayers + 1u;
     unsigned pendingLayers = kNoPresent;
     uint32_t usedPipeMask = 0u;
@@ -617,17 +609,34 @@ inline uint32_t allLmFlushMask(const Dpu9State &st) {
     return st.topo.mixers >= 2u ? (kCtlFlushLm0 | kCtlFlushLm1) : kCtlFlushLm0;
 }
 
+static uint32_t dma45DetachMask(const Dpu9State &st) {
+    return sm8550_dpu9::rm::ctlFlushBit(8u) | sm8550_dpu9::rm::ctlFlushBit(9u) |
+           kCtlFlushCtl | allLmFlushMask(st);
+}
+
 static bool flushLatched(const Dpu9State &st) {
-    if (!st.pendingFlushMask || !st.io.rdMdp) return true;
+    const uint32_t mask = st.pendingFlushMask | (st.dma45DetachPending ? dma45DetachMask(st) : 0u);
+    if (!mask) return true;
+    if (!st.io.rdMdp) return false;
     const uint32_t pending = st.io.rdMdp(st.io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush);
-    return (pending & st.pendingFlushMask) == 0u;
+    return (pending & mask) == 0u;
+}
+
+// Routing alone neither arms a new frame nor retires the current scanout.
+static void completeDma45DetachLocked(Dpu9State &st) {
+    if (!st.dma45DetachPending) return;
+    st.dma45DetachPending = false;
+    st.usedPipeMask &= ~kDma45PipeMask;
+    st.usedMrMask &= ~kDma45PipeMask;
+    ++st.dma45Releases;
 }
 
 static void retireClearedSlotsLocked(Dpu9State &st, bool &wakeOut) {
     if (st.busy.clearAll()) wakeOut = true;
     st.blankPendingClear = false;
     st.stopPendingClear = false;
-    st.dma45DetachPending = false;
+    completeDma45DetachLocked(st);
+    st.usedPipeMask = st.usedMrMask = 0u;
     st.pendingFlushMask = 0u;
     st.pendingLayers = Dpu9State::kNoPresent;
 }
@@ -637,18 +646,12 @@ static void completeLatchedCommitLocked(Dpu9State &st, bool &wakeOut) {
         retireClearedSlotsLocked(st, wakeOut);
         return;
     }
-    const bool hadPending = (st.pendingFlushMask != 0u);
+    completeDma45DetachLocked(st);
     st.pendingFlushMask = 0u;
-    if (st.dma45DetachPending) {
-        st.dma45DetachPending = false;
-        st.usedPipeMask &= ~((1u << 8) | (1u << 9));
-        ++st.dma45Releases;
-    }
-    if (hadPending) {
-        if (st.pendingLayers != Dpu9State::kNoPresent) {
-            __atomic_fetch_add(&native_dpu9_layer_stats[1][st.pendingLayers], 1u, __ATOMIC_RELAXED);
-            st.pendingLayers = Dpu9State::kNoPresent;
-        }
+    if (st.pendingLayers != Dpu9State::kNoPresent) {
+        st.usedPipeMask &= st.lastPlan.pipeMask;
+        __atomic_fetch_add(&native_dpu9_layer_stats[1][st.pendingLayers], 1u, __ATOMIC_RELAXED);
+        st.pendingLayers = Dpu9State::kNoPresent;
         if (st.busy.promoteArmedToShown()) wakeOut = true;
     }
 }
@@ -1270,8 +1273,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     st->ubwcPipeMask = 0u;
     st->cscPipeMask = 0u;
     st->cpPipeMask = 0u;
-    st->usedPipeMask = 0x3u | (st->dma45DetachPending ? ((1u << 8) | (1u << 9)) : 0u);   // UEFI boot scans on VIG0 + VIG1
-    st->usedMrMask = 0u;
+    st->usedPipeMask |= 0x3u; // UEFI boot scans on VIG0 + VIG1. Preserve unconfirmed routes across restart.
     st->initedPipeMask = 0x3u; // VIG0 + VIG1 are pre-initialized by UEFI
     st->lmBlendInited = false;
     st->hasAppliedBg = false;
@@ -1361,7 +1363,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     st->refreshHz = (hz == 60u || hz == 90u || hz == 120u || hz == 144u) ? hz : kShengDefaultHz;
     st->started = true;
     st->hasLayout = false;
-    if (st->stopPendingClear || st->pendingFlushMask != 0u || st->blankPendingClear) {
+    if (st->stopPendingClear || st->pendingFlushMask || st->blankPendingClear || st->dma45DetachPending) {
         if (st->io.rdMdp && flushLatched(*st)) {
             completeLatchedCommitLocked(*st, wake);
         }
@@ -1384,17 +1386,21 @@ static void dpu9Stop(void *ctx) {
     ++st->stopWaiters;
     const bool wasStarted = st->started;
     st->started = false;
+    st->pendingLatchAcks = 0u; // Cancel the retiring activation's presentation acknowledgments.
 
-    bool stoppedReading = (st->busy.isEmpty() && st->pendingFlushMask == 0u &&
-                           !st->blankPendingClear && !st->stopPendingClear);
+    // Linear desktop, cursor and video fetches need no GPU writer exclusion.
+    // Only detached routing with no outstanding flush proves the hardware is idle.
+    bool stoppedReading = !st->usedPipeMask && !st->usedMrMask && !st->hasLayout &&
+                          !st->pendingFlushMask && !st->dma45DetachPending &&
+                          (!wasStarted || st->blanked) && !st->blankPendingClear && !st->stopPendingClear;
     bool epochOk = true;
-    if (!stoppedReading && (wasStarted || st->stopPendingClear) && st->io.wrMdp && st->io.rdMdp) {
+    if (!stoppedReading && st->io.wrMdp && st->io.rdMdp) {
         const uint64_t startAbs = st->io.nowAbs ? st->io.nowAbs(st->io.cookie) : 0u;
         const uint64_t budgetAbs = stopBudgetAbs(*st, kStopFlushTimeoutNs);
         // Phase 1: if an earlier present is still unlatched, wait within the unified 50 ms
         // monotonic deadline (outside hwLock during sleeps) so its SSPP flush bits can latch
         // before detaching mixers.
-        if (st->pendingFlushMask != 0u && !st->blankPendingClear && !st->stopPendingClear) {
+        if ((st->pendingFlushMask || st->dma45DetachPending) && !st->blankPendingClear && !st->stopPendingClear) {
             bool latched = false;
             epochOk = waitForFlushLatchedUnlocked(*st, myEpoch, startAbs, budgetAbs, latched);
             if (epochOk && latched) {
@@ -1404,14 +1410,12 @@ static void dpu9Stop(void *ctx) {
         // Phase 2: detach mixers; programCtl0Mixers ORs CTL | LM0 | LM1 into pendingFlushMask so any
         // residual unlatched SSPP bits remain tracked until hardware clears them all.
         if (epochOk) {
-            if (!st->blanked) {
+            if (!st->blanked || (!st->blankPendingClear && (st->usedPipeMask || st->usedMrMask || st->hasLayout))) {
                 const sm8550_dpu9::rm::Plan empty{};
                 uint32_t extraFlush = 0u;
                 cleanupRemovedPipes(*st, 0u, 0u, dpUsesDma45(), extraFlush);
                 programCtl0Mixers(*st, empty, true, 0u, extraFlush);
                 st->lastPlan = empty;
-                st->usedPipeMask = 0u;
-                st->usedMrMask = 0u;
                 st->hasLayout = false;
                 st->blanked = true;
                 st->blankPendingClear = true;
@@ -1439,8 +1443,6 @@ static void dpu9Stop(void *ctx) {
         st->cpPipeMask = 0u;
         st->initedPipeMask = 0u;
         if (stoppedReading) {
-            st->usedPipeMask = 0u;
-            st->usedMrMask = 0u;
             retireClearedSlotsLocked(*st, wake);
         } else {
             st->stopPendingClear = true;
@@ -1482,7 +1484,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     // Never overwrite an unlatched staged or blank flush: if hardware has already latched it,
     // promote/retire it first; if CTL_FLUSH is still pending, refuse the new commit so the
     // previously staged buffer stays protected until hardware latches.
-    if (st->pendingFlushMask != 0u) {
+    if (st->pendingFlushMask || st->dma45DetachPending) {
         if (!flushLatched(*st)) {
             hwUnlock();
             return false;
@@ -1580,7 +1582,8 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
         st->lastPlan = plan;
         st->lastLayout = fl;
         st->hasLayout = (plan.count != 0u);
-        st->usedPipeMask = plan.pipeMask;
+        // A pipe removed by this present still belongs to CTL_0 until routing latches.
+        st->usedPipeMask = plan.pipeMask | (st->usedPipeMask & kDma45PipeMask);
         st->usedMrMask = plan.mrPipeMask;
         ++st->fullPrograms;
     }
@@ -1589,6 +1592,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     st->blanked = false;
     ++st->presents;
     st->pendingLayers = activeLayers;
+    ++st->pendingLatchAcks;
     __atomic_fetch_add(&native_dpu9_layer_stats[0][activeLayers], 1u, __ATOMIC_RELAXED);
     if (outLatchHint && st->io.nowAbs) *outLatchHint = st->io.nowAbs(st->io.cookie);
     syncUbwcDiag();
@@ -1611,6 +1615,7 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
     if (blankOn) {
         // Idempotent repeat blank: confirm latch if already blanked without dropping protection early.
         if (st->blanked) {
+            if (!st->pendingLatchAcks) ++st->pendingLatchAcks;
             if ((st->blankPendingClear || st->stopPendingClear) && flushLatched(*st)) {
                 retireClearedSlotsLocked(*st, wake);
             }
@@ -1620,7 +1625,7 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
             return true;
         }
         // Never overwrite an unlatched prior present's SSPP flush mask.
-        if (st->pendingFlushMask != 0u) {
+        if (st->pendingFlushMask || st->dma45DetachPending) {
             if (!flushLatched(*st)) {
                 hwUnlock();
                 return false;
@@ -1633,11 +1638,10 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
         cleanupRemovedPipes(*st, 0u, 0u, dpUsesDma45(), extraFlush);
         programCtl0Mixers(*st, empty, true, 0u, extraFlush);
         st->lastPlan = empty;
-        st->usedPipeMask = 0u;
-        st->usedMrMask = 0u;
         st->hasLayout = false;
         st->blanked = true;
         st->blankPendingClear = true;
+        ++st->pendingLatchAcks;
         // Only clear scanout protection after CTL_FLUSH confirms hardware has detached mixers.
         if (flushLatched(*st)) {
             retireClearedSlotsLocked(*st, wake);
@@ -1658,7 +1662,8 @@ static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
     bool wake = false;
     hwLock();
     if (!st->started && !st->stopPendingClear) { hwUnlock(); return false; }
-    if (!st->pendingFlushMask && !st->blankPendingClear && !st->stopPendingClear && !st->busy.hasArmed()) {
+    const bool acknowledge = st->pendingLatchAcks || st->stopPendingClear;
+    if (!acknowledge && !st->pendingFlushMask && !st->dma45DetachPending) {
         hwUnlock();
         return false;
     }
@@ -1667,8 +1672,11 @@ static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
         return false;
     }
     completeLatchedCommitLocked(*st, wake);
-    ++st->latches;
-    if (outConfirmAbs && st->io.nowAbs) *outConfirmAbs = st->io.nowAbs(st->io.cookie);
+    if (acknowledge) {
+        if (st->pendingLatchAcks) --st->pendingLatchAcks;
+        ++st->latches;
+        if (outConfirmAbs && st->io.nowAbs) *outConfirmAbs = st->io.nowAbs(st->io.cookie);
+    }
     syncUbwcDiag();
 #ifndef SHENG_DPU9_HOST_TEST
     if (!st->started && !st->stopPendingClear && st->stopWaiters == 0u && st->io.cookie == &gKernelMmio) {
@@ -1678,7 +1686,7 @@ static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
 #endif
     hwUnlock();
     if (wake) notifyGpuScanoutReleased();
-    return true;
+    return acknowledge;
 }
 
 static uint32_t dpu9FrameCounter(void *ctx) {
@@ -1835,7 +1843,6 @@ struct UbwcRegistryEntry {
 UbwcRegistryEntry gUbwcEntries[kUbwcMaxEntries];
 uint64_t gScanoutSlotPa[kScanoutMaxSlots];
 uint32_t gUbwcEntryCount = 0u;
-#ifndef SHENG_DPU9_HOST_TEST
 IOLock *gUbwcLock = nullptr;
 
 void ubwcLock() {
@@ -1846,10 +1853,6 @@ void ubwcUnlock() {
     if (!gUbwcLock) return;
     IOLockUnlock(gUbwcLock);
 }
-#else
-void ubwcLock() {}
-void ubwcUnlock() {}
-#endif
 
 bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
                     uint32_t pixelOffset, uint32_t pixelPitch, uint32_t flagPitch) {
@@ -1954,27 +1957,25 @@ void syncUbwcDiag(void) {
 // Called by ShengDp.cpp before external DP takes over DMA4/DMA5 on CTL_1.
 // Synchronously detaches DMA4/DMA5 from CTL_0 (LM0/LM1) and waits for CTL_FLUSH clear
 // (dropping hwLock across sleeps).
-void sheng_dpu9_release_dma45(void) {
+bool sheng_dpu9_release_dma45(void) {
+    if (!gDpu9HwLock) return false;
     hwLock();
-    if (!gDpu9.started) { hwUnlock(); return; }
-    constexpr uint32_t kDma45PipeMask = (1u << 8) | (1u << 9);
+    if (!gDpu9.started || !gDpu9.io.rdMdp || !gDpu9.io.wrMdp) { hwUnlock(); return false; }
     const bool hadDma45 = (gDpu9.usedPipeMask & kDma45PipeMask) != 0u;
     gDpu9.hasLayout = false;
     gDpu9.initedPipeMask &= ~kDma45PipeMask;
-    if (!hadDma45) {
+    if (!hadDma45 && !gDpu9.dma45DetachPending) {
         gDpu9.usedMrMask &= ~kDma45PipeMask;
         gDpu9.ubwcPipeMask &= ~kDma45PipeMask;
         gDpu9.cpPipeMask &= ~kDma45PipeMask;
         hwUnlock();
-        return;
+        return true;
     }
 
     const uint64_t myEpoch = gDpu9.lifecycleEpoch;
     ++gDpu9.stopWaiters;
     const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
-    const uint32_t dma45Flush = sm8550_dpu9::rm::ctlFlushBit(8u) | sm8550_dpu9::rm::ctlFlushBit(9u);
-    // The hotplug handoff changes this frame's routing before confirmation.
-    gDpu9.pendingLayers = Dpu9State::kNoPresent;
+    const uint32_t mask = dma45DetachMask(gDpu9);
     if (!gDpu9.dma45DetachPending) {
         for (unsigned s = 0; s < gDpu9.topo.mixers && s < 2u; ++s) {
             gDpu9.io.wrMdp(gDpu9.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt4 + s * 4u, 0u);
@@ -1988,7 +1989,6 @@ void sheng_dpu9_release_dma45(void) {
             const uint32_t base = sm8550_dpu9::ssppBase(pi);
             if (gDpu9.usedMrMask & bit) {
                 gDpu9.io.wrMdp(gDpu9.io.cookie, base + kSsppMultirectOp, 0u);
-                gDpu9.usedMrMask &= ~bit;
             }
             if (gDpu9.cpPipeMask & bit) {
                 gDpu9.io.wrMdp(gDpu9.io.cookie, base + sm8550_dpu9::kSsppFp16Rec0Offset, 0u);
@@ -1999,42 +1999,30 @@ void sheng_dpu9_release_dma45(void) {
             }
         }
 
-        const uint32_t mask = dma45Flush | kCtlFlushCtl | allLmFlushMask(gDpu9);
         gDpu9.io.barrier(gDpu9.io.cookie);
         gDpu9.io.wrMdp(gDpu9.io.cookie, ctl + sm8550_dpu9::kCtlFlush, mask);
         gDpu9.io.barrier(gDpu9.io.cookie);
-        gDpu9.pendingFlushMask |= mask;
         gDpu9.dma45DetachPending = true;
     }
 
-    bool dma45Cleared = false;
-    bool epochOk = true;
-    for (unsigned t = 0; t < 35u; ++t) {
-        if ((gDpu9.io.rdMdp(gDpu9.io.cookie, ctl + sm8550_dpu9::kCtlFlush) & dma45Flush) == 0u) {
-            dma45Cleared = true;
+    bool released = false;
+    for (unsigned t = 0; gDpu9.lifecycleEpoch == myEpoch && gDpu9.started; ++t) {
+        if (!gDpu9.dma45DetachPending) {
+            // A concurrent poll may have completed the same detach.
+            released = !(gDpu9.usedPipeMask & kDma45PipeMask);
             break;
         }
+        if (!(gDpu9.io.rdMdp(gDpu9.io.cookie, ctl + sm8550_dpu9::kCtlFlush) & mask)) {
+            completeDma45DetachLocked(gDpu9);
+            released = true;
+            break;
+        }
+        if (t == 35u) break;
 #ifdef SHENG_DPU9_HOST_TEST
         if (!gDpu9.io.sleepMs) break;
 #endif
         const WaitSnap snap{gDpu9.io.cookie, gDpu9.io.nowAbs, gDpu9.io.sleepMs};
         sleepOutsideHwLock(snap);
-        if (gDpu9.lifecycleEpoch != myEpoch || !gDpu9.started) {
-            epochOk = false;
-            break;
-        }
-        if (!gDpu9.dma45DetachPending) {
-            // Completed concurrently by pollLatched() while sleeping.
-            dma45Cleared = false;
-            epochOk = false;
-            break;
-        }
-    }
-    if (epochOk && dma45Cleared) {
-        gDpu9.usedPipeMask &= ~kDma45PipeMask;
-        gDpu9.pendingFlushMask &= ~dma45Flush;
-        gDpu9.dma45DetachPending = false;
-        ++gDpu9.dma45Releases;
     }
 
     if (gDpu9.stopWaiters) --gDpu9.stopWaiters;
@@ -2045,6 +2033,7 @@ void sheng_dpu9_release_dma45(void) {
     }
 #endif
     hwUnlock();
+    return released;
 }
 
 bool native_dpu_ubwc_ready(void) {
@@ -2242,22 +2231,34 @@ void sheng_dpu9_backend_probe(void) {
     if (PE_parse_boot_argn("dpu9", &enabled, sizeof(enabled)) && enabled == 0u) return;
     unsigned scanout = 0u;
     if (!PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout)) || scanout < 2u) return;
-    if (!gUbwcLock) gUbwcLock = IOLockAlloc();
-    if (!gDpu9HwLock) gDpu9HwLock = IOLockAlloc();
-    unsigned ubwcMode = 0u;
-    if (PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof(ubwcMode)) && ubwcMode <= 2u) {
-        __atomic_store_n(&native_dpu9_ubwc_mode, int32_t(ubwcMode), __ATOMIC_RELEASE);
-    }
+#endif
     if (!native_dpu_register_backend) {
         native_dpu9_stats[0] = -1;
         return;
     }
+    // The board probe runs once. Publish neither lock on partial allocation.
+    if (!gDpu9HwLock) {
+        IOLock *registry = IOLockAlloc();
+        IOLock *hardware = registry ? IOLockAlloc() : nullptr;
+        if (!hardware) {
+            if (registry) IOLockFree(registry);
+            native_dpu9_stats[0] = -1;
+            return;
+        }
+        gUbwcLock = registry;
+        gDpu9HwLock = hardware;
+    }
+#ifndef SHENG_DPU9_HOST_TEST
+    unsigned ubwcMode = 0u;
+    if (PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof(ubwcMode)) && ubwcMode <= 2u) {
+        __atomic_store_n(&native_dpu9_ubwc_mode, int32_t(ubwcMode), __ATOMIC_RELEASE);
+    }
+#endif
     const int rc = native_dpu_register_backend(&gShengDpu9Ops);
     native_dpu9_stats[0] = (rc == 0) ? 1 : -2;
-#endif
 }
 
 const NativeDpuBackendOps *sheng_dpu9_backend_ops(void) {
-    return &gShengDpu9Ops;
+    return gDpu9HwLock && gUbwcLock ? &gShengDpu9Ops : nullptr;
 }
 }

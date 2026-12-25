@@ -422,16 +422,13 @@ void dsiSwReset(StandbyState *st, unsigned i) {
 }
 
 bool gateDispCcClocks(StandbyState *st) {
-    if (isScanoutActive(st) || !isPanelQuiesced(st)) return false;
-    __atomic_store_n(&gMmioReady, 0u, __ATOMIC_RELEASE);
-    // Mark clocksGated under vblankLock BEFORE disabling DISP_CC branch clocks so concurrent
-    // sheng_dpu_vblank_arm()/sheng_ext_vblank_enable()/mdssVblankIrq() never touch unclocked MDP_INTR_EN.
-    if (st->vblankLock) {
+    if (isScanoutActive(st) || !isPanelQuiesced(st) || !st->vblankLock) return false;
+    // Drain any IRQ register accesses before disabling the first branch clock.
+    {
         const IOInterruptState is = IOSimpleLockLockDisableInterrupt(st->vblankLock);
+        __atomic_store_n(&gMmioReady, 0u, __ATOMIC_RELEASE);
         setClocksGated(st, true);
         IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);
-    } else {
-        setClocksGated(st, true);
     }
     const uintptr_t cc = st->dispCc.va;
     unsigned gatedCount = 0;
@@ -521,78 +518,69 @@ void countIntUnderruns(StandbyState *st, uint32_t mdpSt) {
     if (which & 2u) __atomic_fetch_add(&st->intUnderruns[1], 1u, __ATOMIC_RELAXED);
 }
 
-void mdssVblankIrq(void *ctx) {
-    StandbyState *st = static_cast<StandbyState *>(ctx);
-    if (!st || !st->mdss.va || !st->mdp.va || isClocksGated(st) ||
-        __atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) {
-        return;
-    }
+struct VblankDelivery {
+    void (*panel)(void *);
+    void *panelCtx;
+    void (*external)(uint64_t, uint64_t, void *);
+    void *externalCtx;
+    uint64_t absolute;
+    uint64_t continuous;
+};
+
+void captureVblankLocked(StandbyState *st, VblankDelivery &delivery) {
+    if (!st->mdss.va || !st->mdp.va || isClocksGated(st) || !sheng_display_standby_mmio_ready() ||
+        __atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) return;
     const bool intSusp = __atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) != 0u;
     const bool extOn = __atomic_load_n(&st->extVblankWanted, __ATOMIC_ACQUIRE) != 0u;
     if (intSusp && !extOn) return;
 
     const uint32_t mdssSt = rd32(st->mdss.va, SHENG_DISP_MDSS_HW_INTR_STATUS);
-    if ((mdssSt & SHENG_DISP_MDSS_INTR_MDP) == 0u) {
-        if (__atomic_fetch_add(&st->vblankSpurious, 1u, __ATOMIC_RELAXED) > 50000u) {
-            __atomic_store_n(&st->vblankFaulted, 1u, __ATOMIC_RELEASE);
-            const uint32_t maskBits = SHENG_DISP_MDP_IRQ_INTF1_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN;
-            if (st->vblankLock) {
-                const IOInterruptState is = IOSimpleLockLockDisableInterrupt(st->vblankLock);
-                mdpIntrMaskClearLocked(st, maskBits);
-                IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);
-            } else {
-                mdpIntrMaskClearLocked(st, maskBits);
-            }
-        }
-        return;
-    }
-    const uint32_t mdpSt = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_STATUS);
+    const uint32_t mdpSt = (mdssSt & SHENG_DISP_MDSS_INTR_MDP) ? rd32(st->mdp.va, SHENG_DISP_MDP_INTR_STATUS) : 0u;
     bool handled = false;
     if (!intSusp && (mdpSt & SHENG_DISP_MDP_IRQ_INTF1_VSYNC) != 0u) {
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
         countIntUnderruns(st, mdpSt);
         __atomic_store_n(&st->lastVblankAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_fetch_add(&st->vblankIrqs, 1ull, __ATOMIC_RELAXED);
-        void (*cb)(void *) = __atomic_load_n(&st->vblankCb, __ATOMIC_ACQUIRE);
-        void *cbCtx = __atomic_load_n(&st->vblankCtx, __ATOMIC_ACQUIRE);
-        if (cb) cb(cbCtx);
+        delivery.panel = st->vblankCb;
+        delivery.panelCtx = st->vblankCtx;
         handled = true;
     }
     if ((mdpSt & SHENG_DISP_MDP_IRQ_INTF0_VSYNC) != 0u) {
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF0_VSYNC);
-        const uint64_t tAbs = mach_absolute_time();
-        const uint64_t tCont = mach_continuous_time();
-        __atomic_store_n(&st->lastExtVblankAbs, tAbs, __ATOMIC_RELEASE);
+        delivery.absolute = mach_absolute_time();
+        delivery.continuous = mach_continuous_time();
+        __atomic_store_n(&st->lastExtVblankAbs, delivery.absolute, __ATOMIC_RELEASE);
         __atomic_fetch_add(&st->extVblankCount, 1u, __ATOMIC_RELAXED);
-        void (*ecb)(uint64_t, uint64_t, void *) = __atomic_load_n(&st->extVblankCb, __ATOMIC_ACQUIRE);
-        void *eCtx = __atomic_load_n(&st->extVblankCtx, __ATOMIC_ACQUIRE);
-        if (ecb) ecb(tAbs, tCont, eCtx);
+        delivery.external = st->extVblankCb;
+        delivery.externalCtx = st->extVblankCtx;
         handled = true;
     }
     if ((mdpSt & SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN) != 0u) {
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN);
         if (__atomic_fetch_add(&st->extUnderrunCount, 1u, __ATOMIC_RELAXED) >= 64u) {
-            if (st->vblankLock) {
-                const IOInterruptState is = IOSimpleLockLockDisableInterrupt(st->vblankLock);
-                mdpIntrMaskClearLocked(st, SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN);
-                IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);
-            } else {
-                mdpIntrMaskClearLocked(st, SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN);
-            }
+            mdpIntrMaskClearLocked(st, SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN);
         }
         handled = true;
     }
     if (!handled && __atomic_fetch_add(&st->vblankSpurious, 1u, __ATOMIC_RELAXED) > 50000u) {
         __atomic_store_n(&st->vblankFaulted, 1u, __ATOMIC_RELEASE);
-        const uint32_t maskBits = SHENG_DISP_MDP_IRQ_INTF1_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN;
-        if (st->vblankLock) {
-            const IOInterruptState is = IOSimpleLockLockDisableInterrupt(st->vblankLock);
-            mdpIntrMaskClearLocked(st, maskBits);
-            IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);
-        } else {
-            mdpIntrMaskClearLocked(st, maskBits);
-        }
+        mdpIntrMaskClearLocked(st, SHENG_DISP_MDP_IRQ_INTF1_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_VSYNC |
+                                  SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN);
     }
+}
+
+void mdssVblankIrq(void *ctx) {
+    auto *st = static_cast<StandbyState *>(ctx);
+    if (!st || !st->vblankLock) return;
+    VblankDelivery delivery{};
+    const IOInterruptState is = IOSimpleLockLockDisableInterrupt(st->vblankLock);
+    captureVblankLocked(st, delivery);
+    IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);
+
+    // Either callback may rearm interrupts or trigger clock gating.
+    if (delivery.panel) delivery.panel(delivery.panelCtx);
+    if (delivery.external) delivery.external(delivery.absolute, delivery.continuous, delivery.externalCtx);
 }
 
 void vblankApplyHwLocked(StandbyState *st, bool enable) {
@@ -1335,9 +1323,11 @@ extern "C" void sheng_display_standby_wake_async(void) {
 
 extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (!st || !st->vblankEnabled) return -1;
-    __atomic_store_n(&st->vblankCtx, ctx, __ATOMIC_RELEASE);
-    __atomic_store_n(&st->vblankCb, cb, __ATOMIC_RELEASE);
+    if (!st || !st->vblankEnabled || !st->vblankLock) return -1;
+    const IOInterruptState is = IOSimpleLockLockDisableInterrupt(st->vblankLock);
+    st->vblankCtx = ctx;
+    st->vblankCb = cb;
+    IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);
     return 0;
 }
 
@@ -1373,9 +1363,11 @@ extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {
 
 extern "C" void sheng_ext_vblank_register(void (*cb)(uint64_t, uint64_t, void *), void *ctx) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (!st || !st->extIrqReady) return;
-    __atomic_store_n(&st->extVblankCtx, ctx, __ATOMIC_RELEASE);
-    __atomic_store_n(&st->extVblankCb, cb, __ATOMIC_RELEASE);
+    if (!st || !st->extIrqReady || !st->vblankLock) return;
+    const IOInterruptState is = IOSimpleLockLockDisableInterrupt(st->vblankLock);
+    st->extVblankCtx = ctx;
+    st->extVblankCb = cb;
+    IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);
 }
 
 extern "C" void sheng_ext_vblank_enable(bool on) {

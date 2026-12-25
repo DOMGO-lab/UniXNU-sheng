@@ -440,6 +440,16 @@ next_action = ["Record frame timing, pixel format and presentation evidence for 
 
 [[area.evidence]]
 kind = "source"
+reference = "package/ShengExternalDisplay.cpp"
+result = "On macOS 27.3 the external display returns false from the const timing query at slot 470. Slot 471 cancels the timers, clears pending swap state and calls the family cleanup. DisplayPort aborts stream setup if CTL_0 still owns DMA4/5."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengDpu9Backend.cpp"
+result = "CTL_0 stop checks mixer routing and pending flushes even for linear and video fetches without GPU busy keys. DMA4/5 handoff waits for both pipes, CTL and the active mixers in the same activation. A routing change preserves other scanout keys. Each frame or blank retains its acknowledgment until polled. Registration requires both locks."
+
+[[area.evidence]]
+kind = "source"
 reference = "scripts/build-gop-legacy-display-27.py"
 result = "The added xHCI interrupter define affects only the generated USB header. The display objects and bindings are built as before."
 
@@ -804,6 +814,11 @@ findings = ["Without MiAuth, the WN8012 keyboard cover retries 0x24 eight times 
 completion = ["Keys, consumer keys and the touchpad reach iPadOS, with touchpad gestures from SmartCoverServiceFilter.", "Folding the cover behind the tablet or closing it releases input and shows the on-screen keyboard; attaching and detaching create and remove the device."]
 limits = ["The pointer hitches about once a second while moving; the cause is not known.", "The tablet accelerometer is not available, so only the hall sensors gate input, not the hinge angle.", "The mic mute LED is not synchronized, and the backlight is a fixed level.", "Raw pointer motion, buffer reuse, battery synchronization and communication recovery have host coverage; their effect on the reported macOS charging and idle failures is not yet measured on hardware.", "Controller suspend and resume are not implemented."]
 next_action = ["Measure diagonal pointer cadence, charging at boot and keyboard/touchpad response after extended idle with the recovery image.", "Implement controller suspend and resume."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+result = "The planar IOSurface capability belongs to the generated display header. The keyboard HID header and binding inputs are unchanged."
 
 [[area.evidence]]
 kind = "source"
@@ -1278,6 +1293,11 @@ next_action = ["Run a sustained transfer and an app installation.", "Test the re
 
 [[area.evidence]]
 kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+result = "The macOS display binding checks apply to IOMobileFramebufferLegacy. The USB host and device controller fixtures and binding tables are unchanged."
+
+[[area.evidence]]
+kind = "source"
 reference = "https://github.com/UniXNU/QcomDwc3/commit/61dec8a73bf578217fca406339cb4948a5466fa8"
 result = "Pinned drivers/QcomDwc3 to 61dec8a73bf578217fca406339cb4948a5466fa8: defers xHCI port/hub power management and U3 suspend handling to the hardware power tree in ArmDTPlatform (armdt_platform_pm_tree) while keeping Linux ucsi.c and ps5169.c alignment intact."
 
@@ -1734,6 +1754,11 @@ next_action = ["Measure PD/PPS and MiPPS input power, both charge pumps and batt
 
 [[area.evidence]]
 kind = "source"
+reference = "package/ShengDisplayStandby.cpp"
+result = "The shared MDSS interrupt checks readiness and acknowledges panel and external events under the clock gating lock. It delivers both callbacks after unlocking. Hardware sleep and wake testing remains pending for this change."
+
+[[area.evidence]]
+kind = "source"
 reference = "https://github.com/rponeawa/UniXNU-sheng/blob/4aac3f6d8eda279a9a24a135f4aa47ffcc13c10a/package/linux-log/charge.cpp"
 result = "Before loading ADSP, the charge reader resolves the active device tree's SDAM reboot-reason cell, writes bootloader value 2 to bits 7:1 at offset 0x48 with bit 0 preserved, and verifies readback. A failed check runs rebootbl. The image selects panic=5 and qcom_scm.download_mode=off."
 
@@ -1965,6 +1990,11 @@ findings = ["The selected --icon-path capture requests the chosen IconServices t
 completion = ["Kernel and prelink succeed, payload contains all declared inputs, and the boot image matches the bootloader format and size limit."]
 limits = ["Device logging confirms the reference/import repair passed corecrypto initialization and reached the native legacy-display constructor. The next failure exposed unrelocated absolute adapter branches. Hardware verifies the branch repair and vnode descriptor repair through OS/SystemCryptex mounting. The final collection still reports two unresolved data references and 24 trap references; later boot validation must be recorded separately.", "Image output depends on the selected ABI audits, firmware and volume policy inputs."]
 next_action = ["Attach artifact paths and exact source revisions to the next image build record."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/gen-board-abi.py"
+result = "The 26C5035r generator preserves the const declarations for slots 333 and 470 and verifies the original setProperties and queue cleanup targets against slots 100 and 471. Only a complete set of real IOSurface plane bindings enables planar support."
 
 [[area.evidence]]
 kind = "source"
@@ -2285,6 +2315,11 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/check-legacy-display-abi-host.py"
+result = "The host checks replay the display declaration maps from the reviewed fixtures, compile the external swap hooks with sanitizers and compare both arm64e display vtables when Xcode and GopFramebuffer are available. The DPU, DP and standby tests model partial flushes, failed ownership transfer and clock gating from an interrupt callback."
 
 [[area.evidence]]
 kind = "source"

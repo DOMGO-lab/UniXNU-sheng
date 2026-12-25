@@ -2,17 +2,35 @@
 // Host ASan/UBSan test for package/ShengDpu9Backend.cpp (ABI v2 multi-layer + mainline lifetime guards)
 // against GopFramebuffer NativeDpuBackend.h and UniXNU-sm8550-common Sm8550Dpu9*.h.
 #define SHENG_DPU9_HOST_TEST 1
+#include <cassert>
+struct IOLock { bool held; };
+static IOLock locks[2]{};
+static unsigned allocCalls, failAlloc, frees, registrations;
+static IOLock *IOLockAlloc() {
+    const unsigned index = allocCalls++;
+    assert(index < 2u);
+    return index == failAlloc ? nullptr : &locks[index];
+}
+static void IOLockFree(IOLock *lock) { assert(lock == &locks[0] && !lock->held); ++frees; }
+static void IOLockLock(IOLock *lock) { assert(lock && !lock->held); lock->held = true; }
+static void IOLockUnlock(IOLock *lock) { assert(lock && lock->held); lock->held = false; }
 #include "../ShengDpu9Backend.cpp"
 
 static bool gHostDpActive = false;
 extern "C" bool sheng_dp_dpu_is_active(void) { return gHostDpActive; }
 
-#include <cassert>
 #include <cstdio>
 #include <unordered_map>
 
+extern "C" int native_dpu_register_backend(const NativeDpuBackendOps *ops) {
+    assert(ops && gUbwcLock && gDpu9HwLock && ops == sheng_dpu9_backend_ops());
+    ++registrations;
+    return 0;
+}
+
 static unsigned gGpuWakes = 0u;
 extern "C" void native_adreno_scanout_released(void) {
+    assert(!gDpu9HwLock->held);
     assert((__atomic_load_n(&gDpu9.busy.seq, __ATOMIC_ACQUIRE) & 1u) == 0u);
     ++gGpuWakes;
 }
@@ -35,6 +53,7 @@ struct MockRegs {
     uint64_t nowNs = 1000000000ull;
     uint64_t sleepStepNs = 1000000ull;
     uint32_t sleepCalls = 0u;
+    void (*duringSleep)(MockRegs &) = nullptr;
     uint32_t hbb = 15u;
     uint32_t barriers = 0u;
     uint64_t expectBusyOnFlush = 0u;
@@ -103,15 +122,28 @@ uint64_t mNow(void *c) { return mNsToAbs(c, static_cast<MockRegs *>(c)->nowNs); 
 uint32_t mHbb(void *c) { return static_cast<MockRegs *>(c)->hbb; }
 void     mBar(void *c) { ++static_cast<MockRegs *>(c)->barriers; }
 void     mSleepMs(void *c, uint32_t ms) {
+    assert(!gDpu9HwLock->held);
     auto *m = static_cast<MockRegs *>(c);
     ++m->sleepCalls;
     m->nowNs += uint64_t(ms) * m->sleepStepNs;
+    if (m->duringSleep) m->duringSleep(*m);
     // Do NOT fire events in sleepMs; fireDueEvents runs on mRdMdp so post-sleep and final-poll reads are exercised.
 }
 
 } // namespace
 
 int main() {
+    for (failAlloc = 0; failAlloc < 2; ++failAlloc) {
+        allocCalls = 0;
+        sheng_dpu9_backend_probe();
+        assert(!registrations && native_dpu9_stats[0] == -1 && !sheng_dpu9_backend_ops());
+        assert(!gUbwcLock && !gDpu9HwLock && frees == failAlloc);
+        assert(!sheng_dpu9_release_dma45());
+    }
+    allocCalls = 0;
+    sheng_dpu9_backend_probe();
+    assert(registrations == 1 && native_dpu9_stats[0] == 1);
+    assert(!sheng_dpu9_release_dma45()); // no active epoch yet
     MockRegs mock;
     // Live bootloader MDSS_UBWC_DEC_HW_VERSION = UBWC 4.3 (0x40030001), FDT overrides HBB to 15.
     mock.mdss[kMdssUbwcDecHwVer] = 0x40030001u;
@@ -365,6 +397,7 @@ int main() {
     four[0].active = true; four[0].format = native_dpu::kFmtBgra8;
     four[0].stride = 1920u * 4u; four[0].iova = 0x10000000u;
     four[0].geom = {0, 0, 1920, 1080, 0, 0, 3048, 2032};
+    four[0].surface = layers[0].surface;
     four[1].active = true; four[1].format = native_dpu::kFmtBgra8;
     four[1].stride = 1920u * 4u; four[1].iova = 0x11000000u;
     four[1].geom = {0, 0, 1920, 1080, 0, 0, 3048, 2032};
@@ -423,22 +456,63 @@ int main() {
         assert(mock.mdp[ctl0 + sm8550_dpu9::kCtlLayerExt4] == 7u);
         assert(mock.mdp[ctl0 + sm8550_dpu9::kCtlLayerExt4 + 4u] == 7u);
 
-        // External DP claims DMA4/5 -> sheng_dpu9_release_dma45 detaches from CTL_0 cleanly.
-        gHostDpActive = true;
-        // Pending DMA4/5 flush that times out must remain tracked in pendingFlushMask.
-        sheng_dpu9_release_dma45();
-        const uint32_t dma45Bits = sm8550_dpu9::rm::ctlFlushBit(8u) | sm8550_dpu9::rm::ctlFlushBit(9u);
-        assert((gDpu9.pendingFlushMask & dma45Bits) == dma45Bits);
-        assert(gDpu9.dma45Releases == 0u);
-        // Once hardware clears CTL_FLUSH, DMA4/5 release completes cleanly.
+        // Finish the synthetic mixer write without inventing a presentation.
         mock.hwLatchClearAll();
-        sheng_dpu9_release_dma45();
+        assert(!ops->pollLatched(ops->context, nullptr));
+        assert(ops->scanoutBusy(ops->context, four[0].surface.first));
+        gHostDpActive = true;
+        const auto wakes = gGpuWakes;
+        const auto latches = gDpu9.latches;
+        assert(!sheng_dpu9_release_dma45());
+        const uint32_t dma45Bits = sm8550_dpu9::rm::ctlFlushBit(8u) | sm8550_dpu9::rm::ctlFlushBit(9u);
+        assert(mock.mdp[kCtlFlushOff] == (dma45Bits | kCtlNonSsppBits));
+        assert(gDpu9.dma45DetachPending && !gDpu9.pendingFlushMask);
+        assert(gDpu9.dma45Releases == 0u);
+        mock.hwLatchClear(dma45Bits | kCtlFlushLm0);
+        assert(!sheng_dpu9_release_dma45()); // CTL and LM1 still pending
+        mock.hwLatchClear(kCtlFlushCtl);
+        assert(!sheng_dpu9_release_dma45()); // LM1 alone still owns the route
+        assert(!ops->pollLatched(ops->context, nullptr));
+        assert(!ops->present(ops->context, layers, 1u, false, nullptr));
+        assert(!ops->blank(ops->context, true));
+        assert(gDpu9.usedPipeMask == mrPlan.pipeMask && gDpu9.dma45DetachPending);
+        mock.duringSleep = [](MockRegs &m) { ++gDpu9.lifecycleEpoch; m.hwLatchClearAll(); };
+        assert(!sheng_dpu9_release_dma45()); // cleared in another epoch
+        mock.duringSleep = nullptr;
+        assert(gDpu9.usedPipeMask == mrPlan.pipeMask && gDpu9.dma45DetachPending);
+        assert(sheng_dpu9_release_dma45());
+        assert(!ops->pollLatched(ops->context, nullptr));
+        assert(ops->scanoutBusy(ops->context, four[0].surface.first));
+        assert(gGpuWakes == wakes && gDpu9.latches == latches);
         assert(mock.mdp[ctl0 + sm8550_dpu9::kCtlLayerExt4] == 0u);
         assert(mock.mdp[ctl0 + sm8550_dpu9::kCtlLayerExt4 + 4u] == 0u);
-        assert((gDpu9.usedPipeMask & ((1u << 8) | (1u << 9))) == 0u);
-        assert((gDpu9.pendingFlushMask & dma45Bits) == 0u);
-        assert(gDpu9.dma45Releases == 1u);
-        gDpu9.pendingFlushMask = 0u;
+        assert(gDpu9.usedPipeMask == (1u << 4) && gDpu9.dma45Releases == 1u);
+
+        // A poll can finish a routing-only flush during the unlocked wait.
+        gDpu9.usedPipeMask |= kDma45PipeMask;
+        mock.duringSleep = [](MockRegs &m) {
+            m.hwLatchClearAll();
+            assert(!dpu9PollLatched(&gDpu9, nullptr));
+        };
+        assert(sheng_dpu9_release_dma45());
+        mock.duringSleep = nullptr;
+        assert(!gDpu9.dma45DetachPending && gDpu9.dma45Releases == 2u);
+        assert(gGpuWakes == wakes && gDpu9.latches == latches);
+        assert(ops->scanoutBusy(ops->context, four[0].surface.first));
+
+        // A real staged frame keeps its own confirmation, counters and keys.
+        assert(ops->present(ops->context, layers, 1u, false, &hint));
+        const auto one = native_dpu9_layer_stats[1][1];
+        gDpu9.usedPipeMask |= kDma45PipeMask;
+        assert(!sheng_dpu9_release_dma45());
+        mock.hwLatchClear(dma45Bits | kCtlNonSsppBits);
+        assert(sheng_dpu9_release_dma45());
+        assert(!ops->pollLatched(ops->context, nullptr));
+        assert(gDpu9.pendingLayers == 1u && native_dpu9_layer_stats[1][1] == one);
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, nullptr));
+        assert(native_dpu9_layer_stats[1][1] == one + 1u);
+        assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
         gHostDpActive = false;
     }
 
@@ -752,6 +826,7 @@ int main() {
     assert(ops->scanoutBusy(ops->context, 0x99990001ull));
     __atomic_fetch_add(&gDpu9.busy.seq, 1u, __ATOMIC_SEQ_CST);
     const uint32_t relEmptyBefore = gGpuWakes;
+    mock.clearOnCtlFlushRead = mock.ctlFlushReads + 1u; // UEFI VIG0/1 must detach even without keys
     ops->stop(ops->context);
     assert(gGpuWakes == relEmptyBefore + 1u);
 
@@ -802,6 +877,22 @@ int main() {
     mock.hwLatchClearAll();
     assert(ops->blank(ops->context, true));
     assert(!ops->scanoutBusy(ops->context, layers[0].surface.first));
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(!ops->pollLatched(ops->context, &confirm));
+    assert(ops->blank(ops->context, false));
+    mock.clearOnCtlFlushRead = mock.ctlFlushReads + 1u;
+    assert(ops->blank(ops->context, true)); // immediate hardware latch
+    assert(!gDpu9.blankPendingClear);
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(!ops->pollLatched(ops->context, &confirm));
+    // A second submission can observe the previous latch before either is polled.
+    assert(ops->present(ops->context, layers, 1u, false, nullptr));
+    mock.hwLatchClearAll();
+    assert(ops->blank(ops->context, true));
+    mock.hwLatchClearAll();
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(!ops->pollLatched(ops->context, &confirm));
     ops->stop(ops->context);
     assert(!gDpu9.started && !native_dpu_ubwc_ready());
 
@@ -897,6 +988,47 @@ int main() {
     gHostDpActive = false;
     ops->stop(ops->context);
 
-    std::printf("PASS: ShengDpu9Backend v2 host test (2-LM src_split, 4-layer, DP-safe 0x0f0f slots, LM0+1 blend, VIG0 QoS, SmartDMA REC1, CTL_LAYER_EXT4, DMA4/5 release, split QSEED4+CSC10, UBWC data+meta, 3-stage busy, mainline lifetime/deadline/clear-order guards, cursor seam, layer counters)\n");
+    // Neither in-place linear nor video scanout blocks GPU writers. Both still fetch.
+    auto linear = layers[0];
+    linear.surface.anchorPa = linear.surface.first;
+    for (auto *layer : {&linear, &vid}) {
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        assert(ops->present(ops->context, layer, 1u, false, nullptr));
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, nullptr));
+        assert(gDpu9.busy.isEmpty() && !ops->scanoutBusy(ops->context, layer->surface.first));
+        assert(mock.mdp[ctl0 + sm8550_dpu9::kCtlFetchPipeActive]);
+        mock.sleepCalls = 0;
+        mock.events[0] = {mock.nowNs + 3000000u, ~kCtlFlushLm1, false};
+        mock.events[1] = {mock.nowNs + 7000000u, kCtlFlushLm1, false};
+        mock.eventCount = 2;
+        ops->stop(ops->context);
+        assert(mock.sleepCalls == 7 && !gDpu9.stopPendingClear && !gDpu9.usedPipeMask);
+        assert(!mock.mdp[ctl0 + sm8550_dpu9::kCtlFetchPipeActive]);
+        assert(mock.mdp[ctl0 + sm8550_dpu9::kCtlLayer0] == kCtlBorderEn);
+        assert(mock.mdp[ctl0 + sm8550_dpu9::kCtlLayer0 + 4u] == kCtlBorderEn);
+        mock.eventCount = 0;
+    }
+
+    // A timed-out routing-only detach and the stop share one deadline. Neither
+    // path may relinquish DMA4/5 when just the SSPP bits have cleared.
+    assert(ops->start(ops->context, 3048u, 2032u, 120u));
+    assert(ops->present(ops->context, &linear, 1u, false, nullptr));
+    mock.hwLatchClearAll();
+    assert(ops->pollLatched(ops->context, nullptr));
+    gDpu9.usedPipeMask |= kDma45PipeMask;
+    gHostDpActive = true;
+    assert(!sheng_dpu9_release_dma45());
+    mock.hwLatchClear(~kCtlFlushCtl);
+    mock.sleepCalls = 0;
+    ops->stop(ops->context);
+    assert(mock.sleepCalls == 50 && gDpu9.stopPendingClear && gDpu9.dma45DetachPending);
+    assert((gDpu9.usedPipeMask & kDma45PipeMask) == kDma45PipeMask);
+    assert(!mock.mdp[ctl0 + sm8550_dpu9::kCtlFetchPipeActive]);
+    assert(!sheng_dpu9_release_dma45());
+    mock.hwLatchClearAll();
+    assert(ops->pollLatched(ops->context, nullptr));
+    assert(!gDpu9.dma45DetachPending && !gDpu9.usedPipeMask && !gDpu9.stopPendingClear);
+    std::printf("PASS: ShengDpu9Backend v2 host test (2-LM src_split, 4-layer, DP-safe 0x0f0f slots, LM0+1 blend, VIG0 QoS, SmartDMA REC1, CTL_LAYER_EXT4, DMA4/5 release, split QSEED4+CSC10, UBWC data+meta, 3-stage busy, mainline lifetime/deadline/clear-order guards, cursor seam, layer counters, keyless stop, routing-only flush, latch acknowledgments, lock allocation)\n");
     return 0;
 }

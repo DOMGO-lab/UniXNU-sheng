@@ -164,9 +164,12 @@ for marker in (
 board_toml = (ROOT / 'board.toml').read_text()
 if '"dp=3"' not in board_toml:
     raise SystemExit('FAIL: board.toml macOS kernel_args missing "dp=3"')
-cancel_fn = ext_src[ext_src.index('bool cancelSwapsAfterTimeout()'):ext_src.index('IOReturn collectCompletionReports(')]
-if 'return false;' not in cancel_fn or 'return true;' in cancel_fn:
-    raise SystemExit('FAIL: ShengExternalDisplay::cancelSwapsAfterTimeout() (macOS are_timings_enabled) must return false')
+if 'bool sheng_dpu9_release_dma45(void)' not in dp_src:
+    raise SystemExit('FAIL: DP must check the DMA4/5 handoff result')
+# Run the production stream start with a failed handoff and exercise the actual
+# external display overrides against the generated macOS ABI.
+for check in ('check-sheng-dp-pipe-host.py', 'check-legacy-display-abi-host.py'):
+    subprocess.run([sys.executable, ROOT / 'scripts' / check], check=True)
 if 'native_legacy_ioav_color(2, 8, 0, 0, 0, 16,' in ext_src:
     raise SystemExit('FAIL: ShengExternalDisplay.cpp must NOT use Colorimetry=16 (triggers b3a8/mtlFmt=550 crash on external display)')
 

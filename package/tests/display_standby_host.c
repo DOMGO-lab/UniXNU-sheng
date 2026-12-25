@@ -489,6 +489,23 @@ static void test_recovery_targets(void)
 // independent timing engines. A disable write need not clear ACTIVE.
 using IOLock = int;
 using IOSimpleLock = int;
+using IOInterruptState = unsigned;
+static IOSimpleLock irqLock;
+static bool withdrawReadyOnLock;
+static IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock) {
+    CHECK(lock == &irqLock && !irqLock);
+    if (withdrawReadyOnLock) {
+        extern volatile uint32_t gMmioReady;
+        gMmioReady = 0;
+        withdrawReadyOnLock = false;
+    }
+    irqLock = 1;
+    return 7;
+}
+static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState state) {
+    CHECK(lock == &irqLock && irqLock && state == 7);
+    irqLock = 0;
+}
 using IOMemoryMap = int;
 using IOBufferMemoryDescriptor = int;
 using event_t = void *;
@@ -504,10 +521,11 @@ static void thread_block(int) { now += 5000; }
 enum { THREAD_UNINT, THREAD_CONTINUE_NULL, NSEC_PER_MSEC = 1 };
 static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *t) { *t = n; }
 static uint64_t mach_absolute_time() { return now; }
+static uint64_t mach_continuous_time() { return now + 17; }
 static uint64_t elapsedUs(uint64_t) { return 0; }
 static void IOLog(const char *, ...) {}
-static void IOSleep(unsigned ms) { now += ms; }
-static void IODelay(unsigned) {}
+static void IOSleep(unsigned ms) { CHECK(!irqLock); now += ms; }
+static void IODelay(unsigned) { CHECK(!irqLock); }
 static int sheng_panel_power_needs_init() { return cold; }
 static unsigned biasCuts, clockGates;
 static int sheng_panel_power_wanted(int) { return 1; }
@@ -520,7 +538,17 @@ bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
 bool sheng_dp_dpu_is_active(void) { return false; }
 void sheng_touch_post_display_wake(void) {}
 static int panelSend;
-static uint32_t rd32(uintptr_t, uint32_t reg) {
+#include "standby-state.inc"
+static constexpr uintptr_t kIrqMdss = 0x1000, kIrqMdp = 0x2000;
+static uint32_t irqStatus, irqEnable, irqIo, deliveries;
+static uint32_t rd32(uintptr_t base, uint32_t reg) {
+    if (base == kIrqMdss || base == kIrqMdp) {
+        CHECK(irqLock && sheng_display_standby_mmio_ready() && !isClocksGated(gState));
+        ++irqIo;
+        if (base == kIrqMdss) return SHENG_DISP_MDSS_INTR_MDP;
+        return reg == SHENG_DISP_MDP_INTR_STATUS ? irqStatus : irqEnable;
+    }
+    if (reg == SHENG_DISP_CC_PCLK0_CBCR) return clockGates ? SHENG_DISP_CC_CBCR_CLK_OFF : SHENG_DISP_CC_CBCR_ENABLE;
     if (reg == SHENG_DISP_CC_MDSS_GDSC) return SHENG_DISP_CC_GDSC_PWR_ON;
     if (reg == SHENG_DISP_CC_MDP_CBCR) return SHENG_DISP_CC_CBCR_ENABLE;
     if (reg == SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_STATUS) return timing[0];
@@ -528,24 +556,30 @@ static uint32_t rd32(uintptr_t, uint32_t reg) {
     if (reg == SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_FRAME_COUNT && !stallStart) return ++frame;
     return 0;
 }
-static void wr32(uintptr_t, uint32_t reg, uint32_t val) {
+static void wr32(uintptr_t base, uint32_t reg, uint32_t val) {
+    if (base == kIrqMdp) {
+        CHECK(irqLock && sheng_display_standby_mmio_ready() && !isClocksGated(gState));
+        ++irqIo;
+        if (reg == SHENG_DISP_MDP_INTR_CLEAR) irqStatus &= ~val;
+        else if (reg == SHENG_DISP_MDP_INTR_EN) irqEnable = val;
+        else CHECK(0);
+        return;
+    }
+    if (reg == SHENG_DISP_CC_PCLK0_CBCR) {
+        CHECK(!irqLock && !timing[0] && !timing[1] && isPanelQuiesced(gState));
+        CHECK(isClocksGated(gState) && !sheng_display_standby_mmio_ready());
+        ++clockGates;
+    }
     for (unsigned i = 0; i < 2; ++i) {
         if (reg == (i ? SHENG_DISP_INTF2_OFF : SHENG_DISP_INTF1_OFF) + SHENG_DISP_INTF_TIMING_EN &&
             (val || !(stuck & (1u << i)))) timing[i] = val;
     }
 }
-#include "standby-state.inc"
 static void sampleAuditLocked(StandbyState *st) { st->audit.mmio_ready = 1; }
 static bool captureBaselineIfNeeded(StandbyState *) { return true; }
 static void restoreDsiVideoRegs(StandbyState *) {}
 static void vblankSuspend(StandbyState *) { suspended = true; }
 static void vblankResume(StandbyState *) { suspended = false; }
-static bool gateDispCcClocks(StandbyState *st) {
-    CHECK(!timing[0] && !timing[1] && isPanelQuiesced(st));
-    ++clockGates;
-    setClocksGated(st, true);
-    return true;
-}
 static bool ungateDispCcClocks(StandbyState *st) { setClocksGated(st, false); return true; }
 static void dsiSwReset(StandbyState *, unsigned) {}
 static void setupDsiLpCmd(StandbyState *) { CHECK(!timing[0] && !timing[1]); }
@@ -559,6 +593,51 @@ static bool sendDualDsiDcsShort(StandbyState *, unsigned cmd, bool) {
     return !(failDcs & (1u << (cmd & 15u)));
 }
 #include "standby-runtime.inc"
+
+static void test_vblank_irq(void) {
+    StandbyState st{};
+    gState = &st;
+    st.mode = SHENG_DISP_MODE_CLKGATE;
+    st.mdss.va = kIrqMdss;
+    st.mdp.va = kIrqMdp;
+    st.vblankLock = &irqLock;
+    st.savedCbcrMask = st.panelQuiesced = 1;
+    st.vblankEnabled = st.extIrqReady = true;
+    st.extVblankWanted = 1;
+    st.extUnderrunCount = 64;
+    irqStatus = SHENG_DISP_MDP_IRQ_INTF1_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_VSYNC |
+                SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN | SHENG_DISP_MDP_IRQ_INTF1_UNDERRUN;
+    irqEnable = SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN;
+    CHECK(sheng_dpu_vblank_register([](void *ctx) {
+        CHECK(!irqLock && ctx == gState && !irqStatus && !irqEnable);
+        CHECK(gState->intUnderruns[0] == 1 && gState->extUnderrunCount == 65);
+        ++deliveries;
+        CHECK(gateDispCcClocks(gState)); // no IRQ MMIO may follow this callback
+    }, &st) == 0);
+    sheng_ext_vblank_register([](uint64_t abs, uint64_t cont, void *ctx) {
+        CHECK(!irqLock && ctx == gState && deliveries == 1 && isClocksGated(gState));
+        CHECK(abs == now && cont == now + 17);
+        ++deliveries;
+    }, &st);
+    sheng_system_sleeping = 0;
+    gMmioReady = 1;
+    withdrawReadyOnLock = true; // readiness changes while the IRQ waits for the gate lock
+    mdssVblankIrq(&st);
+    CHECK(!gMmioReady && !irqIo && !deliveries && !irqLock);
+    gMmioReady = 1;
+    mdssVblankIrq(&st);
+    CHECK(deliveries == 2 && st.vblankIrqs == 1 && st.extVblankCount == 1);
+    const auto accesses = irqIo;
+    gMmioReady = 1; // stale readiness cannot override the clock guard
+    mdssVblankIrq(&st);
+    CHECK(irqIo == accesses && !irqLock);
+    setClocksGated(&st, false);
+    st.vblankSpurious = 50001;
+    irqEnable = SHENG_DISP_MDP_IRQ_INTF1_VSYNC;
+    mdssVblankIrq(&st);
+    CHECK(st.vblankFaulted && !irqEnable && !irqLock);
+    gState = nullptr;
+}
 
 static void attempt_wake(StandbyState *st) {
     auto d = sheng_disp_standby_plan(st->mode, st->state, st->wantOff, 0, st->audit.consec_timeouts);
@@ -603,6 +682,8 @@ static void test_runtime_recovery(void) {
     StandbyState st{};
     IOLock lock = 0;
     st.lock = &lock;
+    st.vblankLock = &irqLock;
+    st.savedCbcrMask = 1;
     st.active = st.workerStarted = true;
     st.mode = SHENG_DISP_MODE_CLKGATE;
     st.state = SHENG_DISP_STATE_ASLEEP;
@@ -696,6 +777,7 @@ int main(void)
     test_recovery_targets();
 #ifdef SHENG_TEST_STANDBY_RUNTIME
     test_runtime_recovery();
+    test_vblank_irq();
 #endif
     printf("display_standby_host: %u checks PASS\n", g_checks);
     return 0;

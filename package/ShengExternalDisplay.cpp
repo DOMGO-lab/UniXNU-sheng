@@ -1466,7 +1466,14 @@ public:
         kicking = false;
     }
 
-    bool cancelSwapsAfterTimeout() override {
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS && \
+    defined(NATIVE_LEGACY_CLEAR_SWAP_QUEUE) && NATIVE_LEGACY_CLEAR_SWAP_QUEUE
+    // The family may query slot 470 while a swap is still in flight.
+    bool are_timings_enabled() const override {
+        return false;
+    }
+
+    void clear_up_swap_queue_gated() override {
         if (fenceTimer) fenceTimer->cancelTimeout();
         if (latchTimer) latchTimer->cancelTimeout();
         fenceFor = nullptr;
@@ -1477,11 +1484,9 @@ public:
         pendingSlot = -1;
         clearValidated();
         transferred = false;
-        // On macOS 27.3 slot 470 is are_timings_enabled: returning false matches
-        // NativeLegacyDisplay/PadExternalDisplay so disp_has_no_clients_gated does not
-        // reprogram an unplugged external display with a dummy swap.
-        return false;
+        IOMobileFramebufferLegacy::clear_up_swap_queue_gated();
     }
+#endif
 
     IOReturn collectCompletionReports(uint32_t swapID, void *, uint32_t *, uint32_t) override {
         auto self = reinterpret_cast<unsigned char *>(this);

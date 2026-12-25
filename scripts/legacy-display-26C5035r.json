@@ -2034,7 +2034,8 @@
   "_native_legacy_ioav_timing_colors": "0xfffffe000a7ea2ac",
   "_native_legacy_ioav_color": "0xfffffe000a7e80c0",
   "_native_legacy_hotplug_notify": "0xfffffe000ac2e954",
-  "__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv": "0xfffffe000ac26dbc"
+  "__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv": "0xfffffe000ac26dbc",
+  "__ZN25IOMobileFramebufferLegacy13setPropertiesEP8OSObject": "0xfffffe000ac2baec"
  },
  "checks": [
   [

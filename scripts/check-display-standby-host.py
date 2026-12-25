@@ -21,6 +21,10 @@ with tempfile.TemporaryDirectory(prefix='display-standby-host-') as tmp:
     tmp_path = Path(tmp)
     (tmp_path / 'standby-state.inc').write_text(section('struct Region {', 'bool mapRegion('))
     (tmp_path / 'standby-runtime.inc').write_text(
+        section('bool gateDispCcClocks(', 'bool ungateDispCcClocks(') +
+        section('void mdpIntrMaskClearLocked(', 'void vblankApplyHwLocked(') +
+        section('extern "C" int sheng_dpu_vblank_register(', 'extern "C" void sheng_dpu_vblank_arm(') +
+        section('extern "C" void sheng_ext_vblank_register(', 'extern "C" void sheng_ext_vblank_enable(') +
         section('bool stopScanout(', 'void standbyWorkerThread(') +
         section('bool standbyWaitAwakeSlow()', '} // namespace') +
         section('extern "C" int sheng_display_standby_control(', 'extern "C" void sheng_display_standby_wake_async(') +

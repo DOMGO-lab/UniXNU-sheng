@@ -54,7 +54,12 @@ static int qcom_qmp_set_dp_mode(bool, bool, bool) {return 0;}
 static void sheng_ext_vblank_enable(bool) {}
 static bool native_dpu_ubwc_ready() {return true;}
 static uint32_t native_dpu_ubwc_hbb() {return SHENG_DPU_UBWC_DEFAULT_HBB;}
-static void sheng_dpu9_release_dma45() {}
+static bool releaseOk = true;
+static unsigned releaseCalls;
+static bool sheng_dpu9_release_dma45() {
+    ++releaseCalls;
+    return releaseOk;
+}
 static void IODelay(unsigned) {}
 static void IOLockLock(IOLock *l) {CHECK(!l->depth++);}
 static void IOLockUnlock(IOLock *l) {CHECK(!--l->depth);}
@@ -203,6 +208,14 @@ int main() {
         ShengDpState st = {};
         st.lock = &lock; st.mdss.va = kMdss; st.dpMmio.va = kDp; st.snap.trained = 1;
         st.snap.link_rate_khz = 540000; st.snap.link_lanes = 4; st.linkClkOn = true;
+        // A failed CTL_0 handoff must roll back the reservation before any stream or DPU programming.
+        gDp = &st;
+        releaseOk = false;
+        const auto calls = releaseCalls;
+        CHECK(!sheng_dp_dpu_start(&dual, 0x18000000, dual.h_active * 4u, false));
+        CHECK(releaseCalls == calls + 1 && !st.dpuActiveFlag && !st.dpuActive && !st.snap.dpu_active);
+        CHECK(reg.empty() && !pending && !timing && !st.pixelClkOn && !lock.depth);
+        releaseOk = true;
         const auto start = [&](const ShengDpTiming &t) {
             CHECK(dpDpuStartLocked(&st, t, 0x18000000, t.h_active * 4u, false));
             vsync();
