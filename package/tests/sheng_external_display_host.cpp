@@ -92,6 +92,8 @@ static unsigned connects, disconnects;
 static uint32_t native_external_display_active;
 static uint64_t generation;
 static bool edidOk = true, invalidateAtStart, invalidateAtEdid, invalidateAtPower;
+static bool invalidateAtRefresh;
+static uint64_t publishedInterval;
 static bool rawAllocationOk = true, rawPropertyOk = true;
 static unsigned rawWrites, childUpdates, rawReleases;
 unsigned sheng_dp_get_edid(uint8_t *out, unsigned capacity) {
@@ -123,7 +125,7 @@ uint32_t sheng_dp_max_pclk_khz() { return 270000; }
 bool sheng_dp_get_resume_mode(ShengDpTiming *) { return false; }
 bool sheng_dp_get_active_mode(ShengDpTiming *) { return false; }
 static ShengDpTiming lastStart;
-void native_legacy_set_refresh_properties(void *) { ++refreshUpdates; }
+bool native_legacy_set_refresh_properties(void *);
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
 uint64_t mach_absolute_time() { return frame; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
@@ -179,6 +181,7 @@ struct Gate {
 };
 struct IOWorkLoop {
     bool gated = false;
+    bool inGate() const { return gated; }
     IOReturn runAction(IOReturn (*action)(OSObject *, void *, void *, void *, void *), OSObject *owner, void *arg) {
         assert(!gated);
         gated = true;
@@ -238,7 +241,7 @@ struct IOMobileFramebufferLegacy : OSObject {
 struct External : IOMobileFramebufferLegacy {
     using ShengExternalDisplay = External;
 #include "external-swaps.inc"
-    External() : validated{}, nextSpeculative(0) {}
+    External() : validated{}, validatedAt{}, validationSequence(0) {}
     IOWorkLoop loop;
     IOWorkLoop *getWorkLoop() { return &loop; }
     const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *r) {
@@ -256,7 +259,14 @@ struct External : IOMobileFramebufferLegacy {
     ShengDpTiming activeMode{}, modes[kExtMaxModes]{};
     unsigned modeCount = 2, activeModeIdx = 0, activeTimingID = kExtTimingBase, vsyncHz = 60;
     unsigned properties = 0, dimensions = 0, announcements = 0;
-    void installBootDimensions(unsigned w, unsigned h) { assert(w == activeWidth && h == activeHeight); ++dimensions; }
+    unsigned bootWidth = 2, bootHeight = 2;
+    bool powered = false;
+    void installBootDimensions(unsigned w, unsigned h) {
+        assert(w == activeWidth && h == activeHeight);
+        bootWidth = w;
+        bootHeight = h;
+        ++dimensions;
+    }
     uint32_t publicWidth = 2, publicHeight = 2, publicTiming = kExtTimingBase;
     void setProperty(const char *key, unsigned value, unsigned bits) {
         assert(bits == 32);
@@ -275,6 +285,7 @@ struct External : IOMobileFramebufferLegacy {
         ++childUpdates;
     }
     void announcePowered(bool on) {
+        powered = on;
         if (on && invalidateAtPower) ++generation;
         ++announcements;
     }
@@ -295,6 +306,7 @@ struct External : IOMobileFramebufferLegacy {
     Timer fence, latch, *fenceTimer = &fence, *latchTimer = &latch;
     int shownSlot = -1, pendingSlot = -1;
     bool latchArmed = false, logicalPM = true, connected = true, transferred = false, fenceCaptured = false;
+    uint64_t connectedGeneration = generation;
     uint64_t latchStart = 0, fenceTarget = 0, fenceSince = 0;
     uint32_t latchFrameCount = 0, kicks = 0;
     const OriginalLegacySwapRequest *latchRequest = nullptr, *fenceFor = nullptr;
@@ -312,6 +324,18 @@ struct External : IOMobileFramebufferLegacy {
     void kickSwapQueue() { ++kicks; kickOnce(); }
     void confirm() { ++frame; pending = false; checkLatchComplete(); }
 };
+
+bool native_legacy_set_refresh_properties(void *display) {
+    ++refreshUpdates;
+    uint64_t words[4]{};
+    assert(static_cast<External *>(display)->getRefreshAttributes(words, true));
+    publishedInterval = words[0];
+    if (invalidateAtRefresh) {
+        invalidateAtRefresh = false;
+        ++generation;
+    }
+    return true;
+}
 
 static void failuresAndPower() {
     External d;
@@ -461,6 +485,46 @@ static void abandonedValidations() {
     for (unsigned i = 0; i < cap - 2; ++i) assert(full.isValidated(&speculative[i]));
 }
 
+static void validationBeforeEnqueue() {
+    External d;
+    constexpr unsigned cap = External::kValidatedCap;
+    OriginalLegacySwapRequest first, old[cap - 1], a, b;
+    assert(d.enqueue(&first));
+    for (auto &req : old) assert(d.validateSwap(&req));
+    d.kickOnce();
+    d.confirm();
+    assert(d.finished == 1 && !d.validated[0]);
+
+    // A reuses the first slot. B arrives before the family queues A.
+    assert(d.validateSwap(&a) && d.validated[0] == &a);
+    assert(d.validateSwap(&b) && d.isValidated(&a) && !d.isValidated(&old[0]));
+    d.head = &a;
+    d.kickOnce();
+    assert(d.latchArmed && d.latchRequest == &a);
+    d.confirm();
+    assert(d.finished == 2 && !d.failed);
+
+    // A longer enqueue delay can outlive the entire speculative cache.
+    // Recheck the live head, including its options, before submitting it.
+    for (bool invalid : {false, true}) {
+        OriginalLegacySwapRequest late, pressure[cap];
+        assert(d.validateSwap(&late));
+        for (auto &req : pressure) assert(d.validateSwap(&req));
+        assert(!d.isValidated(&late));
+        if (invalid) late.data[kRequestOptions] = 1;
+        d.head = &late;
+        d.loop.gated = true;
+        d.kickOnce();
+        d.loop.gated = false;
+        assert(d.latchArmed == !invalid && pending == !invalid);
+        if (!invalid) {
+            assert(d.isValidated(&late));
+            d.confirm();
+        }
+        assert(d.finished == 3 && d.failed == unsigned(invalid) && !d.head);
+    }
+}
+
 static void companionFailures() {
     External d;
     OSObject s;
@@ -600,11 +664,31 @@ static void initialPlug() {
     assert(d.publicWidth == 2 && d.publicHeight == 2 && d.publicTiming == kExtTimingBase);
     assert(d.activeWidth == 2 && d.activeHeight == 2 && d.vsyncInterval == 16);
     checkMode(0, 60);
+
+    invalidateAtRefresh = true;
+    plug();
+    assert(!invalidateAtRefresh && !active && !d.connected && !d.powered && !native_external_display_active);
+    assert(connects == plugs && !gExtStats[0] && !memcmp(stats, gExtStats + 1, sizeof(stats)));
+    assert(d.publicWidth == 2 && d.publicHeight == 2 && d.publicTiming == kExtTimingBase);
+    assert(d.bootWidth == 2 && d.bootHeight == 2 && d.activeMode.h_active == 2 && d.activeMode.v_active == 2);
+    assert(d.vsyncInterval == 16 && refreshUpdates == refresh + 2 && publishedInterval == (1ull << 32) / 60);
+    checkMode(0, 60);
     plug();
     assert(active && d.connected && native_external_display_active && connects == plugs + 1);
     assert(d.publicWidth == 1280 && d.publicHeight == 720 && d.publicTiming == kExtTimingBase + 1);
     assert(childUpdates > children && rawWrites == rawReleases);
     assert(d.activeWidth == 1280 && d.activeHeight == 720 && d.vsyncInterval == 20000000);
+    checkMode(1, 50);
+    memcpy(stats, gExtStats + 1, sizeof(stats));
+    const auto announcements = d.announcements;
+    invalidateAtRefresh = true;
+    assert(d.setDigitalOutMode(kExtColorID, kExtTimingBase) == kIOReturnNotReady);
+    assert(!invalidateAtRefresh && !active && !d.connected && !d.powered && !native_external_display_active);
+    assert(d.announcements == announcements + 1 && disconnects == 1); // Only power off.
+    assert(connects == plugs + 1 && !gExtStats[0] && !memcmp(stats, gExtStats + 1, sizeof(stats)));
+    assert(d.publicWidth == 1280 && d.publicHeight == 720 && d.publicTiming == kExtTimingBase + 1);
+    assert(d.bootWidth == 1280 && d.bootHeight == 720 && d.activeMode.pixel_clock_khz == 74250);
+    assert(d.vsyncInterval == 20000000 && publishedInterval == (1ull << 32) / 50);
     checkMode(1, 50);
     d.dpHotplugCallback(false, &d, ++generation);
     assert(!active && !d.connected && !native_external_display_active && disconnects == 1);
@@ -757,6 +841,7 @@ int main() {
     failuresAndPower();
     companionChanges();
     abandonedValidations();
+    validationBeforeEnqueue();
     companionFailures();
     initialPlug();
     modeFailure();

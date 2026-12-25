@@ -79,8 +79,8 @@ struct Rcg {
     }
     bool safe() const { return !busy && !livePll && !overlaps; }
 };
-static Rcg linkRcg, pixelRcg;
-static unsigned mainlinkDisables, disables, pllResets, powerOffs, p0Writes;
+static Rcg auxRcg, linkRcg, pixelRcg;
+static unsigned mainlinkDisables, disables, pllResets, powerOffs, fullPowerOffs, p0Writes;
 static ShengDpState *gDp;
 static uint32_t gDpLevel = 3, gPanRxCount, gPanLastLen, gPanLastOp, gPanLastRes, gPanEnAcked, gPanAckSent, gEarlyAltValid;
 static ShengDpAltmodeEvent gEarlyAlt;
@@ -96,6 +96,8 @@ void sheng_display_standby_release_ext_clock() {
 }
 static uint32_t rd32(uintptr_t base, uint32_t off) {
     if (base == kCc) {
+        if (off == SHENG_DISPCC_DPTX0_AUX_RCG) return auxRcg.read();
+        if (off == SHENG_DISPCC_DPTX0_AUX_CBCR) return 0;
         if (off == SHENG_DISPCC_DPTX0_PIXEL0_CBCR) return branch;
         if (off == SHENG_DISPCC_DPTX0_PIXEL0_RCG) return pixelRcg.read();
         if (off == SHENG_DISPCC_DPTX0_LINK_CBCR) return linkBranch.value;
@@ -111,6 +113,8 @@ static uint32_t rd32(uintptr_t base, uint32_t off) {
     return reg[off];
 }
 static void wr32(uintptr_t base, uint32_t off, uint32_t v) {
+    if (base == kCc && off == SHENG_DISPCC_DPTX0_AUX_RCG + 4u) auxRcg.configure(v);
+    if (base == kCc && off == SHENG_DISPCC_DPTX0_AUX_RCG) auxRcg.update();
     if (base == kCc && off == SHENG_DISPCC_DPTX0_LINK_CBCR) linkBranch.write(v & 1u);
     if (base == kCc && off == SHENG_DISPCC_DPTX0_INTF_CBCR) intfBranch.write(v & 1u);
     if (base == kCc && off == SHENG_DISPCC_DPTX0_LINK_RCG + 4u) linkRcg.configure(v);
@@ -132,9 +136,18 @@ static void wr32(uintptr_t base, uint32_t off, uint32_t v) {
     }
     if (base == kDp + SHENG_DP_LINK_OFF) CHECK(gDp->linkClksReady);
     if (base == kDp + SHENG_DP_AHB_OFF && off == SHENG_DP_PHY_CTRL && (v & 4u)) {
+        CHECK(auxRcg.safe() && !gDp->auxRcgUpdatePending);
         CHECK(!gDp->linkClkOn && !gDp->pixelClkOn && !gDp->pixelClkOffPending && linkRcg.safe() && pixelRcg.safe());
         CHECK(!gDp->linkRcgUpdatePending && !gDp->pixelRcgUpdatePending);
         ++pllResets;
+    }
+    if (base == gDp->qmpPhy.va + SHENG_QMP_DP_PHY_OFF && off == SHENG_QMP_DP_PHY_PD_CTL) {
+        CHECK(auxRcg.safe() && !gDp->auxRcgUpdatePending);
+        CHECK(!gDp->pixelClkOn && !gDp->pixelClkOffPending && !gDp->linkClkOn);
+        CHECK(!gDp->linkBranchOwned && !gDp->intfBranchOwned && linkRcg.safe() && pixelRcg.safe());
+        CHECK(!gDp->linkRcgUpdatePending && !gDp->pixelRcgUpdatePending);
+        if (gDp->phyPowered || v == 0x02u) ++powerOffs;
+        if (v == 0x02u) ++fullPowerOffs;
     }
     if (base != kMdss) return;
     CHECK(reserved);
@@ -180,7 +193,7 @@ static void IOLockWakeup(IOLock *l, void *, bool) { l->wake.notify_all(); }
 #define IOLog(...) ((void)0)
 static bool mapWin(MmioWin &w, uint64_t, uint64_t) {return w.va != 0;}
 static std::vector<uint32_t> trains;                // the rates of the link trainings
-static bool trainingWorks = true;
+static bool trainingWorks = true, stallAfterTraining;
 bool dpQuiesceLinkLocked(ShengDpState *, bool);
 bool dispccEnableLinkClks(ShengDpState *);
 static bool dpTrainAt(ShengDpState *st, uint32_t rate, uint8_t, bool) {
@@ -189,6 +202,7 @@ static bool dpTrainAt(ShengDpState *st, uint32_t rate, uint8_t, bool) {
     trains.push_back(rate);
     st->phyPowered = true;
     if (!dispccEnableLinkClks(st)) return false;
+    if (stallAfterTraining) linkBranch.stallOff = true;
     st->snap.trained = trainingWorks;
     if (trainingWorks) st->snap.link_rate_khz = rate;
     return trainingWorks;
@@ -197,14 +211,6 @@ static void dpCtrlConfigLink(ShengDpState *, unsigned) {}
 static void dpCtrlMainlinkDisable(ShengDpState *st) {
     CHECK(st->linkClksReady && linkBranch.value == 1u && intfBranch.value == 1u);
     ++mainlinkDisables;
-}
-static void dispccDisableAuxClk(ShengDpState *st) {st->auxClkOn = false;}
-static void phyPowerOff(ShengDpState *st, bool) {
-    CHECK(!st->pixelClkOn && !st->pixelClkOffPending && !st->linkClkOn);
-    CHECK(!st->linkBranchOwned && !st->intfBranchOwned && linkRcg.safe() && pixelRcg.safe());
-    CHECK(!st->linkRcgUpdatePending && !st->pixelRcgUpdatePending);
-    ++powerOffs;
-    st->phyPowered = false;
 }
 static bool dpcdWriteByte(ShengDpState *, uint32_t, uint8_t) {return true;}
 static bool fsaConfigure(ShengDpState *, bool, bool) {return true;}
@@ -218,11 +224,13 @@ static void sheng_battery_pan_reenable() {}
 bool sheng_dp_altmode_is_acked() { return true; }
 bool sheng_display_standby_wait_awake() { return true; }
 static unsigned discoveries;
-static bool runDpDiscoveryLocked(ShengDpState *st, bool, bool, bool, bool) {
+bool dispccEnableAuxClk(ShengDpState *);
+bool phyAuxInit(ShengDpState *, bool, bool);
+static bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool high, bool force) {
     CHECK(!st->linkReady && !st->hotplugReported && !st->dpuActive && !st->pixelClkOffPending);
     ++discoveries;
-    st->phyAuxReady = true;
-    return true;
+    st->snap.stage = 3;
+    return dispccEnableAuxClk(st) && phyAuxInit(st, fourLane, reverse) && (high || force);
 }
 static uint64_t nowMs;
 static uint64_t mach_absolute_time() {return nowMs * 1000000ull;}
@@ -523,12 +531,116 @@ static void postAlt(bool high, bool reverse = false) {
 static void setupSink(ShengDpState &st, IOLock &lock) {
     st.lock = &lock; gDp = &st;
     st.dpLevel = 3; st.dispCc.va = kCc; st.mdss.va = kMdss; st.dpMmio.va = kDp;
+    st.qmpPhy.va = 0x40000000; st.gcc39.va = 0x50000000;
     st.alt.svid = SHENG_DP_SVID; st.alt.mux_ctrl = SHENG_DP_MUX_USB3_DP; st.alt.hpd_state = 1;
     st.snap.alt_valid = st.snap.dpcd_ok = st.snap.edid.valid = st.snap.edid.mode_count = 1;
     st.snap.dpcd.max_lanes = st.snap.link_lanes = 2;
     st.snap.dpcd.max_link_rate_khz = 270000;
     st.snap.edid.modes[0] = timingOf(1920, 1080, 148500);
     st.laneMap = SHENG_DP_LANE_MAP_STRAIGHT;
+}
+
+static void startExternal(bool on, void *ctx, uint64_t gen) {
+    CHECK(on && sheng_dp_hotplug_current(ctx, gen));
+    CHECK(sheng_dp_dpu_start_checked(&gDp->snap.edid.modes[0], 0, 0, true, ctx, gen));
+}
+
+static void delayedAuxUpdate() {
+    enum Case { Attached, Detached, Exhausted };
+    for (Case scenario : {Attached, Detached, Exhausted}) {
+        IOLock lock{};
+        ShengDpState st{};
+        setupSink(st, lock);
+        sheng_dp_set_hotplug_cb(startExternal, &st);
+        const auto off = fullPowerOffs, resets = pllResets, before = discoveries, updates = auxRcg.reparents;
+        if (scenario == Exhausted) st.startRetries = ShengDpState::kMaxStartRetries;
+        auxRcg.stallReparent = st.dirty = true;
+        workerPass();
+        CHECK(st.auxRcgUpdatePending && auxRcg.busy && !st.auxClkOn);
+        CHECK(!teardownDpLocked(&st, false, false, false) && !phyAuxInit(&st, false, false));
+        if (scenario == Detached) {
+            st.alt.mux_ctrl = SHENG_DP_MUX_USB3_ONLY;
+            st.dirty = true;
+        }
+        for (unsigned i = 0; i < 5; ++i) {
+            workerPass();
+            CHECK(st.quiescePending && st.auxRcgUpdatePending && !st.snap.trained);
+            CHECK(fullPowerOffs == off && pllResets == resets && discoveries == before + 1);
+            CHECK(auxRcg.reparents == updates + 1 && !auxRcg.overlaps);
+            CHECK(st.startRetries == (scenario == Exhausted ? ShengDpState::kMaxStartRetries : 1u));
+        }
+        auxRcg.stallReparent = false;
+        workerPass();
+        CHECK(auxRcg.safe() && !st.auxRcgUpdatePending && !st.quiescePending && !st.dirty);
+        CHECK(fullPowerOffs == off + (scenario == Detached));
+        CHECK(discoveries == before + 1 + (scenario == Attached) && pllResets == resets + (scenario == Attached));
+        CHECK(st.dpuActive == (scenario == Attached) && st.linkReady == st.dpuActive);
+        if (scenario == Attached) CHECK(st.snap.trained && timing && !st.startRetries);
+        sheng_dp_set_hotplug_cb(nullptr, &st);
+        CHECK(dpQuiesceLinkLocked(&st, true));
+    }
+}
+
+static void delayedTrainingFallback() {
+    IOLock lock{};
+    ShengDpState st{};
+    setupSink(st, lock);
+    sheng_dp_set_hotplug_cb(startExternal, &st);
+    CHECK(!sheng_dp_control(1, 4));
+    workerPass();
+    CHECK(st.snap.tpg_enabled && !st.dpuActive);
+    const auto before = trains.size();
+    CHECK(!sheng_dp_control(1, 5));
+    trainingWorks = false;
+    stallAfterTraining = true; // Stop the TPG normally, then block the first fallback.
+    workerPass();
+    stallAfterTraining = false;
+    trainingWorks = true;
+    const auto off = powerOffs, resets = pllResets, updates = linkRcg.reparents;
+    CHECK(trains.size() == before + 1 && st.linkBranchOwned && st.phyPowered && !st.snap.trained);
+    for (bool holdBranch : {true, false}) {
+        linkBranch.stallOff = holdBranch;
+        linkRcg.stallReparent = true;
+        for (unsigned i = 0; i < 4; ++i) {
+            workerPass();
+            CHECK(st.quiescePending && st.dirty && st.startRetries == 1);
+            CHECK(!st.dpuActive && !st.linkReady && st.phyPowered && trains.size() == before + 1);
+            CHECK(st.linkBranchOwned == holdBranch && linkRcg.busy == !holdBranch);
+            CHECK(linkRcg.reparents == updates + !holdBranch && !linkRcg.overlaps);
+            CHECK(powerOffs == off && pllResets == resets);
+        }
+    }
+    linkRcg.stallReparent = false;
+    workerPass();
+    CHECK(trains.size() == before + 2 && !st.tpgOffReq && !st.snap.tpg_enabled && !st.dirty);
+    CHECK(st.dpuActive && timing && st.linkReady && st.hotplugReported && !st.startRetries);
+    sheng_dp_set_hotplug_cb(nullptr, &st);
+    CHECK(dpQuiesceLinkLocked(&st, true));
+}
+
+static void stalledTrainingBudget() {
+    IOLock lock{};
+    ShengDpState st{};
+    setupSink(st, lock);
+    sheng_dp_set_hotplug_cb(startExternal, &st);
+    const auto before = trains.size();
+    trainingWorks = false;
+    stallAfterTraining = st.dirty = true;
+    for (unsigned i = 0; i <= ShengDpState::kMaxStartRetries; ++i) {
+        linkBranch.stallOff = false; // Let cleanup finish, then stall the next attempt.
+        workerPass();
+        CHECK(st.linkBranchOwned && st.quiescePending && trains.size() == before + i + 1);
+        CHECK(st.dirty == (i < ShengDpState::kMaxStartRetries));
+    }
+    stallAfterTraining = linkBranch.stallOff = false;
+    trainingWorks = true;
+    for (unsigned i = 0; i < 4; ++i) {
+        postAlt(true);
+        workerPass();
+        CHECK(!st.quiescePending && !st.phyPowered && !st.dirty && !st.dpuActive);
+        CHECK(st.startRetries == ShengDpState::kMaxStartRetries && trains.size() == before + 1 + st.startRetries);
+    }
+    sheng_dp_set_hotplug_cb(nullptr, &st);
 }
 
 // Hold the simulated gate across an actual Alt Mode notification. Neither
@@ -911,6 +1023,9 @@ int main() {
     clockShutdown();
     delayedPixelUpdate();
     linkClockShutdown();
+    delayedAuxUpdate();
+    delayedTrainingFallback();
+    stalledTrainingBudget();
     stalePlug();
     activationBudget();
     replaceService();

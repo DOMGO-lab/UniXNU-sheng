@@ -392,7 +392,7 @@ bool phyAuxInit(ShengDpState *st, bool fourLane, bool reverse) {
     // Never assert DP_PHY_CTRL SW_RESET_PLL or power down PHY lanes while DISPCC link/pixel0
     // clocks are still running and parented to the DP PHY PLL (causes SM8550 MDSS NOC hang).
     if (st->dpuActive || st->pixelClkOn || st->pixelClkOffPending || st->linkClkOn || st->phyPowered ||
-        st->linkRcgUpdatePending || st->pixelRcgUpdatePending) {
+        st->auxRcgUpdatePending || st->linkRcgUpdatePending || st->pixelRcgUpdatePending) {
         if (!dpQuiesceLinkLocked(st, true)) return false;
     }
     if (&qcom_qmp_set_dp_mode) {
@@ -1171,6 +1171,10 @@ bool dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {
         if (st->linkClksReady) dpCtrlMainlinkDisable(st);
     }
     if (!dispccDisableLinkClks(st) || st->linkRcgUpdatePending || st->pixelRcgUpdatePending) return false;
+    // AUX can time out before its branch is enabled. Even when keeping AUX,
+    // drain its UPDATE before either PHY power-down or the next PLL reset.
+    if (st->auxRcgUpdatePending && (!st->dispCc.va ||
+        !dispccUpdateRcg(st->dispCc.va, SHENG_DISPCC_DPTX0_AUX_RCG, 0u, st->auxRcgUpdatePending))) return false;
     if (st->phyPowered || !keepAux) {
         phyPowerOff(st, keepAux);
     }
@@ -1479,23 +1483,27 @@ bool trainAndStartLocked(ShengDpState *st, bool fourLane, bool reverse, bool ena
     const uint32_t prefRate = sheng_dp_choose_link_rate(&mode, availLanes, maxRate);
     static const uint32_t kDescRates[4] SHENG_DP_RO_CONST = {810000u, 540000u, 270000u, 162000u};
 
-    // Try preferred rate first, then walk down rates; if primary laneMap fails, auto-try reversed laneMap once.
-    bool trained = dpTrainAt(st, prefRate, availLanes, reverse);
+    // A stalled shutdown blocks every fallback. Let the worker poll it
+    // instead of waiting for the same clock once per rate and lane map.
+    const auto train = [&](uint32_t rate, uint8_t lanes) {
+        return !st->quiescePending && dpTrainAt(st, rate, lanes, reverse);
+    };
+    bool trained = train(prefRate, availLanes);
     if (!trained) {
         for (unsigned r = 0; r < 4u && !trained; ++r) {
             if (kDescRates[r] > maxRate || kDescRates[r] == prefRate) continue;
-            trained = dpTrainAt(st, kDescRates[r], availLanes, reverse);
+            trained = train(kDescRates[r], availLanes);
         }
     }
     if (!trained && availLanes > 2u) {
-        trained = dpTrainAt(st, prefRate, 2u, reverse) || dpTrainAt(st, 270000u, 2u, reverse);
+        trained = train(prefRate, 2u) || train(270000u, 2u);
     }
     if (!trained) {
         // One automatic fallback for sheng data-lanes=<3 2 1 0> PCB lane ordering if straight 0xe4 did not train.
         const uint8_t altMap = (st->laneMap == SHENG_DP_LANE_MAP_STRAIGHT)
             ? SHENG_DP_LANE_MAP_REVERSED : SHENG_DP_LANE_MAP_STRAIGHT;
         st->laneMap = altMap;
-        trained = dpTrainAt(st, prefRate, availLanes, reverse) || dpTrainAt(st, 270000u, availLanes, reverse);
+        trained = train(prefRate, availLanes) || train(270000u, availLanes);
         if (!trained) st->laneMap = (altMap == SHENG_DP_LANE_MAP_REVERSED) ? SHENG_DP_LANE_MAP_STRAIGHT : SHENG_DP_LANE_MAP_REVERSED;
     }
 
@@ -1510,7 +1518,6 @@ bool trainAndStartLocked(ShengDpState *st, bool fourLane, bool reverse, bool ena
         (void)sheng_dp_pick_best_mode(&st->snap.edid, st->snap.link_lanes, st->snap.link_rate_khz, &mode);
     }
     const bool ok = dpProgramStream(st, mode, enableTpg, sendVideo);
-    if (!ok && st->dpLevel >= 3u && !enableTpg) retryStreamLocked(st);
     IOLog("sheng dp: trained %u/%uln map=%x mode=%ux%u@%u tpg=%u rdy=%u(%x)\n",
           st->snap.link_rate_khz, st->snap.link_lanes, st->laneMap,
           mode.h_active, mode.v_active, mode.refresh_hz,
@@ -1819,15 +1826,18 @@ void dpWorker(void *param, wait_result_t) {
 
             // A newer TPG request supersedes this one. Preserve other pending
             // controls across both a stale snapshot and a delayed shutdown.
+            const auto requeueTpg = [&] {
+                if (!st->tpgOnReq && !st->tpgOffReq) {
+                    st->tpgOnReq = tpgOn;
+                    st->tpgOffReq = tpgOff;
+                }
+            };
             const auto requeue = [&] {
                 st->dirty |= dirty;
                 st->reprobeReq |= reprobe;
                 st->toggleLaneMapReq |= toggleMap;
                 st->cycleModeReq |= cycleMode;
-                if (!st->tpgOnReq && !st->tpgOffReq) {
-                    st->tpgOnReq = tpgOn;
-                    st->tpgOffReq = tpgOff;
-                }
+                requeueTpg();
             };
             if (st->systemSleeping || altCount != st->snap.alt_count || st->teardownReq) {
                 requeue();
@@ -1880,6 +1890,7 @@ void dpWorker(void *param, wait_result_t) {
                         forceProbe ? 1 : 0) != 0;
                     const bool wantTpg = tpgOn || (!tpgOff && st->dpLevel == 2u);
                     const bool wantTrain = sinkReady && (wantTpg || toggleMap || cycleMode || st->dpLevel >= 2u);
+                    bool retry = st->auxRcgUpdatePending;
                     if (tpgOff && !needHardwareReconfig && st->dpLevel < 3u &&
                         !st->dpuActive && st->snap.trained && st->snap.active_mode_valid) {
                         (void)dpProgramStream(st, st->snap.active_mode, false, false);
@@ -1892,8 +1903,10 @@ void dpWorker(void *param, wait_result_t) {
                             st->linkReady = st->dpLevel >= 3u && !wantTpg;
                             wantHotplugOn = st->linkReady;
                         } else {
-                            // The final training attempt may own a partially enabled clock.
-                            (void)dpQuiesceLinkLocked(st, true);
+                            // A blocked fallback or a partially enabled final
+                            // attempt needs a new start after shutdown drains.
+                            const bool streamFailed = st->snap.trained && st->dpLevel >= 3u && !wantTpg;
+                            retry = st->quiescePending || !dpQuiesceLinkLocked(st, true) || streamFailed;
                         }
                     } else {
                         if (st->snap.dpcd_ok && !sinkReady) {
@@ -1905,9 +1918,16 @@ void dpWorker(void *param, wait_result_t) {
                         st->appliedActive = false;
                         if (!ev.hpd_state || !sinkReady) wantHotplugOff = true;
                     }
+                    if (retry && ev.hpd_state) {
+                        // Charge one rediscovery, never one per cleanup poll.
+                        // Lane and mode changes have already been applied.
+                        retryStreamLocked(st);
+                        if (st->dirty) requeueTpg();
+                    }
                 }
-            } else if (st->phyAuxReady || st->auxClkOn || st->linkClkOn || st->pixelClkOn || st->pixelClkOffPending ||
-                       st->phyPowered || st->dpuActive || st->snap.stage > 2u || st->hotplugReported) {
+            } else if (st->phyAuxReady || st->auxClkOn || st->auxRcgUpdatePending || st->linkClkOn ||
+                       st->pixelClkOn || st->pixelClkOffPending || st->phyPowered || st->dpuActive ||
+                       st->snap.stage > 2u || st->hotplugReported) {
                 wantHotplugOff = true;
             } else {
                 st->appliedActive = false;
@@ -2390,7 +2410,7 @@ void sheng_dp_sleep_quiesce(void) {
     st->wakePending = false;
     const bool reverse = st->snap.reverse != 0u;
     const bool sendSinkD3 = st->alt.hpd_state != 0u;
-    const bool hadHw = st->dpuActive || st->phyAuxReady || st->auxClkOn || st->linkClkOn ||
+    const bool hadHw = st->dpuActive || st->phyAuxReady || st->auxClkOn || st->auxRcgUpdatePending || st->linkClkOn ||
                        st->pixelClkOn || st->pixelClkOffPending || st->phyPowered || st->hotplugReported;
     IOLockUnlock(st->lock);
 

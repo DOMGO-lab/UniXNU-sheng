@@ -23,6 +23,7 @@ def function(signature):
 types = [function(s) + ';' for s in ('struct RegPair {', 'static const RegPair kQmpV4AuxCfg',
                                      'struct MmioWin {', 'struct ShengDpState {')]
 code = [function(s) for s in ('bool waitMask(', 'bool dispccBranch(', 'bool dispccUpdateRcg(',
+                              'bool dispccEnableAuxClk(', 'void dispccDisableAuxClk(', 'void phyPowerOff(',
                               'bool dispccEnableLinkClks(', 'bool dispccDisablePixelClk(', 'bool dispccDisableLinkClks(', 'bool dispccEnablePixelClk(',
                               'bool dpProgramStream(', 'void dpDpuWriteSsppFrame(', 'void dpDpuResetUbwcPipe(', 'void dpDpuObserveUbwcErrors(',
                               'void dpDpuProgramSspp(', 'bool dpDpuStopLocked(', 'bool dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {', 'bool dpDpuStartLocked(',

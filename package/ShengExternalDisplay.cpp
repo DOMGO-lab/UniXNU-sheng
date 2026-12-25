@@ -234,6 +234,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     bool stopPending;
     bool pmOff;
     bool blankNeeded;
+    uint64_t connectedGeneration;
     IOCommandGate *hotplugGate;
     const OriginalLegacySwapRequest *reportRequest;
     bool transferred;
@@ -280,8 +281,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     uint32_t scratchH;
 
     static constexpr unsigned kValidatedCap = 16;
-    const OriginalLegacySwapRequest *volatile validated[kValidatedCap];
-    unsigned nextSpeculative; // Rotation cursor, used only on the display gate.
+    const OriginalLegacySwapRequest *validated[kValidatedCap];
+    uint64_t validatedAt[kValidatedCap];
+    uint64_t validationSequence;
     const OriginalLegacySwapRequest *fenceFor;
     uint32_t fenceTarget;
     uint64_t fenceSince;
@@ -344,64 +346,52 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     bool isValidated(const OriginalLegacySwapRequest *request) const {
         if (!request) return false;
         for (unsigned i = 0; i < kValidatedCap; ++i) {
-            if (__atomic_load_n(&validated[i], __ATOMIC_ACQUIRE) == request) return true;
+            if (validated[i] == request) return true;
         }
         return false;
     }
+    // All cache mutations share the family queue's gate. An address can
+    // be reused without the earlier validation ever reaching the queue.
     bool addValidated(const OriginalLegacySwapRequest *request) {
-        if (!request) return false;
-        if (isValidated(request)) return true;
+        unsigned slot = kValidatedCap;
         for (unsigned i = 0; i < kValidatedCap; ++i) {
-            const OriginalLegacySwapRequest *expected = nullptr;
-            if (__atomic_compare_exchange_n(&validated[i], &expected, request, false,
-                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED) || expected == request) return true;
+            if (validated[i] == request) { slot = i; break; }
+            if (!validated[i] && slot == kValidatedCap) slot = i;
         }
-        // Validation can run off-loop and never reach the family queue.
-        // Only the gate can distinguish abandoned entries from live swaps.
-        IOWorkLoop *loop = getWorkLoop();
-        return loop && loop->runAction([](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
-            auto *self = static_cast<ShengExternalDisplay *>(owner);
-            const auto *req = *static_cast<const OriginalLegacySwapRequest **>(arg);
-            return self->replaceSpeculativeOnGate(req) ? kIOReturnSuccess : kIOReturnNotReady;
-        }, this, &request) == kIOReturnSuccess;
+        if (slot == kValidatedCap) slot = oldestSpeculativeOnGate();
+        if (slot == kValidatedCap) return false;
+        validated[slot] = request;
+        validatedAt[slot] = ++validationSequence;
+        return true;
     }
-    bool replaceSpeculativeOnGate(const OriginalLegacySwapRequest *request) {
-        if (isValidated(request)) return true;
+    unsigned oldestSpeculativeOnGate() {
         const OriginalLegacySwapRequest *queued[kValidatedCap];
         unsigned count = 0;
         for (auto *node = pendingSwapRequest(); node; node = queuedAfter(node)) {
-            if (count == kValidatedCap) return false;
+            if (count == kValidatedCap) return kValidatedCap;
             queued[count++] = node;
         }
         // Compare saved addresses only. Dereference requests exclusively
         // through the live queue above, including those behind a priority head.
-        for (unsigned n = 0; n < kValidatedCap; ++n) {
-            const unsigned i = (nextSpeculative + n) % kValidatedCap;
-            auto *entry = __atomic_load_n(&validated[i], __ATOMIC_ACQUIRE);
-            if (entry && (entry == directRetryFor || entry == fenceFor || entry == latchRequest)) continue;
+        unsigned oldest = kValidatedCap;
+        for (unsigned i = 0; i < kValidatedCap; ++i) {
+            const auto *entry = validated[i];
+            if (entry == directRetryFor || entry == fenceFor || entry == latchRequest || entry == reportRequest) continue;
             unsigned j = 0;
             while (j < count && queued[j] != entry) ++j;
             if (j < count) continue;
-            if (__atomic_compare_exchange_n(&validated[i], &entry, request, false,
-                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-                nextSpeculative = (i + 1) % kValidatedCap;
-                return true;
-            }
+            if (oldest == kValidatedCap || validatedAt[i] < validatedAt[oldest]) oldest = i;
         }
-        return false;
+        return oldest;
     }
     void removeValidated(const OriginalLegacySwapRequest *request) {
         if (!request) return;
         for (unsigned i = 0; i < kValidatedCap; ++i) {
-            const OriginalLegacySwapRequest *expected = request;
-            (void)__atomic_compare_exchange_n(&validated[i], &expected, nullptr, false,
-                                              __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+            if (validated[i] == request) validated[i] = nullptr;
         }
     }
     void clearValidated() {
-        for (unsigned i = 0; i < kValidatedCap; ++i) {
-            __atomic_store_n(&validated[i], nullptr, __ATOMIC_RELEASE);
-        }
+        memset(validated, 0, sizeof(validated));
     }
 
     bool vsyncWanted() const {
@@ -1140,9 +1130,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         // A queue kick can beat the timer. Leave no outstanding retry when
         // this attempt succeeds or exhausts its budget.
         if (directRetryFor && fenceTimer) fenceTimer->cancelTimeout();
-        if (!isValidated(request)) {
-            // A lost validation on timer wake must retire unshown. The
-            // family checks that we still own the queue head.
+        // Validation can be evicted before the family enqueues the request.
+        // Only a fresh head can take this path. A retry was protected from
+        // eviction, so a missing entry there means it was invalidated.
+        if (!isValidated(request) &&
+            (directRetryFor == request || fenceFor == request || !validateSwap(request))) {
             failTransfer(request);
             return;
         }
@@ -1331,12 +1323,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             // Power notification can withdraw this delivery synchronously.
             // Keep the previous public timing until the callback returns.
             announcePowered(true);
-            if (!sheng_dp_hotplug_current(this, generation)) {
+            if (!publishActiveMode(selected, generation, false)) {
                 announcePowered(false);
                 (void)stopPipe();
                 return;
             }
-            publishActiveMode(selected);
+            connectedGeneration = generation;
             connected = true;
             __atomic_store_n(&native_external_display_active, 1u, __ATOMIC_RELEASE);
             gExtStats[0] = 1;
@@ -1345,13 +1337,22 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                   activeWidth, activeHeight, vsyncHz, modeCount, activeTimingID);
             armFallbackVsync();
         } else {
-            connected = false;
-            __atomic_store_n(&native_external_display_active, 0u, __ATOMIC_RELEASE);
-            gExtStats[0] = 0;
-            if (vsyncFallbackTimer) vsyncFallbackTimer->cancelTimeout();
-            blankNeeded = false;
-            cancelTransfers();
-            (void)stopPipe();
+            disconnectOnGate();
+        }
+    }
+
+    void disconnectOnGate() {
+        const bool notify = connected;
+        connected = false;
+        __atomic_store_n(&native_external_display_active, 0u, __ATOMIC_RELEASE);
+        gExtStats[0] = 0;
+        if (vsyncFallbackTimer) vsyncFallbackTimer->cancelTimeout();
+        blankNeeded = false;
+        cancelTransfers();
+        (void)stopPipe();
+        // The worker can deliver an unplug after a mode change has already
+        // observed the withdrawn generation and disconnected this display.
+        if (notify) {
             IOLog("sheng ext: unplug\n");
             announcePowered(false);
             native_legacy_hotplug_notify(this, 0);
@@ -1437,7 +1438,8 @@ public:
         stopPending = pmOff = blankNeeded = transferred = false;
         directRetryFor = nullptr;
         reportRequest = nullptr;
-        nextSpeculative = 0;
+        validationSequence = 0;
+        clearValidated();
         activeWidth = 1920;
         activeHeight = 1080;
         vsyncHz = 60;
@@ -1573,6 +1575,7 @@ public:
 
     IOReturn setDigitalOutMode(uint32_t colorID, uint32_t timingID) override {
         if (!connected || stopPending) return kIOReturnNotReady;
+        const uint64_t generation = connectedGeneration;
         if (colorID != kExtColorID) return kIOReturnBadArgument;
         if (timingID < kExtTimingBase || timingID >= kExtTimingBase + modeCount) return kIOReturnBadArgument;
         const unsigned idx = timingID - static_cast<uint32_t>(kExtTimingBase);
@@ -1587,16 +1590,33 @@ public:
             cancelTransfers();
             if (!stopPipe() || !startPipe(m)) return kIOReturnNotReady;
         }
-        publishActiveMode(idx);
+        if (!publishActiveMode(idx, generation, restart)) {
+            disconnectOnGate();
+            return kIOReturnNotReady;
+        }
         if (restart) {
-            announcePowered(true);
             armFallbackVsync();
             IOLog("sheng ext: mode %ux%u@%u tid=%u\n", activeWidth, activeHeight, vsyncHz, activeTimingID);
         }
         return kIOReturnSuccess;
     }
 
-    void publishActiveMode(unsigned idx) {
+    void publishTimingProperties() {
+        installBootDimensions(activeWidth, activeHeight);
+        setProperty("DisplayWidth", activeWidth, 32);
+        setProperty("DisplayHeight", activeHeight, 32);
+        setProperty("DPTimingModeId", activeTimingID, 32);
+        native_legacy_set_refresh_properties(this);
+    }
+
+    bool publishActiveMode(unsigned idx, uint64_t generation, bool announceRestart) {
+        if (!sheng_dp_hotplug_current(this, generation)) return false;
+        // The new EDID may already have replaced modes[]. Save the actual
+        // public timing, including the boot dimensions before the first plug.
+        const ShengDpTiming previous = activeMode;
+        const unsigned previousIdx = activeModeIdx;
+        const uint32_t previousID = activeTimingID, width = activeWidth, height = activeHeight, hz = vsyncHz;
+        const uint64_t interval = vsyncInterval;
         const ShengDpTiming &m = modes[idx];
         activeModeIdx  = idx;
         activeMode     = m;
@@ -1606,19 +1626,43 @@ public:
         vsyncHz        = m.refresh_hz ? m.refresh_hz : 60u;
         nanoseconds_to_absolutetime(1000000000ull / vsyncHz, &vsyncInterval);
 
-        installBootDimensions(activeWidth, activeHeight);
-        setProperty("DisplayWidth", activeWidth, 32);
-        setProperty("DisplayHeight", activeHeight, 32);
-        setProperty("DPTimingModeId", activeTimingID, 32);
-        native_legacy_set_refresh_properties(this);
+        publishTimingProperties();
+        bool current = sheng_dp_hotplug_current(this, generation);
+        if (current && announceRestart) {
+            announcePowered(true);
+            current = sheng_dp_hotplug_current(this, generation);
+        }
+        if (!current) {
+            activeMode = previous;
+            activeModeIdx = previousIdx;
+            activeTimingID = previousID;
+            activeWidth = width;
+            activeHeight = height;
+            vsyncHz = hz;
+            vsyncInterval = interval;
+            publishTimingProperties();
+            return false;
+        }
 
         gExtStats[1] = activeWidth;
         gExtStats[2] = activeHeight;
         gExtStats[3] = vsyncHz;
         gExtStats[4] = activeTimingID;
+        return true;
     }
 
     bool validateSwap(const OriginalLegacySwapRequest *request) override {
+        IOWorkLoop *loop = getWorkLoop();
+        if (!loop) return false;
+        if (loop->inGate()) return validateSwapOnGate(request);
+        return loop->runAction([](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<ShengExternalDisplay *>(owner);
+            const auto *req = *static_cast<const OriginalLegacySwapRequest **>(arg);
+            return self->validateSwapOnGate(req) ? kIOReturnSuccess : kIOReturnNotReady;
+        }, this, &request) == kIOReturnSuccess;
+    }
+
+    bool validateSwapOnGate(const OriginalLegacySwapRequest *request) {
         auto bytes = reinterpret_cast<const unsigned char *>(request);
         auto word = [&](unsigned off) {
             uint32_t v = 0;

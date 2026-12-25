@@ -441,12 +441,22 @@ next_action = ["Record frame timing, pixel format and presentation evidence for 
 [[area.evidence]]
 kind = "source"
 reference = "package/ShengDp.cpp"
+result = "On macOS 27.3 (26C5035r), PHY power-down and PLL reset wait for AUX UPDATE even when the AUX branch never started. With HPD high, an AUX timeout or a stalled training fallback reserves one of three rediscoveries. Cleanup polls preserve the TPG transition without spending further attempts."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengExternalDisplay.cpp"
+result = "The display gate evicts the oldest unprotected validation and rechecks a missing queue head against the current mode. Queued swaps, retries and pending latches stay protected. If refresh publication loses the plug generation, the display restores the previous dimensions, timing and refresh and stops scanout. Hardware verification remains pending."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengDp.cpp"
 result = "On macOS 27.3 (26C5035r), LINK and PIXEL0 drain outstanding clock updates before changing parent. Each root holds the PLL until its own oscillator selection completes. A replacement display can request rediscovery within the activation budget after a delayed detach. At dp=3 the worker preserves a TPG-off request through clock shutdown."
 
 [[area.evidence]]
 kind = "source"
 reference = "package/ShengExternalDisplay.cpp"
-result = "A plug requires successful publication of available raw EDID data. The display publishes the active mode after the power callback confirms a current delivery and rejects disconnected mode changes. A full validation cache rotates through speculative entries under the display gate and protects queued swaps, retries and pending latches. Hardware verification remains pending."
+result = "A plug requires successful publication of available raw EDID data. The display publishes the active mode after the power callback confirms a current delivery and rejects disconnected mode changes. Hardware verification remains pending."
 
 [[area.evidence]]
 kind = "source"
@@ -456,7 +466,7 @@ result = "On macOS 27.3 (26C5035r), the driver tracks LINK and INTF branch write
 [[area.evidence]]
 kind = "source"
 reference = "package/ShengExternalDisplay.cpp"
-result = "The display checks the plug generation before scanout and connection notification. Initial and connected mode changes publish active dimensions, timing and refresh after startup. A queued swap that loses validation retires unshown. Device checks for clock stalls, cable changes and swap recovery remain pending."
+result = "The display checks the plug generation before scanout and connection notification. Initial and connected mode changes publish active dimensions, timing and refresh after startup. A retry that loses validation retires unshown. Device checks for clock stalls, cable changes and swap recovery remain pending."
 
 [[area.evidence]]
 kind = "source"
@@ -2375,6 +2385,16 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/tests/sheng_dp_pipe_host.cpp"
+result = "The register model runs AUX clock setup and PHY shutdown with delayed AUX acknowledgment, cable removal and an exhausted retry budget. After TPG-off it stalls LINK shutdown and oscillator selection in sequence, then checks external scanout and the retry limit under repeated stalls."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/tests/sheng_external_display_host.cpp"
+result = "The tests retire slot zero with 15 older speculative entries, delay enqueue through another validation and repeat after a full cache turnover. They withdraw the generation inside refresh publication during plug and mode change and check the restored properties and notifications."
 
 [[area.evidence]]
 kind = "source"
