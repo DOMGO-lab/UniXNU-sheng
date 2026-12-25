@@ -428,6 +428,21 @@ static void test_mmio_ready_and_ungate_failure_contract(void)
         CHECK(rs.mmio_ready == 1u && rs.wait_needed == 0u);
         rs = sheng_disp_sync_readiness(SHENG_DISP_STATE_AWAKE, 0, 0, 1u, 1);
         CHECK(rs.mmio_ready == 1u && rs.wait_needed == 1u);
+        /* Wake-state helper: distinguishes NONE, ACTIVE, READY, and CANCEL. */
+        CHECK(sheng_disp_wake_state(SHENG_DISP_STATE_AWAKE, 0, 0, 1u, 1) == SHENG_DISP_WAKE_READY);
+        CHECK(sheng_disp_wake_state(SHENG_DISP_STATE_AWAKE, 0, 0, 0u, 1) == SHENG_DISP_WAKE_NONE);
+        CHECK(sheng_disp_wake_state(SHENG_DISP_STATE_AWAKE, 0, 0, 1u, 0) == SHENG_DISP_WAKE_NONE);
+        CHECK(sheng_disp_wake_state(SHENG_DISP_STATE_SLEEPING, 0, 0, 0u, 1) == SHENG_DISP_WAKE_CANCEL);
+        CHECK(sheng_disp_wake_state(SHENG_DISP_STATE_FAULTED, 0, 0, 0u, 1) == SHENG_DISP_WAKE_CANCEL);
+        CHECK(sheng_disp_wake_state(SHENG_DISP_STATE_ASLEEP, 0, 0, 0u, 1) == SHENG_DISP_WAKE_ACTIVE);
+        CHECK(sheng_disp_wake_state(SHENG_DISP_STATE_WAKING, 0, 0, 0u, 1) == SHENG_DISP_WAKE_ACTIVE);
+        CHECK(sheng_disp_wake_state(SHENG_DISP_STATE_RECOVERY_PENDING, 0, 0, 0u, 1) == SHENG_DISP_WAKE_ACTIVE);
+        CHECK(sheng_disp_wake_state(SHENG_DISP_STATE_ASLEEP, 0, 0, 0u, 0) == SHENG_DISP_WAKE_NONE);
+        CHECK(sheng_disp_wake_state(SHENG_DISP_STATE_ASLEEP, 1, 0, 0u, 1) == SHENG_DISP_WAKE_CANCEL);
+        CHECK(sheng_disp_wake_state(SHENG_DISP_STATE_WAKING, 1, 0, 0u, 1) == SHENG_DISP_WAKE_CANCEL);
+        CHECK(sheng_disp_wake_state(SHENG_DISP_STATE_ASLEEP, 0, 1, 0u, 1) == SHENG_DISP_WAKE_CANCEL);
+        CHECK(sheng_disp_wake_state(SHENG_DISP_STATE_WAKING, 0, 1, 0u, 1) == SHENG_DISP_WAKE_CANCEL);
+        CHECK(sheng_disp_wake_state(SHENG_DISP_STATE_ASLEEP, 0, 0, 1u, 1) == SHENG_DISP_WAKE_NONE);
     }
 
     /* R9.4 (Important 5): Ungated FAULTED after DISP_CC hw-check exhausts retries while scanout_active=0 ->
@@ -910,6 +925,80 @@ static void test_runtime_recovery(void) {
     failDcs = 0;
     CHECK(executeEnterStandby(&st, true, true, true));
     CHECK(biasCuts == 1 && clockGates == 1 && st.clocksGated);
+
+    // Coherent wake snapshot transition tests (worker startup, wake, recovery, renewed sleep, fault, system sleep).
+    {
+        NativeAdrenoDisplayWakeInfo wi{};
+        st.inSystemSleep = false;
+        sheng_system_sleeping = 0u;
+        st.wantOff = false;
+        st.clocksGated = 0u;
+        st.workerStarted = false;
+        st.state = SHENG_DISP_STATE_AWAKE;
+        now = 1000u;
+        syncMmioReadyLocked(&st, true);
+        CHECK(native_adreno_display_wake_info(&wi) && wi.state == SHENG_DISP_WAKE_NONE);
+
+        st.workerStarted = true;
+        st.state = SHENG_DISP_STATE_ASLEEP;
+        now = 1100u;
+        syncMmioReadyLocked(&st, false);
+        CHECK(native_adreno_display_wake_info(&wi) && wi.state == SHENG_DISP_WAKE_ACTIVE);
+        const uint32_t wakeGen = wi.gen;
+        CHECK(wakeGen != 0u && wi.done_abs == 0u);
+
+        // Repeated ACTIVE must not bump gen.
+        st.state = SHENG_DISP_STATE_WAKING;
+        now = 1200u;
+        syncMmioReadyLocked(&st, false);
+        CHECK(native_adreno_display_wake_info(&wi) && wi.state == SHENG_DISP_WAKE_ACTIVE && wi.gen == wakeGen);
+
+        // Transition ACTIVE -> READY stamps done_abs without bumping gen again.
+        st.state = SHENG_DISP_STATE_AWAKE;
+        now = 1331u;
+        syncMmioReadyLocked(&st, true);
+        CHECK(native_adreno_display_wake_info(&wi) && wi.state == SHENG_DISP_WAKE_READY &&
+              wi.gen == wakeGen && wi.done_abs == 1331u);
+
+        // Repeated READY keeps original done_abs.
+        now = 1500u;
+        syncMmioReadyLocked(&st, true);
+        CHECK(native_adreno_display_wake_info(&wi) && wi.done_abs == 1331u && wi.gen == wakeGen);
+
+        // Renewed display-off cancels immediately.
+        sheng_display_standby_notify(true);
+        CHECK(native_adreno_display_wake_info(&wi) && wi.state == SHENG_DISP_WAKE_CANCEL && wi.done_abs == 0u);
+
+        // Fault cancels; direct CANCEL -> READY bumps gen and stamps done_abs.
+        st.wantOff = false;
+        st.state = SHENG_DISP_STATE_FAULTED;
+        syncMmioReadyLocked(&st, false);
+        CHECK(native_adreno_display_wake_info(&wi) && wi.state == SHENG_DISP_WAKE_CANCEL);
+        st.state = SHENG_DISP_STATE_AWAKE;
+        now = 2000u;
+        syncMmioReadyLocked(&st, true);
+        CHECK(native_adreno_display_wake_info(&wi) && wi.state == SHENG_DISP_WAKE_READY &&
+              wi.gen == wakeGen + 1u && wi.done_abs == 2000u);
+
+        // Recovery pending reports ACTIVE with new gen.
+        st.state = SHENG_DISP_STATE_RECOVERY_PENDING;
+        now = 2100u;
+        syncMmioReadyLocked(&st, false);
+        CHECK(native_adreno_display_wake_info(&wi) && wi.state == SHENG_DISP_WAKE_ACTIVE && wi.gen == wakeGen + 2u);
+
+        // Global sheng_system_sleeping overrides snapshot to CANCEL immediately.
+        sheng_system_sleeping = 1u;
+        CHECK(native_adreno_display_wake_info(&wi) && wi.state == SHENG_DISP_WAKE_CANCEL && wi.done_abs == 0u);
+        sheng_system_sleeping = 0u;
+        // Odd seqlock reports transient CONTENDED with return false (never authoritative NONE).
+        const uint32_t savedSeq = gWakeSeq;
+        gWakeSeq = savedSeq + 1u;
+        CHECK(!native_adreno_display_wake_info(&wi) && wi.state == SHENG_DISP_WAKE_CONTENDED);
+        gWakeSeq = savedSeq;
+        st.state = SHENG_DISP_STATE_AWAKE;
+        st.wantOff = false;
+        syncMmioReadyLocked(&st, true);
+    }
     gState = nullptr;
 }
 #endif

@@ -700,6 +700,56 @@ static inline struct sheng_disp_readiness_sync sheng_disp_sync_readiness(
     return r;
 }
 
+enum {
+    SHENG_DISP_WAKE_NONE      = 0u,
+    SHENG_DISP_WAKE_ACTIVE    = 1u,
+    SHENG_DISP_WAKE_READY     = 2u,
+    SHENG_DISP_WAKE_CANCEL    = 3u,
+    SHENG_DISP_WAKE_CONTENDED = 4u,
+};
+
+#ifndef NATIVE_ADRENO_DISPLAY_WAKE_INFO_DEFINED
+#define NATIVE_ADRENO_DISPLAY_WAKE_INFO_DEFINED
+enum {
+    NATIVE_ADRENO_DISP_WAKE_NONE      = 0u,
+    NATIVE_ADRENO_DISP_WAKE_ACTIVE    = 1u,
+    NATIVE_ADRENO_DISP_WAKE_READY     = 2u,
+    NATIVE_ADRENO_DISP_WAKE_CANCEL    = 3u,
+    NATIVE_ADRENO_DISP_WAKE_CONTENDED = 4u,
+};
+
+struct NativeAdrenoDisplayWakeInfo {
+    uint64_t done_abs;
+    uint32_t gen;
+    uint32_t state;
+};
+#endif
+
+static inline uint32_t sheng_disp_wake_state(
+    uint32_t state,
+    int in_system_sleep,
+    int want_off,
+    uint32_t mmio_ready,
+    int worker_started)
+{
+    if (in_system_sleep || want_off ||
+        state == SHENG_DISP_STATE_SLEEPING ||
+        state == SHENG_DISP_STATE_FAULTED) {
+        return SHENG_DISP_WAKE_CANCEL;
+    }
+    if (!worker_started) return SHENG_DISP_WAKE_NONE;
+    if (state == SHENG_DISP_STATE_AWAKE) {
+        return mmio_ready ? SHENG_DISP_WAKE_READY : SHENG_DISP_WAKE_NONE;
+    }
+    if (!mmio_ready &&
+        (state == SHENG_DISP_STATE_WAKING ||
+         state == SHENG_DISP_STATE_ASLEEP ||
+         state == SHENG_DISP_STATE_RECOVERY_PENDING)) {
+        return SHENG_DISP_WAKE_ACTIVE;
+    }
+    return SHENG_DISP_WAKE_NONE;
+}
+
 bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
 bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
 // The DP pipe holds this reservation from its first MDP read through confirmed detach.

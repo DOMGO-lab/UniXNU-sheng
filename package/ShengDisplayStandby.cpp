@@ -116,6 +116,46 @@ volatile uint32_t gInitState = kDispInitNotRequested;
 // across the entire async wake window until clocks are ungated and hardware audit confirms
 // MDSS_GDSC PWR_ON && AHB !CLK_OFF && MDP ENABLE && !CLK_OFF (distinguished from raw audit.mmio_ready).
 volatile uint32_t gMmioReady = 1u;
+// Coherent lock-free display-wake snapshot consumed by Adreno740 dispatchWithScanoutWait().
+// Single writer: publishWakeSnapshotLocked() (serialized by st->vblankLock when present).
+// Values match NativeAdrenoScanoutSync.h NATIVE_ADRENO_DISP_WAKE_* ABI.
+volatile uint32_t gWakeSeq = 0u;
+uint32_t gWakeGen = 0u;
+uint32_t gWakeState = SHENG_DISP_WAKE_NONE;
+uint64_t gWakeDoneAbs = 0u;
+
+inline void publishWakeSnapshotLocked(uint32_t newState) {
+    const uint32_t prevState = __atomic_load_n(&gWakeState, __ATOMIC_RELAXED);
+    if (prevState == newState) return;
+    uint32_t gen = __atomic_load_n(&gWakeGen, __ATOMIC_RELAXED);
+    uint64_t doneAbs = __atomic_load_n(&gWakeDoneAbs, __ATOMIC_RELAXED);
+    if (newState == SHENG_DISP_WAKE_ACTIVE) {
+        ++gen;
+        doneAbs = 0u;
+    } else if (newState == SHENG_DISP_WAKE_READY) {
+        if (prevState != SHENG_DISP_WAKE_ACTIVE) ++gen;
+        doneAbs = mach_absolute_time();
+    } else {
+        doneAbs = 0u;
+    }
+    const uint32_t seq = __atomic_load_n(&gWakeSeq, __ATOMIC_RELAXED);
+    __atomic_store_n(&gWakeSeq, seq + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&gWakeState, newState, __ATOMIC_RELAXED);
+    __atomic_store_n(&gWakeGen, gen, __ATOMIC_RELAXED);
+    __atomic_store_n(&gWakeDoneAbs, doneAbs, __ATOMIC_RELAXED);
+    __atomic_store_n(&gWakeSeq, seq + 2u, __ATOMIC_RELEASE);
+}
+
+inline void publishWakeSnapshot(const StandbyState *st, uint32_t newState) {
+    if (st && st->vblankLock) {
+        const IOInterruptState is = IOSimpleLockLockDisableInterrupt(st->vblankLock);
+        publishWakeSnapshotLocked(newState);
+        IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);
+    } else {
+        publishWakeSnapshotLocked(newState);
+    }
+}
 
 inline bool isClocksGated(const StandbyState *st) {
     return __atomic_load_n(&st->clocksGated, __ATOMIC_ACQUIRE) != 0u;
@@ -143,6 +183,9 @@ inline bool syncMmioReadyLocked(const StandbyState *st, bool auditOk) {
         auditOk ? 1u : 0u, st->wantOff ? 1 : 0);
     __atomic_store_n(&gMmioReady, rs.mmio_ready, __ATOMIC_RELEASE);
     __atomic_store_n(&gStandbyWaitNeeded, rs.wait_needed, __ATOMIC_RELEASE);
+    const uint32_t wakeState = sheng_disp_wake_state(
+        st->state, sleeping ? 1 : 0, st->wantOff ? 1 : 0, rs.mmio_ready, st->workerStarted ? 1 : 0);
+    publishWakeSnapshot(st, wakeState);
     return rs.mmio_ready != 0u;
 }
 
@@ -478,6 +521,7 @@ bool gateDispCcClocks(StandbyState *st) {
             return false;
         }
         __atomic_store_n(&gMmioReady, 0u, __ATOMIC_RELEASE);
+        publishWakeSnapshotLocked(SHENG_DISP_WAKE_CANCEL);
         quiesceIrqsLocked(st);
         setClocksGated(st, true);
         IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);
@@ -987,11 +1031,15 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                     st->state = SHENG_DISP_STATE_ASLEEP;
                     __atomic_store_n(&gStandbyWaitNeeded, 1u, __ATOMIC_RELEASE);
                     __atomic_store_n(&gMmioReady, 0u, __ATOMIC_RELEASE);
+                    publishWakeSnapshot(st, sheng_disp_wake_state(
+                        st->state, sysSleeping ? 1 : 0, st->wantOff ? 1 : 0, 0u, st->workerStarted ? 1 : 0));
                     continue;
                 }
                 st->state = d.next_state;
                 __atomic_store_n(&gStandbyWaitNeeded, 1u, __ATOMIC_RELEASE);
                 __atomic_store_n(&gMmioReady, 0u, __ATOMIC_RELEASE);
+                publishWakeSnapshot(st, sheng_disp_wake_state(
+                    st->state, sysSleeping ? 1 : 0, st->wantOff ? 1 : 0, 0u, st->workerStarted ? 1 : 0));
                 actionForSystemSleep = sysSleeping;
                 action = d.action;
                 break;
@@ -1266,6 +1314,7 @@ extern "C" void sheng_display_standby_notify(bool off) {
         if (!st->wantOff) {
             st->wantOff = true;
             st->offRequestedAt = mach_absolute_time();
+            publishWakeSnapshot(st, SHENG_DISP_WAKE_CANCEL);
             if (st->mode >= SHENG_DISP_MODE_SOFT && st->state != SHENG_DISP_STATE_FAULTED) {
                 __atomic_store_n(&gStandbyWaitNeeded, 1u, __ATOMIC_RELEASE);
             }
@@ -1344,6 +1393,7 @@ extern "C" void sheng_display_standby_sleep_quiesce(void) {
     IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);
     __atomic_store_n(&gStandbyWaitNeeded, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gMmioReady, 0u, __ATOMIC_RELEASE);
+    publishWakeSnapshot(st, SHENG_DISP_WAKE_CANCEL);
     if (!st->workerStarted || st->mode < SHENG_DISP_MODE_SOFT || st->state == SHENG_DISP_STATE_FAULTED) {
         IOLockUnlock(st->lock);
         return;
@@ -1379,11 +1429,49 @@ extern "C" void sheng_display_standby_wake_async(void) {
                                st->state == SHENG_DISP_STATE_FAULTED || st->state == SHENG_DISP_STATE_ASLEEP)) {
         sampleAuditLocked(st);
         syncMmioReadyLocked(st, st->audit.mmio_ready != 0u);
+    } else if (st->state != SHENG_DISP_STATE_AWAKE) {
+        syncMmioReadyLocked(st, false);
     }
     if (st->workerStarted && st->state != SHENG_DISP_STATE_AWAKE) {
         thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     }
     IOLockUnlock(st->lock);
+}
+
+// Strong provider consumed by Adreno740 dispatchWithScanoutWait() (weak fallback in NativeAdrenoUserClient.cpp).
+extern "C" bool native_adreno_display_wake_info(struct NativeAdrenoDisplayWakeInfo *out) {
+    if (!out) return false;
+    if (__builtin_expect(__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u, 0)) {
+        out->done_abs = 0u;
+        out->gen = 0u;
+        out->state = SHENG_DISP_WAKE_CANCEL;
+        return true;
+    }
+    for (unsigned attempt = 0; attempt < 32u; ++attempt) {
+        const uint32_t s1 = __atomic_load_n(&gWakeSeq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) continue;
+        const uint32_t state = __atomic_load_n(&gWakeState, __ATOMIC_RELAXED);
+        const uint32_t gen = __atomic_load_n(&gWakeGen, __ATOMIC_RELAXED);
+        const uint64_t doneAbs = __atomic_load_n(&gWakeDoneAbs, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const uint32_t s2 = __atomic_load_n(&gWakeSeq, __ATOMIC_RELAXED);
+        if (s1 == s2) {
+            if (__builtin_expect(__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u, 0)) {
+                out->done_abs = 0u;
+                out->gen = 0u;
+                out->state = SHENG_DISP_WAKE_CANCEL;
+                return true;
+            }
+            out->done_abs = doneAbs;
+            out->gen = gen;
+            out->state = state;
+            return true;
+        }
+    }
+    out->done_abs = 0u;
+    out->gen = 0u;
+    out->state = SHENG_DISP_WAKE_CONTENDED;
+    return false;
 }
 
 extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
