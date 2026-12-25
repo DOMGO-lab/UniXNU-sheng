@@ -224,13 +224,24 @@ static void sheng_battery_pan_reenable() {}
 bool sheng_dp_altmode_is_acked() { return true; }
 bool sheng_display_standby_wait_awake() { return true; }
 static unsigned discoveries;
+static ShengDpStatusSnapshot dockSink;
 bool dispccEnableAuxClk(ShengDpState *);
 bool phyAuxInit(ShengDpState *, bool, bool);
+void clearSinkInfo(ShengDpState *);
 static bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool high, bool force) {
     CHECK(!st->linkReady && !st->hotplugReported && !st->dpuActive && !st->pixelClkOffPending);
     ++discoveries;
     st->snap.stage = 3;
-    return dispccEnableAuxClk(st) && phyAuxInit(st, fourLane, reverse) && (high || force);
+    if (!dispccEnableAuxClk(st) || !phyAuxInit(st, fourLane, reverse)) return false;
+    // Read the dock independently of the snapshot that discovery clears.
+    clearSinkInfo(st);
+    if (!high && !force) return false;
+    st->snap.dpcd_ok = dockSink.dpcd_ok;
+    st->snap.dpcd = dockSink.dpcd;
+    st->snap.sink_count = dockSink.sink_count;
+    st->snap.edid = dockSink.edid;
+    st->snap.edid_bytes = dockSink.edid_bytes;
+    return st->snap.dpcd_ok;
 }
 static uint64_t nowMs;
 static uint64_t mach_absolute_time() {return nowMs * 1000000ull;}
@@ -275,6 +286,10 @@ static void modeChanges() {
     ShengDpAltmodeEvent pulse = {}, notice = {};
     pulse.hpd_state = notice.hpd_state = 1; pulse.hpd_irq = 1;
     ShengDpState st{};
+    const auto publish = [&](const ShengDpTiming &mode) {
+        CHECK(sheng_dp_dpu_start(&mode, 0, 0, true));
+        CHECK(sheng_dp_commit_resume_mode(&st, st.hotplugGeneration));
+    };
     const auto plug = [&] {
         if (st.dpuActive) CHECK(sheng_dp_dpu_stop());
         timing = false; pending = 0;
@@ -284,21 +299,24 @@ static void modeChanges() {
         st.snap.trained = 1; st.snap.link_rate_khz = 270000; st.snap.link_lanes = 2; st.snap.edid_bytes = 256;
         std::memset(st.edidRaw, 0x5a, sizeof(st.edidRaw));
         st.appliedActive = st.hotplugReported = st.linkReady = true;
+        st.hotplugCb = [](bool, void *, uint64_t) {};
+        st.hotplugCtx = &st;
+        st.hotplugGeneration = 1;
         dockSays(1, 0x77, 1);
         ShengDpTiming t;
         CHECK(!sheng_dp_get_resume_mode(&t));       // a cable just plugged in has nothing to come back to
-        CHECK(sheng_dp_dpu_start(&fhd, 0, 0, true));
+        publish(fhd);
     };
     const auto keeps = [&](const ShengDpAltmodeEvent &ev) {
         IOLockLock(&lock); const bool r = dpKeepRunningLocked(&st, ev, false, false); IOLockUnlock(&lock); return r;
     };
-    const auto change = [&](const ShengDpTiming &t) {sheng_dp_dpu_stop(); CHECK(sheng_dp_dpu_start(&t, 0, 0, true));};
+    const auto change = [&](const ShengDpTiming &t) {sheng_dp_dpu_stop(); publish(t);};
 
     // The first picture goes out on the link just trained. Every later mode cuts the stream, and a dock then drops the link for good
     // (2279W: lanes=0/0 1.5 s after the change), so the link is trained again at the rate it had.
     trains.clear(); plug(); CHECK(trains.empty());
     change(hd); CHECK(trains == std::vector<uint32_t>({270000}) && !st.dpuRestarting && st.dpuActive);
-    CHECK(sheng_dp_dpu_start(&fhd, 0, 0, true) && trains.size() == 2);        // merged plug events: no stop in between
+    publish(fhd); CHECK(trains.size() == 2);        // merged plug events: no stop in between
     // A mode the link is too slow for: once, at the higher rate.
     trains.clear(); st.snap.dpcd.max_link_rate_khz = 540000; ShengDpTiming qhd = timingOf(2560, 1440, 241500);
     change(qhd); CHECK(trains == std::vector<uint32_t>({540000}));
@@ -324,7 +342,7 @@ static void modeChanges() {
     CHECK(keeps(pulse) && looks == 1); CHECK(keeps(notice) && looks == 1);
     // The pulse handled between the stop and the start of the change.
     plug(); sheng_dp_dpu_stop(); CHECK(!st.dpuActive && keeps(pulse) && keeps(notice));
-    CHECK(sheng_dp_dpu_start(&hd, 0, 0, true) && !st.dpuRestarting);
+    publish(hd); CHECK(!st.dpuRestarting);
     // The display is not up for another reason: that is not a change of mode.
     plug(); st.hotplugReported = false; sheng_dp_dpu_stop(); CHECK(!st.dpuRestarting && !keeps(pulse));
     // Other lanes or the plug turned over: always from the start.
@@ -354,7 +372,7 @@ static void modeChanges() {
     ShengDpTiming t = {};
     plug(); change(hd);
     CHECK(sheng_dp_get_resume_mode(&t) && t.h_active == 1280 && t.v_active == 720);
-    CHECK(sheng_dp_dpu_start(&t, 0, 0, true) && st.keepResumed);
+    publish(t); CHECK(st.keepResumed);
     nowMs += 500; CHECK(dpMsSince(st.keepSince) == 500 && !sheng_dp_resume_again(st.keepResumed, dpMsSince(st.keepSince)));
     nowMs += SHENG_DP_RESUME_GUARD_MS; CHECK(sheng_dp_resume_again(st.keepResumed, dpMsSince(st.keepSince)));
     change(fhd); CHECK(!st.keepResumed);            // chosen by the user, not brought back
@@ -518,13 +536,13 @@ static void linkClockShutdown() {
     }
 }
 
-static void postAlt(bool high, bool reverse = false) {
+static void postAlt(bool high, bool reverse = false, bool irq = false) {
     uint8_t event[21]{};
     sheng_dp_put32(event, SHENG_DP_ALTMODE_OWNER);
     sheng_dp_put32(event + 8, (SHENG_DP_SVID << 16) | SHENG_DP_ALTMODE_OP_NOTIFY_IND);
     event[13] = reverse;
     event[14] = SHENG_DP_MUX_USB3_DP;
-    event[20] = high ? 0x40 : 0;
+    event[20] = (high ? 0x40 : 0) | (irq ? 0x80 : 0);
     sheng_dp_altmode_receive(event, sizeof(event), nullptr);
 }
 
@@ -533,16 +551,59 @@ static void setupSink(ShengDpState &st, IOLock &lock) {
     st.dpLevel = 3; st.dispCc.va = kCc; st.mdss.va = kMdss; st.dpMmio.va = kDp;
     st.qmpPhy.va = 0x40000000; st.gcc39.va = 0x50000000;
     st.alt.svid = SHENG_DP_SVID; st.alt.mux_ctrl = SHENG_DP_MUX_USB3_DP; st.alt.hpd_state = 1;
-    st.snap.alt_valid = st.snap.dpcd_ok = st.snap.edid.valid = st.snap.edid.mode_count = 1;
+    st.snap.alt_valid = st.snap.dpcd_ok = st.snap.edid.valid = 1;
+    st.snap.edid_bytes = 128;
     st.snap.dpcd.max_lanes = st.snap.link_lanes = 2;
     st.snap.dpcd.max_link_rate_khz = 270000;
+    st.snap.edid.mode_count = 2;
     st.snap.edid.modes[0] = timingOf(1920, 1080, 148500);
+    st.snap.edid.modes[1] = timingOf(1280, 720, 74250);
+    dockSink = st.snap;
     st.laneMap = SHENG_DP_LANE_MAP_STRAIGHT;
 }
 
 static void startExternal(bool on, void *ctx, uint64_t gen) {
     CHECK(on && sheng_dp_hotplug_current(ctx, gen));
     CHECK(sheng_dp_dpu_start_checked(&gDp->snap.edid.modes[0], 0, 0, true, ctx, gen));
+}
+
+static void withdrawnMode() {
+    IOLock lock{};
+    ShengDpState st{};
+    setupSink(st, lock);
+    const auto hd = dockSink.edid.modes[1];
+    unsigned plugs = 0;
+    sheng_dp_set_hotplug_cb([](bool on, void *ctx, uint64_t gen) {
+        if (!on) {
+            CHECK(sheng_dp_dpu_stop());
+            return;
+        }
+        auto &plugs = *static_cast<unsigned *>(ctx);
+        ShengDpTiming mode = gDp->snap.edid.modes[0];
+        CHECK(sheng_dp_get_resume_mode(&mode) == (plugs != 0));
+        CHECK(mode.h_active == 1920 && mode.v_active == 1080);
+        CHECK(sheng_dp_dpu_start_checked(&mode, 0, 0, true, ctx, gen));
+        CHECK(sheng_dp_commit_resume_mode(ctx, gen));
+        ++plugs;
+    }, &plugs);
+    postAlt(true);
+    workerPass();
+    CHECK(plugs == 1 && st.keepValid && !st.keepResumed);
+    const auto generation = st.hotplugGeneration, since = st.keepSince;
+    CHECK(sheng_dp_dpu_stop() && sheng_dp_dpu_start_checked(&hd, 0, 0, true, nullptr, 0));
+    CHECK(st.dpuWidth == 1280 && st.dpuHeight == 720);
+    postAlt(false); // HPD drops while the display publishes the new refresh rate.
+    CHECK(!sheng_dp_hotplug_current(&plugs, generation));
+    CHECK(!sheng_dp_commit_resume_mode(&plugs, generation));
+    CHECK(st.keepValid && st.keepMode.h_active == 1920 && st.keepSince == since);
+    CHECK(sheng_dp_dpu_stop());
+    workerPass();
+    CHECK(!st.snap.edid.valid && !st.dpuActive && st.keepValid);
+    postAlt(true);
+    workerPass();
+    CHECK(plugs == 2 && st.keepResumed && st.dpuWidth == 1920 && st.dpuHeight == 1080);
+    sheng_dp_set_hotplug_cb(nullptr, &plugs);
+    CHECK(dpQuiesceLinkLocked(&st, true));
 }
 
 static void delayedAuxUpdate() {
@@ -618,12 +679,113 @@ static void delayedTrainingFallback() {
     CHECK(dpQuiesceLinkLocked(&st, true));
 }
 
-static void stalledTrainingBudget() {
+static void forcedProbeRetry() {
+    enum Fault { None, Aux, Fallback };
+    for (Fault fault : {None, Aux, Fallback}) {
+        IOLock lock{};
+        ShengDpState st{};
+        setupSink(st, lock);
+        dockSink.dpcd.downstream_present = 1;
+        dockSink.sink_count = 0;
+        sheng_dp_set_hotplug_cb(startExternal, &st);
+        CHECK(!sheng_dp_control(1, 1));
+        auxRcg.stallReparent = fault == Aux;
+        trainingWorks = fault != Fallback;
+        stallAfterTraining = fault == Fallback;
+        workerPass();
+        if (fault != None) {
+            CHECK(st.quiescePending && st.dirty && st.startRetries == 1 && !st.dpuActive);
+            workerPass();
+            CHECK(st.startRetries == 1 && st.dirty && st.quiescePending);
+            auxRcg.stallReparent = stallAfterTraining = linkBranch.stallOff = false;
+            trainingWorks = true;
+            workerPass();
+        }
+        CHECK(st.snap.edid.valid && st.snap.dpcd.downstream_present && !st.snap.sink_count);
+        CHECK(st.dpuActive && timing && st.hotplugReported && st.linkReady);
+        CHECK(!st.dirty && !st.reprobeReq && !st.startRetries);
+        sheng_dp_set_hotplug_cb(nullptr, &st);
+        CHECK(dpQuiesceLinkLocked(&st, true));
+    }
+}
+
+static void tpgRetryBudget() {
+    for (unsigned level : {2u, 3u}) {
+        IOLock lock{};
+        ShengDpState st{};
+        setupSink(st, lock);
+        st.dpLevel = level;
+        if (level == 3) sheng_dp_set_hotplug_cb(startExternal, &st);
+        CHECK(!sheng_dp_control(1, 4));
+        trainingWorks = false;
+        stallAfterTraining = true;
+        for (unsigned n = 1; n <= ShengDpState::kMaxStartRetries; ++n) {
+            linkBranch.stallOff = false;
+            workerPass();
+            CHECK(st.quiescePending && st.dirty && st.tpgOnReq && st.startRetries == n);
+        }
+        stallAfterTraining = linkBranch.stallOff = false;
+        trainingWorks = true;
+        workerPass();
+        CHECK(st.snap.tpg_enabled && st.snap.mainlink_ready && !st.dpuActive && !st.dirty);
+        CHECK(!st.startRetries);
+        if (level == 2) {
+            const auto before = looks;
+            dockSays(1, 0x77, 1);
+            postAlt(true, false, true);
+            workerPass();
+            CHECK(looks == before + 1 && st.snap.tpg_enabled);
+        } else {
+            CHECK(!sheng_dp_control(1, 5));
+            trainingWorks = false;
+            stallAfterTraining = true;
+            workerPass();
+            CHECK(st.dirty && st.quiescePending && st.startRetries == 1);
+            stallAfterTraining = linkBranch.stallOff = false;
+            trainingWorks = true;
+            workerPass();
+            CHECK(st.dpuActive && timing && st.hotplugReported && !st.snap.tpg_enabled);
+            CHECK(!st.startRetries && !st.dirty && !st.tpgOffReq);
+            sheng_dp_set_hotplug_cb(nullptr, &st);
+        }
+        CHECK(dpQuiesceLinkLocked(&st, true));
+    }
+}
+
+static void tpgOffAcrossDiscovery() {
+    IOLock lock{};
+    ShengDpState st{};
+    setupSink(st, lock);
+    st.dpLevel = 2;
+    postAlt(true);
+    workerPass();
+    CHECK(st.snap.tpg_enabled);
+    CHECK(!sheng_dp_control(1, 5));
+    postAlt(true); // Coalesced HPD forces discovery, which clears the TPG snapshot.
+    const auto before = discoveries;
+    trainingWorks = false;
+    stallAfterTraining = true;
+    workerPass();
+    CHECK(discoveries == before + 1 && !st.snap.tpg_enabled && st.tpgOffReq);
+    CHECK(st.quiescePending && st.dirty && st.startRetries == 1);
+    stallAfterTraining = linkBranch.stallOff = false;
+    trainingWorks = true;
+    workerPass();
+    CHECK(discoveries == before + 2 && st.snap.trained && st.snap.mainlink_ready);
+    CHECK(!st.snap.tpg_enabled && !st.tpgOffReq && !st.dirty);
+    CHECK(dpQuiesceLinkLocked(&st, true));
+}
+
+static void stalledTrainingBudget(bool forced) {
     IOLock lock{};
     ShengDpState st{};
     setupSink(st, lock);
     sheng_dp_set_hotplug_cb(startExternal, &st);
     const auto before = trains.size();
+    if (forced) {
+        dockSink.dpcd.downstream_present = 1;
+        CHECK(!sheng_dp_control(1, 1));
+    }
     trainingWorks = false;
     stallAfterTraining = st.dirty = true;
     for (unsigned i = 0; i <= ShengDpState::kMaxStartRetries; ++i) {
@@ -631,6 +793,7 @@ static void stalledTrainingBudget() {
         workerPass();
         CHECK(st.linkBranchOwned && st.quiescePending && trains.size() == before + i + 1);
         CHECK(st.dirty == (i < ShengDpState::kMaxStartRetries));
+        CHECK(st.reprobeReq == (forced && st.dirty));
     }
     stallAfterTraining = linkBranch.stallOff = false;
     trainingWorks = true;
@@ -785,8 +948,6 @@ static void pendingControls() {
         IOLock lock{};
         ShengDpState st{};
         setupSink(st, lock);
-        st.snap.edid.mode_count = 2;
-        st.snap.edid.modes[1] = timingOf(1280, 720, 74250);
         CHECK(!sheng_dp_control(1, 4) && !sheng_dp_control(1, 6) && !sheng_dp_control(1, 7));
         duringWorker = [&] {
             postAlt(true, true);
@@ -1023,9 +1184,14 @@ int main() {
     clockShutdown();
     delayedPixelUpdate();
     linkClockShutdown();
+    withdrawnMode();
     delayedAuxUpdate();
     delayedTrainingFallback();
-    stalledTrainingBudget();
+    forcedProbeRetry();
+    tpgRetryBudget();
+    tpgOffAcrossDiscovery();
+    stalledTrainingBudget(false);
+    stalledTrainingBudget(true);
     stalePlug();
     activationBudget();
     replaceService();

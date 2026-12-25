@@ -284,6 +284,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     const OriginalLegacySwapRequest *validated[kValidatedCap];
     uint64_t validatedAt[kValidatedCap];
     uint64_t validationSequence;
+    const OriginalLegacySwapRequest *flushWaitFor;
     const OriginalLegacySwapRequest *fenceFor;
     uint32_t fenceTarget;
     uint64_t fenceSince;
@@ -350,6 +351,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         }
         return false;
     }
+    const OriginalLegacySwapRequest *familyCurrentSwap() const {
+        const OriginalLegacySwapRequest *request = nullptr;
+        memcpy(&request, reinterpret_cast<const unsigned char *>(this) + kLegacyCurrentSwap, sizeof(request));
+        return request;
+    }
     // All cache mutations share the family queue's gate. An address can
     // be reused without the earlier validation ever reaching the queue.
     bool addValidated(const OriginalLegacySwapRequest *request) {
@@ -365,6 +371,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         return true;
     }
     unsigned oldestSpeculativeOnGate() {
+        const auto *activeRequest = familyCurrentSwap();
         const OriginalLegacySwapRequest *queued[kValidatedCap];
         unsigned count = 0;
         for (auto *node = pendingSwapRequest(); node; node = queuedAfter(node)) {
@@ -376,7 +383,8 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         unsigned oldest = kValidatedCap;
         for (unsigned i = 0; i < kValidatedCap; ++i) {
             const auto *entry = validated[i];
-            if (entry == directRetryFor || entry == fenceFor || entry == latchRequest || entry == reportRequest) continue;
+            if (entry == activeRequest || entry == flushWaitFor || entry == directRetryFor ||
+                entry == fenceFor || entry == latchRequest || entry == reportRequest) continue;
             unsigned j = 0;
             while (j < count && queued[j] != entry) ++j;
             if (j < count) continue;
@@ -386,11 +394,13 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     }
     void removeValidated(const OriginalLegacySwapRequest *request) {
         if (!request) return;
+        if (flushWaitFor == request) flushWaitFor = nullptr;
         for (unsigned i = 0; i < kValidatedCap; ++i) {
             if (validated[i] == request) validated[i] = nullptr;
         }
     }
     void clearValidated() {
+        flushWaitFor = nullptr;
         memset(validated, 0, sizeof(validated));
     }
 
@@ -1106,7 +1116,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         latchArmed = false;
         const OriginalLegacySwapRequest *req = latchRequest;
         latchRequest = nullptr;
-        if (req) (void)retireSwap(req, true);
+        if (req) (void)retireSwap(req, isValidated(req));
         transferred = false;
         if (blankNeeded) submitPowerBlank();
         else if (pmOff) (void)sheng_dp_set_sink_power(false);
@@ -1129,12 +1139,10 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         if (!request) return;
         // A queue kick can beat the timer. Leave no outstanding retry when
         // this attempt succeeds or exhausts its budget.
-        if (directRetryFor && fenceTimer) fenceTimer->cancelTimeout();
-        // Validation can be evicted before the family enqueues the request.
-        // Only a fresh head can take this path. A retry was protected from
-        // eviction, so a missing entry there means it was invalidated.
-        if (!isValidated(request) &&
-            (directRetryFor == request || fenceFor == request || !validateSwap(request))) {
+        if ((directRetryFor || flushWaitFor == request) && fenceTimer) fenceTimer->cancelTimeout();
+        // A cache miss can mean revocation or a previous plug generation.
+        // Only the family's validation path can authorize a submission.
+        if (!isValidated(request)) {
             failTransfer(request);
             return;
         }
@@ -1144,10 +1152,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         }
 
         if (sheng_dp_dpu_flush_pending()) {
-            if (fenceTimer) fenceTimer->setTimeoutUS(2000);
-            else failTransfer(request);
+            if (!fenceTimer) { failTransfer(request); return; }
+            flushWaitFor = request;
+            fenceTimer->setTimeoutUS(2000);
             return;
         }
+        if (flushWaitFor == request) flushWaitFor = nullptr;
 
         auto bytes = reinterpret_cast<const unsigned char *>(request);
         OSObject *surface = nullptr;
@@ -1627,11 +1637,12 @@ public:
         nanoseconds_to_absolutetime(1000000000ull / vsyncHz, &vsyncInterval);
 
         publishTimingProperties();
-        bool current = sheng_dp_hotplug_current(this, generation);
-        if (current && announceRestart) {
-            announcePowered(true);
-            current = sheng_dp_hotplug_current(this, generation);
-        }
+        if (announceRestart && sheng_dp_hotplug_current(this, generation)) announcePowered(true);
+        // Only a plug or restart begins a new resume interval. Check the
+        // generation under the DP lock that commits the published timing.
+        const bool current = !connected || announceRestart
+            ? sheng_dp_commit_resume_mode(this, generation)
+            : sheng_dp_hotplug_current(this, generation);
         if (!current) {
             activeMode = previous;
             activeModeIdx = previousIdx;
@@ -1784,8 +1795,7 @@ public:
 
     IOReturn collectCompletionReports(uint32_t swapID, void *, uint32_t *, uint32_t) override {
         auto self = reinterpret_cast<unsigned char *>(this);
-        const unsigned char *swap = nullptr;
-        memcpy(&swap, self + kLegacyCurrentSwap, sizeof(swap));
+        const auto *swap = reinterpret_cast<const unsigned char *>(familyCurrentSwap());
         if (!swap || swap != reinterpret_cast<const unsigned char *>(reportRequest)) return kIOReturnUnsupported;
         uint32_t dropped = 0;
         memcpy(&dropped, swap + kRequestDropReasons, 4);

@@ -87,6 +87,7 @@ struct ShengDpState {
     bool teardownReq;
     bool tpgOnReq;
     bool tpgOffReq;
+    bool tpgOffAccepted; // Discovery clears the TPG snapshot before a retry.
     bool toggleLaneMapReq;
     bool cycleModeReq;
 
@@ -1452,12 +1453,12 @@ bool dpDpuFlipLocked(ShengDpState *st, uint32_t iova, uint32_t stride,
 
 // Discovery and the initial CTL_1 start share a retry budget. Only a successful
 // activation or a new external event replenishes it. The worker polls at 100 ms.
-void retryStreamLocked(ShengDpState *st) {
+bool retryStreamLocked(ShengDpState *st) {
     st->quiescePending = true;
-    if (st->startRetries < ShengDpState::kMaxStartRetries) {
-        ++st->startRetries;
-        st->dirty = true;
-    }
+    if (st->startRetries >= ShengDpState::kMaxStartRetries) return false;
+    ++st->startRetries;
+    st->dirty = true;
+    return true;
 }
 
 void failedPlugLocked(ShengDpState *st) {
@@ -1782,11 +1783,12 @@ void dpWorker(void *param, wait_result_t) {
         const bool tearReq = st->teardownReq;
         const bool tpgOn = st->tpgOnReq;
         // Discard only the redundant control, never a coalesced HPD or probe.
-        const bool tpgOff = st->tpgOffReq && st->snap.tpg_enabled;
+        const bool tpgOff = st->tpgOffReq && (st->tpgOffAccepted || st->snap.tpg_enabled);
         const bool toggleMap = st->toggleLaneMapReq;
         const bool cycleMode = st->cycleModeReq;
         st->dirty = st->reprobeReq = st->diagProbeReq = st->teardownReq = false;
         st->tpgOnReq = st->tpgOffReq = st->toggleLaneMapReq = st->cycleModeReq = false;
+        st->tpgOffAccepted = false;
         const ShengDpAltmodeEvent ev = st->alt;
         const auto altCount = st->snap.alt_count;
         IOLockUnlock(st->lock);
@@ -1831,6 +1833,7 @@ void dpWorker(void *param, wait_result_t) {
                     st->tpgOnReq = tpgOn;
                     st->tpgOffReq = tpgOff;
                 }
+                st->tpgOffAccepted = tpgOff && st->tpgOffReq;
             };
             const auto requeue = [&] {
                 st->dirty |= dirty;
@@ -1901,6 +1904,8 @@ void dpWorker(void *param, wait_result_t) {
                             st->appliedFourLane = (fourLane != 0);
                             st->appliedReverse = (reverse != 0);
                             st->linkReady = st->dpLevel >= 3u && !wantTpg;
+                            // Standalone streams finish here. CTL_1 must still start on a display link.
+                            if (sendVid && st->snap.mainlink_ready) st->startRetries = 0;
                             wantHotplugOn = st->linkReady;
                         } else {
                             // A blocked fallback or a partially enabled final
@@ -1918,11 +1923,11 @@ void dpWorker(void *param, wait_result_t) {
                         st->appliedActive = false;
                         if (!ev.hpd_state || !sinkReady) wantHotplugOff = true;
                     }
-                    if (retry && ev.hpd_state) {
-                        // Charge one rediscovery, never one per cleanup poll.
+                    if (retry && ev.hpd_state && retryStreamLocked(st)) {
+                        // Preserve the forced probe without renewing its budget.
                         // Lane and mode changes have already been applied.
-                        retryStreamLocked(st);
-                        if (st->dirty) requeueTpg();
+                        st->reprobeReq |= reprobe;
+                        requeueTpg();
                     }
                 }
             } else if (st->phyAuxReady || st->auxClkOn || st->auxRcgUpdatePending || st->linkClkOn ||
@@ -2224,6 +2229,25 @@ bool sheng_dp_hotplug_current(void *ctx, uint64_t generation) {
     return current;
 }
 
+bool sheng_dp_commit_resume_mode(void *ctx, uint64_t generation) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return false;
+    IOLockLock(st->lock);
+    // A cable event can withdraw the generation during refresh or power publication.
+    const bool current = hotplugCurrentLocked(st, ctx, generation) && st->hotplugReported &&
+                         st->dpuActive && st->snap.active_mode_valid;
+    if (current) {
+        st->keepMode = st->snap.active_mode;
+        memcpy(st->keepEdid, st->edidRaw, sizeof(st->keepEdid));
+        st->keepSince = mach_absolute_time();
+        st->keepResumed = st->resumeTaken;
+        st->resumeTaken = false;
+        st->keepValid = st->snap.edid_bytes >= sizeof(st->keepEdid);
+    }
+    IOLockUnlock(st->lock);
+    return current;
+}
+
 void sheng_dp_set_hotplug_cb(ShengDpHotplugCb cb, void *ctx) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (!st || !st->lock) return;
@@ -2306,12 +2330,6 @@ bool sheng_dp_dpu_start_checked(const struct ShengDpTiming *mode, uint32_t iova,
         st->modeRestartFailed = false;
         st->quiescePending = false;
         st->linkReady = wasReady;
-        st->keepMode = *mode;
-        memcpy(st->keepEdid, st->edidRaw, sizeof(st->keepEdid));
-        st->keepSince = mach_absolute_time();
-        st->keepResumed = st->resumeTaken;
-        st->resumeTaken = false;
-        st->keepValid = st->snap.edid_bytes >= sizeof(st->keepEdid);
     }
     IOLockUnlock(st->lock);
     return ok;

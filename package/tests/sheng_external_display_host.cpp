@@ -122,9 +122,19 @@ unsigned sheng_dp_get_modes(ShengDpTiming *out, unsigned count) {
     return 2;
 }
 uint32_t sheng_dp_max_pclk_khz() { return 270000; }
-bool sheng_dp_get_resume_mode(ShengDpTiming *) { return false; }
+static ShengDpTiming resumeMode;
+bool sheng_dp_get_resume_mode(ShengDpTiming *out) {
+    if (!resumeMode.h_active) return false;
+    *out = resumeMode;
+    return true;
+}
 bool sheng_dp_get_active_mode(ShengDpTiming *) { return false; }
 static ShengDpTiming lastStart;
+bool sheng_dp_commit_resume_mode(void *ctx, uint64_t token) {
+    if (!active || !sheng_dp_hotplug_current(ctx, token)) return false;
+    resumeMode = lastStart;
+    return true;
+}
 bool native_legacy_set_refresh_properties(void *);
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
 uint64_t mach_absolute_time() { return frame; }
@@ -194,8 +204,8 @@ void IOSleep(unsigned ms) { assert(ms == 1); ++generation; }
 struct OriginalLegacySwapRequest {
     uint8_t data[kRequestNext + 8]{};
     void setNext(const OriginalLegacySwapRequest *next) { memcpy(data + kRequestNext, &next, sizeof(next)); }
-    explicit OriginalLegacySwapRequest(OSObject *s = nullptr) {
-        uint32_t rect[] = {0, 0, 2, 2};
+    explicit OriginalLegacySwapRequest(OSObject *s = nullptr, uint32_t w = 2, uint32_t h = 2) {
+        uint32_t rect[] = {0, 0, w, h};
         memcpy(data + kRequestRect0, rect, sizeof(rect));
         memcpy(data + kRequestRect1, rect, sizeof(rect));
         memcpy(data + kRequestDims, rect + 2, 8);
@@ -230,6 +240,7 @@ struct IOMobileFramebufferLegacy : OSObject {
             assert(timestamp() == before && reports == releases && notifications == releases);
             ++failed;
         }
+        memset(reinterpret_cast<unsigned char *>(this) + kLegacyCurrentSwap, 0, sizeof(head));
     }
     virtual bool are_timings_enabled() const = 0;
     virtual bool getRefreshAttributes(uint64_t *, bool) { return true; }
@@ -241,7 +252,7 @@ struct IOMobileFramebufferLegacy : OSObject {
 struct External : IOMobileFramebufferLegacy {
     using ShengExternalDisplay = External;
 #include "external-swaps.inc"
-    External() : validated{}, validatedAt{}, validationSequence(0) {}
+    External() : validated{}, validatedAt{}, validationSequence(0), flushWaitFor(nullptr) {}
     IOWorkLoop loop;
     IOWorkLoop *getWorkLoop() { return &loop; }
     const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *r) {
@@ -290,7 +301,7 @@ struct External : IOMobileFramebufferLegacy {
         ++announcements;
     }
     bool publishIoavProperties(unsigned selected) {
-        assert(selected == 1);
+        assert(selected == (resumeMode.h_active == 1920 ? 0u : 1u));
         if (invalidateAtEdid) ++generation;
         return edidOk;
     }
@@ -466,6 +477,10 @@ static void abandonedValidations() {
     assert(d.latchArmed && d.latchRequest == &fresh);
     d.confirm();
     assert(d.finished == 1 && !d.failed && !d.isValidated(&fresh));
+    // A speculative entry that outlived the cache has lost its authorization.
+    d.head = &speculative[0];
+    d.kickOnce();
+    assert(!d.head && !d.latchArmed && !pending && d.finished == 1 && d.failed == 1);
 
     // A full queue has no victims. A fence retry remains protected even
     // if it disappears from the visible queue before its timer fires.
@@ -503,26 +518,43 @@ static void validationBeforeEnqueue() {
     assert(d.latchArmed && d.latchRequest == &a);
     d.confirm();
     assert(d.finished == 2 && !d.failed);
+    d.head = &b;
+    d.kickOnce();
+    assert(d.latchArmed && d.latchRequest == &b);
+    d.confirm();
+    assert(d.finished == 3 && !d.failed);
+}
 
-    // A longer enqueue delay can outlive the entire speculative cache.
-    // Recheck the live head, including its options, before submitting it.
-    for (bool invalid : {false, true}) {
-        OriginalLegacySwapRequest late, pressure[cap];
-        assert(d.validateSwap(&late));
-        for (auto &req : pressure) assert(d.validateSwap(&req));
-        assert(!d.isValidated(&late));
-        if (invalid) late.data[kRequestOptions] = 1;
-        d.head = &late;
-        d.loop.gated = true;
-        d.kickOnce();
-        d.loop.gated = false;
-        assert(d.latchArmed == !invalid && pending == !invalid);
-        if (!invalid) {
-            assert(d.isValidated(&late));
-            d.confirm();
-        }
-        assert(d.finished == 3 && d.failed == unsigned(invalid) && !d.head);
-    }
+static void revokedFlushWait() {
+    External d;
+    OriginalLegacySwapRequest req, current, pressure[External::kValidatedCap * 3];
+    assert(d.enqueue(&req));
+    pending = true;
+    d.kickOnce();
+    assert(d.fence.armed && !d.directRetryFor && !d.fenceFor && !d.latchArmed);
+    // Keep the timer owner and the family current swap even off the visible queue.
+    d.head = nullptr;
+    assert(d.enqueue(&current) && d.activateOnlyPendingSwap(&current));
+    for (auto &other : pressure) assert(d.validateSwap(&other));
+    assert(d.isValidated(&current) && d.isValidated(&req));
+    d.completeCurrentSwap();
+    d.head = &req;
+    req.data[kRequestOptions] = 1;
+    assert(!d.validateSwap(&req) && !d.isValidated(&req));
+    req.data[kRequestOptions] = 0;
+    const auto before = blanks, reports = releases;
+    pending = d.fence.armed = false;
+    d.fenceTimerFired(&d, &d.fence);
+    assert(d.failed == 2 && !d.head && !d.finished && !pending && !d.latchArmed);
+    assert(blanks == before && releases == reports && !d.isValidated(&req));
+
+    // Revocation after submission still requires the hardware latch to drain.
+    assert(d.enqueue(&req));
+    d.kickOnce();
+    assert(d.latchArmed && pending);
+    d.removeValidated(&req);
+    d.confirm();
+    assert(!d.latchArmed && !d.head && d.failed == 3 && !d.finished && releases == reports);
 }
 
 static void companionFailures() {
@@ -692,6 +724,31 @@ static void initialPlug() {
     checkMode(1, 50);
     d.dpHotplugCallback(false, &d, ++generation);
     assert(!active && !d.connected && !native_external_display_active && disconnects == 1);
+
+    // The monitor prefers 720p. Only the last published choice can restore 1080p.
+    plug();
+    assert(d.setDigitalOutMode(kExtColorID, kExtTimingBase) == kIOReturnSuccess);
+    checkMode(0, 60);
+    invalidateAtRefresh = true;
+    assert(d.setDigitalOutMode(kExtColorID, kExtTimingBase + 1) == kIOReturnNotReady);
+    assert(!invalidateAtRefresh && !active && !d.connected && lastStart.h_active == 1280);
+    assert(d.publicWidth == 1920 && d.publicHeight == 1080 && d.publicTiming == kExtTimingBase);
+    checkMode(0, 60);
+    plug();
+    assert(active && d.connected && lastStart.h_active == 1920 && lastStart.v_active == 1080);
+    checkMode(0, 60);
+
+    OriginalLegacySwapRequest blank(nullptr, 1920, 1080);
+    assert(d.validateSwap(&blank));
+    d.dpHotplugCallback(false, &d, ++generation);
+    plug();
+    assert(d.connected && !d.isValidated(&blank) && d.activeWidth == 1920 && d.activeHeight == 1080);
+    const auto before = blanks, reports = releases;
+    d.head = &blank;
+    d.kickOnce();
+    assert(!d.head && d.failed == 1 && !d.finished && !d.latchArmed && !pending);
+    assert(blanks == before && releases == reports);
+    d.dpHotplugCallback(false, &d, ++generation);
 }
 
 static void modeFailure() {
@@ -843,6 +900,7 @@ int main() {
     abandonedValidations();
     validationBeforeEnqueue();
     companionFailures();
+    revokedFlushWait();
     initialPlug();
     modeFailure();
     restartAndRecovery();
