@@ -45,6 +45,7 @@ IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 uint64_t native_legacy_surface_width(OSObject *);
 uint64_t native_legacy_surface_height(OSObject *);
 uint64_t native_legacy_surface_stride(OSObject *);
+uint64_t native_legacy_surface_plane_stride(OSObject *, uint32_t) __attribute__((weak_import));
 uint64_t native_legacy_surface_allocation(OSObject *);
 uint32_t native_legacy_surface_format(OSObject *);
 uint32_t native_legacy_surface_planes(OSObject *);
@@ -68,6 +69,7 @@ extern volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
 bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) __attribute__((weak_import));
 bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
 void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) __attribute__((weak_import));
+void native_dpu_clear_scanout_slot_if_matches(unsigned slot, uint64_t physical) __attribute__((weak_import));
 bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, IOMemoryDescriptor **out_comp,
                                       uint32_t *out_total_bytes, uint32_t *out_pixel_offset,
                                       uint32_t *out_pixel_pitch, uint32_t *out_flag_pitch) __attribute__((weak_import));
@@ -111,6 +113,16 @@ static uint8_t *volatile gExtHalfLut = nullptr;
 
 inline bool extIsBgra(uint32_t fmt, uint32_t planes) {
     return (fmt == 0x42475241u && planes == 0u) || (fmt == 0x26424741u && planes <= 1u);
+}
+
+inline uint64_t extSurfaceStride(OSObject *surface) {
+    if (!surface) return 0u;
+    if (&native_legacy_surface_plane_stride && native_legacy_surface_format(surface) == 0x26424741u &&
+        native_legacy_surface_planes(surface) == 1u) {
+        const uint64_t pitch = native_legacy_surface_plane_stride(surface, 0u);
+        if (pitch) return pitch;
+    }
+    return native_legacy_surface_stride(surface);
 }
 
 // Solid background-only swap: bit 31 updated & disabled, no active layer bits, no unknown bits
@@ -253,6 +265,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     uint64_t directClock;
     int shownSlot;
     int pendingSlot;
+    bool latchArmed; // CTL_1 can outlive the family request, including flips to scratch.
 
     IOBufferMemoryDescriptor *scratchBuf;
     uint32_t scratchIova;
@@ -418,26 +431,35 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         return true;
     }
 
+    static void retireDirectSlot(unsigned slot, DirectSlot &s) {
+        if (&native_dpu_clear_scanout_slot_if_matches)
+            native_dpu_clear_scanout_slot_if_matches(slot, s.anchorPhysical);
+        else if (&native_dpu_set_scanout_slot)
+            native_dpu_set_scanout_slot(slot, 0u);
+        if (s.compMemory) {
+            s.compMemory->complete();
+            s.compMemory->release();
+        }
+        if (s.memory) {
+            s.memory->complete();
+            s.memory->release();
+        }
+        s.surface->release();
+        s = {};
+    }
+
     void releaseDirectSlots() {
         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
             DirectSlot &s = directSlots[k];
             if (s.surface) {
-                if (&native_dpu_set_scanout_slot) native_dpu_set_scanout_slot(kExtSmmuSlotBase + k, 0u);
                 if (&native_ufs_dpu_map) native_ufs_dpu_map(kExtSmmuSlotBase + k, nullptr, 0);
-                if (s.compMemory) {
-                    s.compMemory->complete();
-                    s.compMemory->release();
-                }
-                if (s.memory) {
-                    s.memory->complete();
-                    s.memory->release();
-                }
-                s.surface->release();
-                s = {};
+                retireDirectSlot(kExtSmmuSlotBase + k, s);
             }
         }
         shownSlot = -1;
         pendingSlot = -1;
+        latchArmed = false;
+        latchRequest = nullptr;
     }
 
     int mapDirectSlot(OSObject *surface, IOMemoryDescriptor *memory) {
@@ -480,15 +502,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         DirectSlot &slot = directSlots[pick];
         if (slot.surface) {
             if (!native_ufs_dpu_map(smmuSlot, nullptr, 0)) return -1;
-            if (&native_dpu_set_scanout_slot) native_dpu_set_scanout_slot(smmuSlot, 0u);
-            if (slot.compMemory) {
-                slot.compMemory->complete();
-                OSSafeReleaseNULL(slot.compMemory);
-            }
-            slot.memory->complete();
-            OSSafeReleaseNULL(slot.memory);
-            OSSafeReleaseNULL(slot.surface);
-            slot = {};
+            retireDirectSlot(smmuSlot, slot);
         }
 
         const IOByteCount memLen = memory->getLength();
@@ -872,24 +886,35 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         static_cast<ShengExternalDisplay *>(owner)->checkLatchComplete();
     }
 
+    void armLatch(const OriginalLegacySwapRequest *request, int slot, uint32_t frame) {
+        transferred = true;
+        latchArmed = true;
+        pendingSlot = slot;
+        latchRequest = request;
+        latchStart = mach_absolute_time();
+        latchFrameCount = frame;
+        __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
+        latchTimer->setTimeoutUS(2000);
+    }
+
     void checkLatchComplete() {
-        if (!latchRequest) return;
+        if (!latchArmed || !connected) return;
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - latchStart, &ns);
         const bool pending = sheng_dp_dpu_flush_pending();
         const uint32_t curFc = sheng_dp_dpu_frame_count();
-        if (connected && (pending || curFc == latchFrameCount)) {
+        if (pending || curFc == latchFrameCount || !sheng_dp_dpu_is_active()) {
             if (latchTimer) latchTimer->setTimeoutUS(ns >= 50000000ull ? 8000 : 1000);
             return;
         }
         if (latchTimer) latchTimer->cancelTimeout();
-        if (pendingSlot >= 0) {
-            shownSlot = pendingSlot;
-            pendingSlot = -1;
-        }
+        shownSlot = pendingSlot; // -1 retires the old direct slot after a scratch or blank flip.
+        pendingSlot = -1;
+        latchArmed = false;
         const OriginalLegacySwapRequest *req = latchRequest;
         latchRequest = nullptr;
-        finishTransfer(req);
+        if (req) finishTransfer(req);
+        else kickSwapQueue();
     }
 
     void finishTransfer(const OriginalLegacySwapRequest *request) {
@@ -913,10 +938,10 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     }
 
     void kickOnce() {
-        if (!logicalPM || !connected || transferred) return;
+        if (!logicalPM || !connected || transferred || latchArmed) return;
         const OriginalLegacySwapRequest *request = pendingSwapRequest();
         if (!request || !isValidated(request)) return;
-        if (!dispClockReady()) {
+        if (!latchTimer || !dispClockReady()) {
             finishTransfer(request);
             return;
         }
@@ -931,9 +956,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             transferred = true;
             if (native_legacy_blank_state(masks[0], masks[1], masks[2]) &&
                 ensureScratch(activeWidth, activeHeight)) {
-                sheng_dp_dpu_flip(scratchIova, scratchStride, activeWidth, activeHeight, true);
-                shownSlot = -1;
-                __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
+                const uint32_t frame = sheng_dp_dpu_frame_count();
+                if (sheng_dp_dpu_flip(scratchIova, scratchStride, activeWidth, activeHeight, true)) {
+                    armLatch(request, -1, frame);
+                    return;
+                }
             }
             finishTransfer(request);
             return;
@@ -949,11 +976,17 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
         const uint32_t fmt = native_legacy_surface_format(surface);
         const uint32_t planes = native_legacy_surface_planes(surface);
-        const uint64_t srcStride = native_legacy_surface_stride(surface);
+        const uint64_t srcStride = extSurfaceStride(surface);
         const uint64_t allocBytes = native_legacy_surface_allocation(surface);
         const bool isHalf = extIsHalf(fmt, planes);
 
-        if (extIsBgra(fmt, planes)) {
+        if (!native_legacy_surface_bounds_bpp(activeWidth, activeHeight, isHalf ? 8u : 4u,
+                                              srcStride, allocBytes, memory->getLength())) {
+            finishTransfer(request);
+            return;
+        }
+
+        if (extIsBgra(fmt, planes) && srcStride <= 0xffffu) {
             const int slotIdx = mapDirectSlot(surface, memory);
             if (slotIdx >= 0) {
                 const DirectSlot &ds = directSlots[slotIdx];
@@ -961,13 +994,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 const uint32_t effStride = u ? u->pixel_pitch : static_cast<uint32_t>(srcStride);
                 const uint32_t fcBefore = sheng_dp_dpu_frame_count();
                 if (sheng_dp_dpu_flip_ubwc(ds.iova, effStride, activeWidth, activeHeight, false, u)) {
-                    transferred = true;
-                    pendingSlot = slotIdx;
-                    latchRequest = request;
-                    latchStart = mach_absolute_time();
-                    latchFrameCount = fcBefore;
-                    __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
-                    if (latchTimer) latchTimer->setTimeoutUS(2000);
+                    armLatch(request, slotIdx, fcBefore);
                     return;
                 }
                 if (u != nullptr) {
@@ -1004,16 +1031,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 }
                 if (ok) {
                     extCleanDcachePoC(reinterpret_cast<uintptr_t>(dst), scratchBytes);
-                    transferred = true;
-                    pendingSlot = -1;
-                    latchRequest = request;
-                    latchStart = mach_absolute_time();
-                    latchFrameCount = sheng_dp_dpu_frame_count();
-                    sheng_dp_dpu_flip(scratchIova, scratchStride, activeWidth, activeHeight, false);
-                    __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
-                    OSSafeReleaseNULL(view);
-                    if (latchTimer) latchTimer->setTimeoutUS(2000);
-                    return;
+                    const uint32_t frame = sheng_dp_dpu_frame_count();
+                    if (sheng_dp_dpu_flip(scratchIova, scratchStride, activeWidth, activeHeight, false)) {
+                        armLatch(request, -1, frame);
+                        OSSafeReleaseNULL(view);
+                        return;
+                    }
                 }
             }
             OSSafeReleaseNULL(view);
@@ -1143,8 +1166,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
 public:
     void free() override {
-        if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
+        if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, this);
         sheng_dp_set_hotplug_cb(nullptr, nullptr);
+        if (connected || latchArmed) sheng_dp_dpu_stop();
         releaseDirectSlots();
         if (scratchIova && &native_ufs_dpu_map) {
             native_ufs_dpu_map(kExtScratchSlot, nullptr, 0);
@@ -1161,7 +1185,7 @@ public:
     }
 
     void stop(IOService *provider) override {
-        if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
+        if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, this);
         sheng_dp_set_hotplug_cb(nullptr, nullptr);
         if (IOWorkLoop *loop = getWorkLoop()) {
             if (vblankTimer) { vblankTimer->cancelTimeout(); loop->removeEventSource(vblankTimer); OSSafeReleaseNULL(vblankTimer); }
@@ -1169,6 +1193,7 @@ public:
             if (fenceTimer) { fenceTimer->cancelTimeout(); loop->removeEventSource(fenceTimer); OSSafeReleaseNULL(fenceTimer); }
             if (latchTimer) { latchTimer->cancelTimeout(); loop->removeEventSource(latchTimer); OSSafeReleaseNULL(latchTimer); }
         }
+        connected = false;
         sheng_dp_dpu_stop();
         releaseDirectSlots();
         if (logicalPM) { PMstop(); logicalPM = false; }
@@ -1185,6 +1210,8 @@ public:
         nanoseconds_to_absolutetime(1000000000ull / 60u, &vsyncInterval);
         shownSlot = -1;
         pendingSlot = -1;
+        latchArmed = false;
+        latchRequest = nullptr;
 
         installBootDimensions(activeWidth, activeHeight);
         if (!installDefaultSurface(activeWidth, activeHeight)) {
@@ -1413,7 +1440,7 @@ public:
                     IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
                     const uint32_t fmt = native_legacy_surface_format(surface);
                     const uint32_t planes = native_legacy_surface_planes(surface);
-                    const uint64_t stride = native_legacy_surface_stride(surface);
+                    const uint64_t stride = extSurfaceStride(surface);
                     const uint32_t bpp = extIsHalf(fmt, planes) ? 8u : 4u;
                     if (native_legacy_surface_width(surface) >= width &&
                         native_legacy_surface_height(surface) >= height &&
@@ -1475,13 +1502,14 @@ public:
 
     void clear_up_swap_queue_gated() override {
         if (fenceTimer) fenceTimer->cancelTimeout();
-        if (latchTimer) latchTimer->cancelTimeout();
+        // Cancel the family request only. CTL_1 still owns both slots until
+        // the armed flip latches or the pipe stops, even across repeated clears.
+        if (latchTimer && !latchArmed) latchTimer->cancelTimeout();
         fenceFor = nullptr;
         fenceTarget = 0;
         fenceSince = 0;
         fenceCaptured = false;
         latchRequest = nullptr;
-        pendingSlot = -1;
         clearValidated();
         transferred = false;
         IOMobileFramebufferLegacy::clear_up_swap_queue_gated();

@@ -441,12 +441,22 @@ next_action = ["Record frame timing, pixel format and presentation evidence for 
 [[area.evidence]]
 kind = "source"
 reference = "package/ShengExternalDisplay.cpp"
-result = "On macOS 27.3 the external display returns false from the const timing query at slot 470. Slot 471 cancels the timers, clears pending swap state and calls the family cleanup. DisplayPort aborts stream setup if CTL_0 still owns DMA4/5."
+result = "On macOS 27.3 the external display returns false from the const timing query at slot 470. Slot 471 cancels the family request and calls the family cleanup. CTL_1 keeps its pending and displayed slots until latch confirmation or pipe stop. Retirement withdraws the matching scanout anchor before releasing the descriptor. Single-plane &BGA uses the plane-zero pitch for validation, direct scanout and scratch copies."
 
 [[area.evidence]]
 kind = "source"
 reference = "package/ShengDpu9Backend.cpp"
-result = "CTL_0 stop checks mixer routing and pending flushes even for linear and video fetches without GPU busy keys. DMA4/5 handoff waits for both pipes, CTL and the active mixers in the same activation. A routing change preserves other scanout keys. Each frame or blank retains its acknowledgment until polled. Registration requires both locks."
+result = "CTL_0 stop checks mixer routing and pending flushes even for linear and video fetches without GPU busy keys. DMA4/5 handoff waits for both pipes, CTL and the active mixers in the same activation. A routing change preserves other scanout keys. Each frame or blank retains its acknowledgment until polled. Registration requires both locks. Every submission checks RGB, UBWC or video fetch bounds against the mapping, including fast flips. A pending frame using DMA4/5 must latch before routing changes."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengDisplayStandby.cpp"
+result = "Panel standby keeps INTF_0 interrupts available while the shared register bank is clocked. Clock gating and system sleep mask and clear the sources. External display teardown drains captured callbacks before releasing the timer."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengDp.cpp"
+result = "DisplayPort prepares the stream, pixel clock and pipe registers before requesting DMA4/5. A SEND_VIDEO timeout stops CTL_1 and requests sink rediscovery."
 
 [[area.evidence]]
 kind = "source"
@@ -2319,7 +2329,7 @@ next_action = ["Add captured host or device evidence when repeating a checkpoint
 [[area.evidence]]
 kind = "source"
 reference = "scripts/check-legacy-display-abi-host.py"
-result = "The host checks replay the display declaration maps from the reviewed fixtures, compile the external swap hooks with sanitizers and compare both arm64e display vtables when Xcode and GopFramebuffer are available. The DPU, DP and standby tests model partial flushes, failed ownership transfer and clock gating from an interrupt callback."
+result = "The host checks replay the display declaration maps from the reviewed fixtures, compile the external swap hooks with sanitizers and compare both arm64e display vtables when Xcode and GopFramebuffer are available. The sanitizer tests exercise slot eviction during cancellation, retired anchors, plane-zero pitch, short mappings, unlatched DMA4/5 frames, stream failures, concurrent IRQ teardown and external VSync during panel standby."
 
 [[area.evidence]]
 kind = "source"

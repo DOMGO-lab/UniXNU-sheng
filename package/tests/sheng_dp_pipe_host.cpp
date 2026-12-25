@@ -56,7 +56,9 @@ static bool native_dpu_ubwc_ready() {return true;}
 static uint32_t native_dpu_ubwc_hbb() {return SHENG_DPU_UBWC_DEFAULT_HBB;}
 static bool releaseOk = true;
 static unsigned releaseCalls;
+static bool pixelWorks = true, mainlinkReady = true;
 static bool sheng_dpu9_release_dma45() {
+    CHECK(gDp->dpuActiveFlag && gDp->pixelClkOn && gDp->snap.active_mode_valid && !timing);
     ++releaseCalls;
     return releaseOk;
 }
@@ -65,7 +67,7 @@ static void IOLockLock(IOLock *l) {CHECK(!l->depth++);}
 static void IOLockUnlock(IOLock *l) {CHECK(!--l->depth);}
 #define IOLog(...) ((void)0)
 static bool mapWin(MmioWin &w, uint64_t, uint64_t) {return w.va != 0;}
-static bool waitMask(uintptr_t, uint32_t, uint32_t, uint32_t, unsigned, unsigned) {return true;}
+static bool waitMask(uintptr_t, uint32_t, uint32_t, uint32_t, unsigned, unsigned) {return mainlinkReady;}
 static std::vector<uint32_t> trains;                // the rates of the link trainings
 static bool trainingWorks = true;
 static bool dpTrainAt(ShengDpState *st, uint32_t rate, uint8_t, bool) {
@@ -73,7 +75,9 @@ static bool dpTrainAt(ShengDpState *st, uint32_t rate, uint8_t, bool) {
     trains.push_back(rate); st->linkClkOn = true; st->snap.trained = trainingWorks; if (trainingWorks) st->snap.link_rate_khz = rate;
     return trainingWorks;
 }
-static bool dpProgramStream(ShengDpState *st, const ShengDpTiming &, bool, bool) {return st->pixelClkOn = true;}
+static bool dispccEnablePixelClk(ShengDpState *st, uint32_t, uint32_t) {return st->pixelClkOn = pixelWorks;}
+static void dispccDisablePixelClk(ShengDpState *st) {st->pixelClkOn = false;}
+static void dpCtrlConfigLink(ShengDpState *, unsigned) {}
 static void dpCtrlMainlinkDisable(ShengDpState *) {}
 static void dispccDisableLinkClks(ShengDpState *st) {st->linkClkOn = st->pixelClkOn = false;}
 static void dispccDisableAuxClk(ShengDpState *st) {st->auxClkOn = false;}
@@ -115,6 +119,7 @@ static void modeChanges() {
     pulse.hpd_state = notice.hpd_state = 1; pulse.hpd_irq = 1;
     ShengDpState st;
     const auto plug = [&] {
+        timing = false; pending = 0;
         st = {}; st.lock = &lock; gDp = &st; asleep = nullptr; auxAnswers = true; looks = 0; nowMs += 60000;
         st.mdss.va = kMdss; st.dpMmio.va = kDp; st.dpLevel = 3; st.phyAuxReady = st.linkClkOn = true;
         st.snap.trained = 1; st.snap.link_rate_khz = 270000; st.snap.link_lanes = 2; st.snap.edid_bytes = 256;
@@ -208,14 +213,33 @@ int main() {
         ShengDpState st = {};
         st.lock = &lock; st.mdss.va = kMdss; st.dpMmio.va = kDp; st.snap.trained = 1;
         st.snap.link_rate_khz = 540000; st.snap.link_lanes = 4; st.linkClkOn = true;
-        // A failed CTL_0 handoff must roll back the reservation before any stream or DPU programming.
         gDp = &st;
-        releaseOk = false;
         const auto calls = releaseCalls;
+        // Exercise the real TU and stream setup with insufficient bandwidth
+        // and a failing PIXEL0 clock. Neither may request a detach.
+        st.snap.link_lanes = 2;
+        CHECK(!sheng_dp_dpu_start(&dual, 0, 0, true));
+        st.snap.link_lanes = 4;
+        pixelWorks = false;
+        CHECK(!sheng_dp_dpu_start(&dual, 0, 0, true));
+        CHECK(releaseCalls == calls && !st.dpuActiveFlag && !st.pixelClkOn && reg.empty());
+        pixelWorks = true;
+        releaseOk = false;
         CHECK(!sheng_dp_dpu_start(&dual, 0x18000000, dual.h_active * 4u, false));
         CHECK(releaseCalls == calls + 1 && !st.dpuActiveFlag && !st.dpuActive && !st.snap.dpu_active);
-        CHECK(reg.empty() && !pending && !timing && !st.pixelClkOn && !lock.depth);
+        CHECK(!pending && !timing && !st.pixelClkOn && !lock.depth && !st.snap.active_mode_valid);
+        for (const auto &entry : reg) CHECK(entry.first == SHENG_DPU_VIG0 + 0x048u);
         releaseOk = true;
+        // Failure after handoff must stop CTL_1 and request rediscovery.
+        mainlinkReady = false;
+        st.dirty = false;
+        CHECK(!sheng_dp_dpu_start(&dual, 0, 0, true));
+        CHECK(releaseCalls == calls + 2 && !st.dpuActiveFlag && !st.dpuActive && !timing);
+        CHECK(st.dirty && !st.snap.active_mode_valid && !st.pixelClkOn && !st.snap.trained);
+        CHECK(!reg[SHENG_DPU_CTL1 + 0x0fcu]);
+        mainlinkReady = true;
+        st.snap.trained = 1;
+        st.linkClkOn = true;
         const auto start = [&](const ShengDpTiming &t) {
             CHECK(dpDpuStartLocked(&st, t, 0x18000000, t.h_active * 4u, false));
             vsync();

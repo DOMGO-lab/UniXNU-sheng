@@ -20,15 +20,19 @@ def section(start, end):
 with tempfile.TemporaryDirectory(prefix='display-standby-host-') as tmp:
     tmp_path = Path(tmp)
     (tmp_path / 'standby-state.inc').write_text(section('struct Region {', 'bool mapRegion('))
+    (tmp_path / 'standby-irqs.inc').write_text(section('constexpr uint32_t kExtIrqBits', 'void sampleAuditLocked('))
     (tmp_path / 'standby-runtime.inc').write_text(
         section('bool gateDispCcClocks(', 'bool ungateDispCcClocks(') +
         section('void mdpIntrMaskClearLocked(', 'void vblankApplyHwLocked(') +
         section('extern "C" int sheng_dpu_vblank_register(', 'extern "C" void sheng_dpu_vblank_arm(') +
-        section('extern "C" void sheng_ext_vblank_register(', 'extern "C" void sheng_ext_vblank_enable(') +
+        section('extern "C" void sheng_ext_vblank_register(', 'extern "C" uint32_t sheng_ext_vblank_count(') +
         section('bool stopScanout(', 'void standbyWorkerThread(') +
         section('bool standbyWaitAwakeSlow()', '} // namespace') +
-        section('extern "C" int sheng_display_standby_control(', 'extern "C" void sheng_display_standby_wake_async(') +
+        section('extern "C" int sheng_display_standby_control(', 'extern "C" int sheng_dpu_vblank_register(') +
         standby_src[standby_src.index('extern "C" unsigned sheng_display_standby_diag_row('):])
+    external = (PACKAGE / 'ShengExternalDisplay.cpp').read_text()
+    (tmp_path / 'ext-isr.inc').write_text(external[external.index('    static void extVblankIsr('):
+                                                  external.index('    static void vblankTimerFired(')])
     for compiler, extra_flags, name in (
         ('cc', ['-std=c11'], 'display-standby-host-c'),
         ('c++', ['-x', 'c++', '-std=c++17', '-DSHENG_TEST_STANDBY_RUNTIME', '-I', str(tmp_path)], 'display-standby-host-cxx'),
@@ -42,7 +46,7 @@ with tempfile.TemporaryDirectory(prefix='display-standby-host-') as tmp:
         if build.returncode != 0:
             sys.stderr.write(build.stderr)
             raise SystemExit(f'FAIL: display standby host tests ({compiler} build)')
-        res = subprocess.run([str(exe)], capture_output=True, text=True)
+        res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
         sys.stderr.write(res.stderr)
         if res.returncode != 0:
             raise SystemExit(f'FAIL: display standby host tests ({compiler} run)')

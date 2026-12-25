@@ -220,7 +220,7 @@ int main() {
     layers[0].stride = 3048u * 4u;
     layers[0].iova = 0x10000000u;
     layers[0].geom = {0, 0, 3048, 2032, 0, 0, 3048, 2032};
-    layers[0].surface = {0x900000000ull, 0x900800000ull, 0x901000000ull, 0x10000000u, 6048u, 1u, 0x990000000ull};
+    layers[0].surface = {0x900000000ull, 0x900800000ull, 0x901000000ull, 0x10000000u, 6049u, 1u, 0x990000000ull};
 
     layers[1].active = true;
     layers[1].mrEligible = true;
@@ -229,6 +229,35 @@ int main() {
     layers[1].iova = 0x12000000u;
     layers[1].geom = {0, 0, 400, 200, 100, 100, 400, 200};
     layers[1].surface = {0x902000000ull, 0x902040000ull, 0x902080000ull, 0x12000000u, 80u, 2u, 0x902000000ull};
+
+    // Bounds apply both at layout query and at submission, before any writes.
+    const auto rejectExtent = [&](const native_dpu::LayerDesc &layer) {
+        const auto before = mock.mdp;
+        assert(!ops->canScanout(ops->context, &layer, 1u));
+        for (bool fast : {false, true})
+            assert(!ops->presentWithBackground(ops->context, &layer, 1u, 0u, fast, nullptr));
+        assert(mock.mdp == before && !gDpu9.pendingFlushMask);
+    };
+    auto shortRgb = layers[0];
+    --shortRgb.surface.pages; // visible row fits, final scanline does not
+    rejectExtent(shortRgb);
+    shortRgb.surface.pages = 0;
+    rejectExtent(shortRgb);
+    shortRgb = layers[0];
+    shortRgb.geom.sy = 1;
+    rejectExtent(shortRgb);
+    shortRgb.geom.sx = UINT32_MAX;
+    shortRgb.geom.sy = 0;
+    rejectExtent(shortRgb);
+    shortRgb = layers[0];
+    shortRgb.surface = {};
+    assert(ops->canScanout(ops->context, &shortRgb, 1u)); // unmapped layout query
+    assert(!ops->present(ops->context, &shortRgb, 1u, false, nullptr));
+    shortRgb.iova = 0xb8000000u;
+    assert(ops->canScanout(ops->context, &shortRgb, 1u)); // reserved splash
+    shortRgb.stride = 32768u;
+    rejectExtent(shortRgb);
+    assert(!ops->present(ops->context, nullptr, 1u, true, nullptr));
 
     // A priority cursor can cancel the desktop's reservation before any frame is armed.
     // GPU producers waiting on either PA need a wake even when no latch will follow.
@@ -339,8 +368,11 @@ int main() {
     //    after latch, old key releases and wakes Adreno once.
     const uint64_t oldKey0 = layers[0].surface.first;
     const uint64_t newKey0 = 0x904000000ull;
-    layers[0].iova = 0x14000000u;
+    layers[0].iova = layers[0].surface.iova = 0x14000000u;
     layers[0].surface.first = newKey0;
+    --layers[0].surface.pages;
+    assert(!ops->presentWithBackground(ops->context, layers, 2u, 0xff112233u, true, &hint));
+    ++layers[0].surface.pages;
     mock.expectBusyOnFlush = newKey0;
     mock.flushSawBusy = false;
     assert(ops->presentWithBackground(ops->context, layers, 2u, 0xff112233u, true, &hint));
@@ -375,6 +407,30 @@ int main() {
     vid.geom = {0, 0, 1920, 1080, 0, 0, 3048, 2032};
     vid.video = {0u, 1920u * 1088u, 1920u, 1920u, 1920u * 1088u * 3u / 2u, 709u, false, false, 0u};
     vid.surface = {0x910000000ull, 0x910100000ull, 0x910200000ull, 0x20000000u, 768u, 3u, 0x910000000ull};
+    for (bool ten : {false, true}) {
+        auto video = vid;
+        if (ten) {
+            video.format = native_dpu::kFmtP010Video;
+            video.video = {0u, 3840u * 1088u, 3840u, 3840u, 3840u * 1088u * 3u / 2u, 709u, true, false, 0u};
+        }
+        video.surface.pages = video.video.bytes / 4096u;
+        assert(ops->canScanout(ops->context, &video, 1u));
+        auto bad = video;
+        --bad.surface.pages;
+        rejectExtent(bad);
+        bad = video;
+        bad.video.uvBase = bad.video.yPitch * 1078u;
+        rejectExtent(bad);
+        bad = video;
+        bad.video.bytes = bad.video.uvBase + bad.video.uvPitch * 540u - 1u;
+        rejectExtent(bad);
+        bad = video;
+        bad.video.uvPitch -= 16u;
+        rejectExtent(bad);
+        bad = video;
+        bad.iova = bad.surface.iova = 0xfffff000u;
+        rejectExtent(bad);
+    }
     assert(ops->canScanout(ops->context, &vid, 1u));
     assert(ops->present(ops->context, &vid, 1u, false, &hint));
     assert(gDpu9.fullPrograms == 2u);
@@ -407,6 +463,10 @@ int main() {
     four[3].active = true; four[3].mrEligible = true; four[3].format = native_dpu::kFmtBgra8;
     four[3].stride = 3048u * 4u; four[3].iova = 0x13000000u;
     four[3].geom = {0, 0, 3048, 2032, 0, 0, 3048, 2032};
+    for (auto &layer : four) {
+        layer.surface.iova = layer.iova;
+        layer.surface.pages = (layer.stride * layer.geom.sh + 4095u) / 4096u;
+    }
     assert(ops->canScanout(ops->context, four, 4u));
     assert(ops->present(ops->context, four, 4u, false, &hint));
     assert(native_dpu9_layer_stats[0][4] == 1u && native_dpu9_layer_stats[1][4] == 0u);
@@ -567,10 +627,20 @@ int main() {
     mock.hwLatchClearAll();
     assert(ops->pollLatched(ops->context, nullptr));
 
+    auto badUbwc = ubwcLayer;
+    --badUbwc.surface.pages;
+    rejectExtent(badUbwc); // same layout as the displayed UBWC frame
+    badUbwc = ubwcLayer;
+    badUbwc.ubwc.pixelOffset -= 4096u;
+    rejectExtent(badUbwc);
+    badUbwc = ubwcLayer;
+    ++badUbwc.ubwc.totalBytes;
+    rejectExtent(badUbwc);
+
     // Inject UBWC data + meta errors and confirm fast-flip observes and W1C-clears both.
     mock.mdp[v0 + sm8550_dpu9::kSsppUbwcErrorStatus] = 0x1u;
     mock.mdp[v0 + kSsppUbwcMetaErr] = 0x2u;
-    ubwcLayer.iova = 0x32000000u;
+    ubwcLayer.iova = ubwcLayer.surface.iova = 0x32000000u;
     assert(ops->present(ops->context, &ubwcLayer, 1u, true, &hint));
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc0Addr] == 0x32000000u + 98304u);
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc2Addr] == 0x32000000u);
@@ -591,6 +661,20 @@ int main() {
     mock.nowNs += 1000u;
     mock.hwLatchClearAll();
     assert(ops->pollLatched(ops->context, nullptr));
+
+    // Replacing a slot must withdraw its old anchor before the backing
+    // can be reused, without dropping another owner's publication.
+    native_dpu_set_scanout_slot(8u, oldKey0);
+    native_dpu_set_scanout_slot(9u, oldKey0);
+    native_dpu_clear_scanout_slot_if_matches(8u, oldKey0);
+    assert(native_adreno_is_dpu_scanout_surface(oldKey0));
+    native_dpu_clear_scanout_slot_if_matches(9u, oldKey0);
+    assert(!native_adreno_is_dpu_scanout_surface(oldKey0));
+    native_dpu_set_scanout_slot(8u, newKey0);
+    native_dpu_clear_scanout_slot_if_matches(8u, oldKey0);
+    assert(native_adreno_is_dpu_scanout_surface(newKey0));
+    native_dpu_set_scanout_slot(8u, 0u);
+    assert(!native_adreno_is_dpu_scanout_surface(newKey0));
 
     // 8. 16-slot DPUQ registry (including slots 8..11!) + 128-entry UBWC table + native_dpu_query_ubwc_surface.
     native_dpu_set_scanout_slot(0u, 0x930000000ull);
@@ -1010,9 +1094,37 @@ int main() {
         mock.eventCount = 0;
     }
 
+    // Three full-width overlays force the last pair onto DMA4/5.
+    assert(ops->start(ops->context, 3048u, 2032u, 120u));
+    four[1].geom = four[2].geom;
+    four[1].stride = four[2].stride;
+    four[1].surface.pages = four[2].surface.pages;
+    const auto confirmedFour = native_dpu9_layer_stats[1][4];
+    assert(ops->present(ops->context, four, 4u, false, nullptr));
+    assert((gDpu9.lastPlan.pipeMask & kDma45PipeMask) == kDma45PipeMask);
+    gHostDpActive = true;
+    for (uint32_t clear : {0u, kCtlNonSsppBits}) {
+        mock.hwLatchClear(clear);
+        const auto before = mock.mdp;
+        assert(!sheng_dpu9_release_dma45());
+        assert(mock.mdp == before && !gDpu9.dma45DetachPending && gDpu9.hasLayout);
+        assert(!ops->pollLatched(ops->context, nullptr) && gDpu9.pendingLayers == 4u);
+        assert(native_dpu9_layer_stats[1][4] == confirmedFour);
+    }
+    // Hardware can latch before the family polls. The handoff may then
+    // proceed and must preserve exactly one frame acknowledgment.
+    mock.hwLatchClearAll();
+    mock.duringSleep = [](MockRegs &m) { m.hwLatchClearAll(); };
+    assert(sheng_dpu9_release_dma45());
+    mock.duringSleep = nullptr;
+    assert(native_dpu9_layer_stats[1][4] == confirmedFour + 1u);
+    assert(!(gDpu9.usedPipeMask & kDma45PipeMask));
+    assert(ops->pollLatched(ops->context, nullptr));
+    assert(!ops->pollLatched(ops->context, nullptr));
+    gHostDpActive = false;
+
     // A timed-out routing-only detach and the stop share one deadline. Neither
     // path may relinquish DMA4/5 when just the SSPP bits have cleared.
-    assert(ops->start(ops->context, 3048u, 2032u, 120u));
     assert(ops->present(ops->context, &linear, 1u, false, nullptr));
     mock.hwLatchClearAll();
     assert(ops->pollLatched(ops->context, nullptr));
@@ -1029,6 +1141,6 @@ int main() {
     mock.hwLatchClearAll();
     assert(ops->pollLatched(ops->context, nullptr));
     assert(!gDpu9.dma45DetachPending && !gDpu9.usedPipeMask && !gDpu9.stopPendingClear);
-    std::printf("PASS: ShengDpu9Backend v2 host test (2-LM src_split, 4-layer, DP-safe 0x0f0f slots, LM0+1 blend, VIG0 QoS, SmartDMA REC1, CTL_LAYER_EXT4, DMA4/5 release, split QSEED4+CSC10, UBWC data+meta, 3-stage busy, mainline lifetime/deadline/clear-order guards, cursor seam, layer counters, keyless stop, routing-only flush, latch acknowledgments, lock allocation)\n");
+    std::printf("PASS: ShengDpu9Backend v2 host test (2-LM src_split, 4-layer, DP-safe 0x0f0f slots, LM0+1 blend, VIG0 QoS, SmartDMA REC1, CTL_LAYER_EXT4, DMA4/5 release, split QSEED4+CSC10, UBWC data+meta, 3-stage busy, mainline lifetime/deadline/clear-order guards, cursor seam, layer counters, keyless stop, routing-only flush, latch acknowledgments, lock allocation, mapped extents, pending DMA4/5, retired anchors)\n");
     return 0;
 }

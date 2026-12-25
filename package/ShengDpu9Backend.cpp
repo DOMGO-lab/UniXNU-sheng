@@ -813,8 +813,30 @@ static void resetPipeUbwcState(Dpu9State &st, unsigned pipe) {
     st.ubwcPipeMask &= ~(1u << pipe);
 }
 
+enum class PlanMode { Query, Submit, Reuse };
+
+static uint64_t fetchCapacity(const native_dpu::LayerDesc &layer, PlanMode mode) {
+    const auto &key = layer.surface;
+    if (!layer.iova || key.pages > native_dpu::kMaxSlotPages) return 0u;
+    uint64_t bytes = uint64_t(key.pages) * 4096u;
+    if (!bytes) {
+        if (key.iova || key.first || key.middle || key.last || key.anchorPa || key.mappingSerial) return 0u;
+        // The boot framebuffer has no SMMU slot. Bound it by the board's
+        // reserved splash region in dts/sheng.dts.
+        if (layer.iova == 0xb8000000u && layer.format == native_dpu::kFmtBgra8 && !layer.ubwc.active)
+            return 0x02b00000u;
+        // The family also queries prospective layouts before mapping. Only
+        // canScanout may use the slot ceiling for a completely empty key.
+        if (mode != PlanMode::Query) return 0u;
+        bytes = uint64_t(native_dpu::kMaxSlotPages) * 4096u;
+    } else if (key.iova != layer.iova) {
+        return 0u;
+    }
+    return bytes <= (1ull << 32) - layer.iova ? bytes : 0u;
+}
+
 static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *layers,
-                            uint32_t layerCount, sm8550_dpu9::rm::Plan &outPlan) {
+                            uint32_t layerCount, PlanMode mode, sm8550_dpu9::rm::Plan &outPlan) {
     outPlan = {};
     if (!st.started || layerCount > native_dpu::kMaxLayers) return false;
     if (layerCount == 0u) return true;
@@ -833,8 +855,21 @@ static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *la
         active[l] = true;
         geom[l] = {L.geom.sx, L.geom.sy, L.geom.sw, L.geom.sh,
                    L.geom.dx, L.geom.dy, L.geom.dw, L.geom.dh};
+        const uint64_t capacity = fetchCapacity(L, mode);
+        const uint64_t right = uint64_t(L.geom.sx) + L.geom.sw;
+        const uint64_t bottom = uint64_t(L.geom.sy) + L.geom.sh;
+        if (!capacity || !L.geom.sw || !L.geom.sh) return false;
         if (L.video.enabled()) {
             if (L.ubwc.active || !native_dpu::isVideoFormat(L.format)) return false;
+            const auto &v = L.video;
+            const bool ten = L.format == native_dpu::kFmtP010Video || L.format == native_dpu::kFmtP010Full;
+            const uint64_t row = right * (ten ? 2u : 1u);
+            if (v.tenBit != ten || ((L.geom.sx | L.geom.sy | L.geom.sw | L.geom.sh) & 1u) ||
+                ((v.yBase | v.uvBase) & 63u) || ((v.yPitch | v.uvPitch) & 15u) ||
+                v.yPitch > 0xffffu || v.uvPitch > 0xffffu || row > v.yPitch || row > v.uvPitch ||
+                v.bytes > capacity || v.yBase + bottom * v.yPitch > v.uvBase ||
+                v.uvBase + (bottom / 2u) * v.uvPitch > v.bytes)
+                return false;
             vid[l] = {L.video.yBase, L.video.uvBase, L.video.yPitch, L.video.uvPitch,
                       L.video.bytes, L.video.matrix, L.video.tenBit, L.video.fullRange, L.video.transfer};
         } else {
@@ -842,21 +877,23 @@ static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *la
             if (!sm8550_dpu9::decodePixelFormat(L.format, 0u, st.defaultBgraFmt, st.defaultBgraPat, pf))
                 return false;
             if (L.ubwc.active) {
-                if (!st.ubwcReady || pf.isFp16 || pf.is10Bit) return false;
+                if (!st.ubwcReady || pf.isFp16 || pf.is10Bit || L.ubwc.totalBytes > capacity) return false;
                 if (!sm8550_dpu9::ubwcCovers(L.ubwc.totalBytes, L.ubwc.pixelOffset,
-                                             L.ubwc.pixelPitch, L.ubwc.flagPitch,
-                                             uint64_t(L.geom.sx) + L.geom.sw,
-                                             uint64_t(L.geom.sy) + L.geom.sh))
+                                             L.ubwc.pixelPitch, L.ubwc.flagPitch, right, bottom))
                     return false;
             } else {
                 if (!L.stride || L.stride > 0xffffu || (L.stride & 3u) ||
-                    uint64_t(L.geom.sx + L.geom.sw) * pf.bpp > L.stride)
+                    right * pf.bpp > L.stride || bottom * L.stride > capacity)
                     return false;
             }
             caps[l].mrEligible = L.mrEligible && !L.ubwc.active && !pf.isFp16 && !geom[l].scaled() && L.transfer == 0u;
         }
     }
     if (!anyActive) return true; // zero active layers -> border background fill
+    if (mode == PlanMode::Reuse) {
+        outPlan = st.lastPlan;
+        return true;
+    }
 
     const bool allowDma45 = !dpUsesDma45();
     return sm8550_dpu9::rm::allocate(st.topo, active, geom, vid, caps, allowDma45, true, outPlan, st.srcSplit);
@@ -1467,7 +1504,7 @@ static bool dpu9CanScanout(void *ctx, const native_dpu::LayerDesc *layers, uint3
     if (!st) return false;
     hwLock();
     sm8550_dpu9::rm::Plan plan{};
-    const bool ok = validateAndPlan(*st, layers, layerCount, plan);
+    const bool ok = validateAndPlan(*st, layers, layerCount, PlanMode::Query, plan);
     hwUnlock();
     return ok;
 }
@@ -1476,7 +1513,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
                                       uint32_t layerCount, uint32_t backgroundArgb,
                                       bool fastFlip, uint64_t *outLatchHint) {
     auto *st = static_cast<Dpu9State *>(ctx);
-    if (!st) return false;
+    if (!st || layerCount > native_dpu::kMaxLayers || (layerCount && !layers)) return false;
     bool wake = false;
     hwLock();
     if (!st->started) { hwUnlock(); return false; }
@@ -1499,9 +1536,8 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
                            !(st->lastPlan.usesDma45 && dpActive);
 
     sm8550_dpu9::rm::Plan plan{};
-    if (reusePlan) {
-        plan = st->lastPlan;
-    } else if (!validateAndPlan(*st, layers, layerCount, plan)) {
+    // Layout equality says nothing about the new mapping's length.
+    if (!validateAndPlan(*st, layers, layerCount, reusePlan ? PlanMode::Reuse : PlanMode::Submit, plan)) {
         hwUnlock();
         if (wake) notifyGpuScanoutReleased();
         return false;
@@ -1961,6 +1997,14 @@ bool sheng_dpu9_release_dma45(void) {
     if (!gDpu9HwLock) return false;
     hwLock();
     if (!gDpu9.started || !gDpu9.io.rdMdp || !gDpu9.io.wrMdp) { hwUnlock(); return false; }
+    // CTL_FLUSH merges writes. Changing routing before the frame latches
+    // would acknowledge a presentation that never included these layers.
+    bool wake = false;
+    if (gDpu9.pendingFlushMask && gDpu9.pendingLayers != Dpu9State::kNoPresent &&
+        (gDpu9.lastPlan.pipeMask & kDma45PipeMask)) {
+        if (!flushLatched(gDpu9)) { hwUnlock(); return false; }
+        completeLatchedCommitLocked(gDpu9, wake);
+    }
     const bool hadDma45 = (gDpu9.usedPipeMask & kDma45PipeMask) != 0u;
     gDpu9.hasLayout = false;
     gDpu9.initedPipeMask &= ~kDma45PipeMask;
@@ -1969,6 +2013,7 @@ bool sheng_dpu9_release_dma45(void) {
         gDpu9.ubwcPipeMask &= ~kDma45PipeMask;
         gDpu9.cpPipeMask &= ~kDma45PipeMask;
         hwUnlock();
+        if (wake) notifyGpuScanoutReleased();
         return true;
     }
 
@@ -2033,6 +2078,7 @@ bool sheng_dpu9_release_dma45(void) {
     }
 #endif
     hwUnlock();
+    if (wake) notifyGpuScanoutReleased();
     return released;
 }
 
@@ -2052,6 +2098,14 @@ uint32_t native_dpu_ubwc_hbb(void) {
 
 void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) {
     if (slot < kScanoutMaxSlots) __atomic_store_n(&gScanoutSlotPa[slot], physical, __ATOMIC_RELEASE);
+}
+
+// Called under the slot owner's gate, before completing either descriptor.
+// An old retirement must never withdraw a successor's publication.
+void native_dpu_clear_scanout_slot_if_matches(unsigned slot, uint64_t physical) {
+    if (slot < kScanoutMaxSlots && physical)
+        __atomic_compare_exchange_n(&gScanoutSlotPa[slot], &physical, 0ull, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
 bool native_adreno_is_dpu_scanout_surface(uint64_t first_pa) {

@@ -64,7 +64,7 @@ def regenerate(mac, ipad):
 
 def check_hooks(out, mac, stubs):
     # Compile the exact guarded overrides. Timings queries must leave both timers
-    # and the swap intact. Base cleanup must observe a fully reset subclass.
+    # and the swap intact. Canceled CTL_1 submissions retain their slot.
     hooks = section(EXTERNAL, '#if defined(NATIVE_LEGACY_MACOS)', '    IOReturn collectCompletionReports(')
     defines = '\n'.join(line for line in mac['header'].splitlines() if line.startswith('#define NATIVE_LEGACY_'))
     code = '''
@@ -82,16 +82,16 @@ struct External : IOMobileFramebufferLegacy {
     Timer *fenceTimer = &fence, *latchTimer = &latch;
     void *fenceFor = this, *latchRequest = this;
     int pendingSlot = 2, fenceTarget = 3, fenceSince = 4;
-    bool fenceCaptured = true, transferred = true, validated = true;
+    bool fenceCaptured = true, transferred = true, validated = true, latchArmed = true;
     unsigned cleanups = 0;
     void clearValidated() { validated = false; }
 ''' + hooks + '''
 };
 void IOMobileFramebufferLegacy::clear_up_swap_queue_gated() {
     auto &d = *static_cast<External *>(this);
-    assert(!d.transferred && !d.validated && !d.latchRequest && d.pendingSlot == -1);
+    assert(!d.transferred && !d.validated && !d.latchRequest && d.pendingSlot == (d.latchArmed ? 2 : -1));
     assert(!d.fenceFor && !d.fenceTarget && !d.fenceSince && !d.fenceCaptured);
-    assert(d.fence.cancels == 1 && d.latch.cancels == 1);
+    assert(d.fence.cancels == d.cleanups + 1 && d.latch.cancels == (d.latchArmed ? 0u : 1u));
     ++d.cleanups;
 }
 int main() {
@@ -101,7 +101,11 @@ int main() {
     assert(d.transferred && d.validated && d.fenceFor && d.latchRequest && d.pendingSlot == 2);
     assert(!d.fence.cancels && !d.latch.cancels && !d.cleanups);
     base.clear_up_swap_queue_gated();
-    assert(d.cleanups == 1);
+    assert(d.cleanups == 1 && d.latchArmed && d.pendingSlot == 2);
+    d.latchArmed = false;
+    d.pendingSlot = -1;
+    base.clear_up_swap_queue_gated();
+    assert(d.cleanups == 2);
 }
 '''
     exe = out / 'hooks'
@@ -118,6 +122,32 @@ int main() {
                        input=source, text=True, check=True)
         subprocess.run([exe], check=True)
     print('PASS: external timing, swap cleanup and planar IOSurface fallbacks (ASan/UBSan)')
+
+
+def check_external_flips(out, mac, gop):
+    backend = (ROOT / 'package/ShengDpu9Backend.cpp').read_text()
+    constants = [line for line in mac['header'].splitlines()
+                 if line.startswith(('#define NATIVE_LEGACY_', 'static constexpr unsigned kRequestRect0='))]
+    (out / 'external-helpers.inc').write_text('\n'.join(constants) + '\n' +
+        section(EXTERNAL, 'constexpr unsigned kExtSmmuSlotBase', '// [0]=conn') +
+        section(EXTERNAL, 'inline bool extIsBgra(', '// Explicit PoC') +
+        section(backend, 'constexpr unsigned kScanoutMaxSlots', 'struct UbwcRegistryEntry') +
+        section(backend, 'uint64_t gScanoutSlotPa[', 'uint32_t gUbwcEntryCount') +
+        section(backend, 'void native_dpu_set_scanout_slot(', 'bool native_adreno_note_ubwc_surface('))
+    (out / 'external-swaps.inc').write_text(
+        section(EXTERNAL, '    struct DirectSlot {', '    struct SwapInfo {') +
+        section(EXTERNAL, '    static void retireDirectSlot(', '    bool publishEdidProperties(') +
+        section(EXTERNAL, '    void armLatch(', '    void finishTransfer(') +
+        section(EXTERNAL, '    void kickOnce()', '    static void dpHotplugCallback(') +
+        section(EXTERNAL, '    bool validateSwap(', '    void kickSwapQueue()') +
+        section(EXTERNAL, '#if defined(NATIVE_LEGACY_MACOS)', '    IOReturn collectCompletionReports('))
+    exe = out / 'external-flips'
+    subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-address',
+                    '-Wno-pointer-bool-conversion', '-Wno-tautological-pointer-compare', '-O1', '-g',
+                    '-fsanitize=address,undefined', '-I', out, '-I', gop,
+                    ROOT / 'package/tests/sheng_external_display_host.cpp', '-o', exe], check=True)
+    subprocess.run([exe], check=True)
+    print('PASS: CTL_1 cancellation, slot retirement, plane-zero direct and scratch stride (ASan/UBSan)')
 
 
 def check_display_objects(out, mac, gop):
@@ -155,10 +185,14 @@ with tempfile.TemporaryDirectory() as tmp:
         else:
             raise AssertionError(f'Builder accepted a null binding for {symbol}')
     check_hooks(out, mac, stubs)
+    gop = next((p for p in (ROOT / 'drivers/GopFramebuffer', ROOT.parent / 'GopFramebuffer',
+                            ROOT.parent / 'UniXNU/drivers/GopFramebuffer') if (p / 'NativeLegacyDisplay.cpp').is_file()), None)
+    if gop:
+        check_external_flips(out, mac, gop)
+    else:
+        print('SKIP: GopFramebuffer headers unavailable for external flip check')
     if shutil.which('xcrun'):
         regenerate(mac, ipad)
-        gop = next((p for p in (ROOT / 'drivers/GopFramebuffer', ROOT.parent / 'GopFramebuffer',
-                                ROOT.parent / 'UniXNU/drivers/GopFramebuffer') if (p / 'NativeLegacyDisplay.cpp').is_file()), None)
         if gop:
             check_display_objects(out, mac, gop)
         else:

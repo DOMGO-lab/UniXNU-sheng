@@ -11,7 +11,7 @@ static unsigned g_checks = 0;
         fprintf(stderr, "%s:%d: FAILED: %s\n", __FILE__, __LINE__, #expr); \
         exit(1); \
     } \
-    ++g_checks; \
+    __atomic_fetch_add(&g_checks, 1u, __ATOMIC_RELAXED); \
 } while (0)
 
 static void test_ktz8866_bl_en(void)
@@ -487,24 +487,25 @@ static void test_recovery_targets(void)
 #ifdef SHENG_TEST_STANDBY_RUNTIME
 // Run the production wake, rollback, wait, control and diagnostic paths with
 // independent timing engines. A disable write need not clear ACTIVE.
+#include <atomic>
+#include <mutex>
+#include <thread>
 using IOLock = int;
-using IOSimpleLock = int;
+using IOSimpleLock = std::mutex;
 using IOInterruptState = unsigned;
 static IOSimpleLock irqLock;
-static bool withdrawReadyOnLock;
+static thread_local bool holdingIrqLock;
+static std::atomic<bool> draining, captured, resumeIsr;
 static IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock) {
-    CHECK(lock == &irqLock && !irqLock);
-    if (withdrawReadyOnLock) {
-        extern volatile uint32_t gMmioReady;
-        gMmioReady = 0;
-        withdrawReadyOnLock = false;
-    }
-    irqLock = 1;
+    CHECK(lock == &irqLock && !holdingIrqLock);
+    lock->lock();
+    holdingIrqLock = true;
     return 7;
 }
 static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState state) {
-    CHECK(lock == &irqLock && irqLock && state == 7);
-    irqLock = 0;
+    CHECK(lock == &irqLock && holdingIrqLock && state == 7);
+    holdingIrqLock = false;
+    lock->unlock();
 }
 using IOMemoryMap = int;
 using IOBufferMemoryDescriptor = int;
@@ -524,8 +525,17 @@ static uint64_t mach_absolute_time() { return now; }
 static uint64_t mach_continuous_time() { return now + 17; }
 static uint64_t elapsedUs(uint64_t) { return 0; }
 static void IOLog(const char *, ...) {}
-static void IOSleep(unsigned ms) { CHECK(!irqLock); now += ms; }
-static void IODelay(unsigned) { CHECK(!irqLock); }
+static void IOSleep(unsigned ms) {
+    if (captured) {
+        if (holdingIrqLock) abort();
+        draining = true;
+        std::this_thread::yield();
+    } else {
+        CHECK(!holdingIrqLock);
+        now += ms;
+    }
+}
+static void IODelay(unsigned) { CHECK(!holdingIrqLock); }
 static int sheng_panel_power_needs_init() { return cold; }
 static unsigned biasCuts, clockGates;
 static int sheng_panel_power_wanted(int) { return 1; }
@@ -543,7 +553,7 @@ static constexpr uintptr_t kIrqMdss = 0x1000, kIrqMdp = 0x2000;
 static uint32_t irqStatus, irqEnable, irqIo, deliveries;
 static uint32_t rd32(uintptr_t base, uint32_t reg) {
     if (base == kIrqMdss || base == kIrqMdp) {
-        CHECK(irqLock && sheng_display_standby_mmio_ready() && !isClocksGated(gState));
+        CHECK(holdingIrqLock && gState->irqRegsAccessible && !isClocksGated(gState));
         ++irqIo;
         if (base == kIrqMdss) return SHENG_DISP_MDSS_INTR_MDP;
         return reg == SHENG_DISP_MDP_INTR_STATUS ? irqStatus : irqEnable;
@@ -558,7 +568,7 @@ static uint32_t rd32(uintptr_t base, uint32_t reg) {
 }
 static void wr32(uintptr_t base, uint32_t reg, uint32_t val) {
     if (base == kIrqMdp) {
-        CHECK(irqLock && sheng_display_standby_mmio_ready() && !isClocksGated(gState));
+        CHECK(holdingIrqLock && gState->irqRegsAccessible && !isClocksGated(gState));
         ++irqIo;
         if (reg == SHENG_DISP_MDP_INTR_CLEAR) irqStatus &= ~val;
         else if (reg == SHENG_DISP_MDP_INTR_EN) irqEnable = val;
@@ -566,7 +576,7 @@ static void wr32(uintptr_t base, uint32_t reg, uint32_t val) {
         return;
     }
     if (reg == SHENG_DISP_CC_PCLK0_CBCR) {
-        CHECK(!irqLock && !timing[0] && !timing[1] && isPanelQuiesced(gState));
+        CHECK(!holdingIrqLock && !timing[0] && !timing[1] && isPanelQuiesced(gState));
         CHECK(isClocksGated(gState) && !sheng_display_standby_mmio_ready());
         ++clockGates;
     }
@@ -575,7 +585,11 @@ static void wr32(uintptr_t base, uint32_t reg, uint32_t val) {
             (val || !(stuck & (1u << i)))) timing[i] = val;
     }
 }
-static void sampleAuditLocked(StandbyState *st) { st->audit.mmio_ready = 1; }
+#include "standby-irqs.inc"
+static void sampleAuditLocked(StandbyState *st) {
+    st->audit.mmio_ready = 1;
+    auditIrqAccess(st, true);
+}
 static bool captureBaselineIfNeeded(StandbyState *) { return true; }
 static void restoreDsiVideoRegs(StandbyState *) {}
 static void vblankSuspend(StandbyState *) { suspended = true; }
@@ -604,38 +618,125 @@ static void test_vblank_irq(void) {
     st.savedCbcrMask = st.panelQuiesced = 1;
     st.vblankEnabled = st.extIrqReady = true;
     st.extVblankWanted = 1;
+    st.irqRegsAccessible = true;
     st.extUnderrunCount = 64;
     irqStatus = SHENG_DISP_MDP_IRQ_INTF1_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_VSYNC |
                 SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN | SHENG_DISP_MDP_IRQ_INTF1_UNDERRUN;
     irqEnable = SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN;
     CHECK(sheng_dpu_vblank_register([](void *ctx) {
-        CHECK(!irqLock && ctx == gState && !irqStatus && !irqEnable);
+        CHECK(!holdingIrqLock && ctx == gState && !irqStatus && !irqEnable);
         CHECK(gState->intUnderruns[0] == 1 && gState->extUnderrunCount == 65);
         ++deliveries;
         CHECK(gateDispCcClocks(gState)); // no IRQ MMIO may follow this callback
     }, &st) == 0);
     sheng_ext_vblank_register([](uint64_t abs, uint64_t cont, void *ctx) {
-        CHECK(!irqLock && ctx == gState && deliveries == 1 && isClocksGated(gState));
+        CHECK(!holdingIrqLock && ctx == gState && deliveries == 1 && isClocksGated(gState));
         CHECK(abs == now && cont == now + 17);
         ++deliveries;
     }, &st);
     sheng_system_sleeping = 0;
     gMmioReady = 1;
-    withdrawReadyOnLock = true; // readiness changes while the IRQ waits for the gate lock
+    auditIrqAccess(&st, false); // Hardware audit failed despite stale panel readiness.
     mdssVblankIrq(&st);
-    CHECK(!gMmioReady && !irqIo && !deliveries && !irqLock);
-    gMmioReady = 1;
+    CHECK(!irqIo && !deliveries && !holdingIrqLock);
+    st.irqRegsAccessible = true;
     mdssVblankIrq(&st);
     CHECK(deliveries == 2 && st.vblankIrqs == 1 && st.extVblankCount == 1);
     const auto accesses = irqIo;
     gMmioReady = 1; // stale readiness cannot override the clock guard
     mdssVblankIrq(&st);
-    CHECK(irqIo == accesses && !irqLock);
+    CHECK(irqIo == accesses && !holdingIrqLock);
     setClocksGated(&st, false);
+    auditIrqAccess(&st, true);
     st.vblankSpurious = 50001;
     irqEnable = SHENG_DISP_MDP_IRQ_INTF1_VSYNC;
     mdssVblankIrq(&st);
-    CHECK(st.vblankFaulted && !irqEnable && !irqLock);
+    CHECK(st.vblankFaulted && !irqEnable && !holdingIrqLock);
+    gState = nullptr;
+}
+
+struct ShengExternalDisplay {
+    struct Timer {
+        void setTimeoutUS(unsigned us) {
+            CHECK(!holdingIrqLock && us == 1);
+            ++deliveries;
+        }
+    };
+    Timer *vblankTimer = new Timer;
+    uint64_t hwVblankAbs = 0, hwVblankCont = 0;
+    uint32_t hwVblankSeq = 0;
+#include "ext-isr.inc"
+};
+
+static void test_external_irq_lifetime(void) {
+    StandbyState st{};
+    gState = &st;
+    st.mdss.va = kIrqMdss;
+    st.mdp.va = kIrqMdp;
+    st.vblankLock = &irqLock;
+    st.vblankEnabled = st.extIrqReady = st.irqRegsAccessible = true;
+    st.panelQuiesced = 1;
+    auto *display = new ShengExternalDisplay;
+    sheng_ext_vblank_register(ShengExternalDisplay::extVblankIsr, display);
+    sheng_ext_vblank_enable(true);
+    st.vblankSuspended = 1;
+    st.state = SHENG_DISP_STATE_ASLEEP;
+    CHECK(!syncMmioReadyLocked(&st, true));
+    irqStatus = kExtIrqBits;
+    mdssVblankIrq(&st);
+    CHECK(!irqStatus && st.extUnderrunCount == 1 && display->hwVblankSeq == 1);
+    CHECK(!st.extVblankInFlight && !st.vblankIrqs && !sheng_display_standby_mmio_ready());
+
+    // System sleep masks both sources. A wake with the panel still off
+    // must rearm the external source without publishing panel readiness.
+    IOLock lock = 0;
+    st.lock = &lock;
+    st.active = true;
+    irqStatus = kExtIrqBits;
+    sheng_display_standby_sleep_quiesce();
+    CHECK(!irqEnable && !irqStatus && !st.irqRegsAccessible);
+    sheng_display_standby_wake_async();
+    CHECK(irqEnable == kExtIrqBits && !sheng_display_standby_mmio_ready());
+
+    // Pause after capture but before the external timer is touched. The stop
+    // thread must detach the callback, then wait without owning the IRQ lock.
+    st.vblankSuspended = 0;
+    gMmioReady = 1;
+    CHECK(sheng_dpu_vblank_register([](void *) {
+        captured = true;
+        while (!resumeIsr) std::this_thread::yield();
+    }, nullptr) == 0);
+    irqStatus = kDisplayIrqBits;
+    std::thread irq([&] { mdssVblankIrq(&st); });
+    while (!captured) std::this_thread::yield();
+    std::atomic<bool> stopped{false};
+    std::thread stop([&] {
+        sheng_ext_vblank_register(nullptr, display);
+        CHECK(display->hwVblankSeq == 2);
+        delete display->vblankTimer;
+        delete display;
+        stopped = true;
+    });
+    while (!draining && !stopped) std::this_thread::yield();
+    CHECK(!stopped && !st.extVblankCb && !st.extVblankCtx);
+    irqStatus = SHENG_DISP_MDP_IRQ_INTF0_VSYNC;
+    mdssVblankIrq(&st);
+    CHECK(!irqStatus && display->hwVblankSeq == 1);
+    resumeIsr = true;
+    irq.join();
+    stop.join();
+    captured = false;
+    CHECK(stopped && !st.extVblankInFlight);
+    irqStatus = kExtIrqBits;
+    CHECK(gateDispCcClocks(&st));
+    CHECK(!irqStatus && !irqEnable && !st.irqRegsAccessible);
+    const auto accesses = irqIo;
+    sheng_ext_vblank_enable(true);
+    mdssVblankIrq(&st);
+    CHECK(irqIo == accesses);
+    setClocksGated(&st, false);
+    auditIrqAccess(&st, true);
+    CHECK(irqEnable == kExtIrqBits);
     gState = nullptr;
 }
 
@@ -778,6 +879,7 @@ int main(void)
 #ifdef SHENG_TEST_STANDBY_RUNTIME
     test_runtime_recovery();
     test_vblank_irq();
+    test_external_irq_lifetime();
 #endif
     printf("display_standby_host: %u checks PASS\n", g_checks);
     return 0;

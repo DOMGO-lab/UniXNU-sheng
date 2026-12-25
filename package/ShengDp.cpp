@@ -270,7 +270,7 @@ bool dispccEnableLinkClks(ShengDpState *st) {
     return st->linkClkOn;
 }
 
-void dispccDisableLinkClks(ShengDpState *st) {
+void dispccDisablePixelClk(ShengDpState *st) {
     if (!st->dispCc.va) return;
     const uintptr_t cc = st->dispCc.va;
     if (st->pixelClkOn) {
@@ -281,6 +281,12 @@ void dispccDisableLinkClks(ShengDpState *st) {
         wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 4u, 0u);
         dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG);
     }
+}
+
+void dispccDisableLinkClks(ShengDpState *st) {
+    if (!st->dispCc.va) return;
+    const uintptr_t cc = st->dispCc.va;
+    dispccDisablePixelClk(st);
     if (st->linkClkOn) {
         st->linkClkOn = false;
         __asm__ volatile("dsb sy" ::: "memory");
@@ -856,13 +862,14 @@ bool dpProgramStream(ShengDpState *st, const ShengDpTiming &m, bool enableTpg, b
     const uintptr_t lnk = st->dpMmio.va + SHENG_DP_LINK_OFF;
     const uintptr_t p0  = st->dpMmio.va + SHENG_DP_P0_OFF;
 
+    ShengDpTuParams tu;
+    if (!sheng_dp_calc_tu(&m, st->snap.link_rate_khz, st->snap.link_lanes, &tu)) return false;
+
     // SM8550 wide_bus_supported=true (Linux dp_display.c msm_dp_desc_sc7180): PIXEL0 runs at pclk / 2.
     if (!dispccEnablePixelClk(st, m.pixel_clock_khz / 2u, st->snap.link_rate_khz)) return false;
     wr32(p0, SHENG_DP_P0_DSC_DTO, 0u);
     dpCtrlConfigLink(st, st->snap.link_lanes);
 
-    ShengDpTuParams tu;
-    if (!sheng_dp_calc_tu(&m, st->snap.link_rate_khz, st->snap.link_lanes, &tu)) return false;
     st->snap.mvid = tu.mvid;
     st->snap.nvid = tu.nvid;
     wr32(lnk, SHENG_DP_SW_MVID, tu.mvid);
@@ -1020,15 +1027,8 @@ void dpDpuObserveUbwcErrors(ShengDpState *st, uintptr_t m) {
     }
 }
 
-void dpDpuProgramSspp(ShengDpState *st, uint32_t dmaBase, uint32_t sx, uint32_t outX,
-                      uint32_t sw, uint32_t sh, uint32_t fullW, uint32_t fullH,
-                      uint32_t iova, uint32_t stride, bool solidBlack) {
+void dpDpuProgramSspp(ShengDpState *st, uint32_t dmaBase, const ShengDpSsppFrameRegs &regs) {
     const uintptr_t m = st->mdss.va;
-    // Clone firmware-tuned SM8550 QoS/LUT/CDP/CLK defaults from VIG0 (read-only), keeping linear fetch.
-    // Clear all 3 HBB bits [20:18] (UBWC 4.0 hbbEnc) when cloning VIG0 defaults for linear fetch.
-    const uint32_t rawFetch  = rd32(m, SHENG_DPU_VIG0 + 0x048u) & ~(7u << 18);
-    const uint32_t fetchCfg  = rawFetch ? rawFetch : SHENG_DPU_FETCH_CFG_RESET;
-    st->dpuLinearFetchCfg    = fetchCfg;
     uint32_t dangerLut       = rd32(m, SHENG_DPU_VIG0 + 0x060u);
     uint32_t safeLut         = rd32(m, SHENG_DPU_VIG0 + 0x064u);
     const uint32_t qosCtrl   = rd32(m, SHENG_DPU_VIG0 + 0x06cu);
@@ -1039,12 +1039,7 @@ void dpDpuProgramSspp(ShengDpState *st, uint32_t dmaBase, uint32_t sx, uint32_t 
     if (!dangerLut) dangerLut = 0x3ffffu; // sm8550_perf_data.danger_lut_tbl[0]
     if (!safeLut)   safeLut   = 0xfe00u;  // sm8550_perf_data.safe_lut_tbl[0]
 
-    ShengDpSsppFrameRegs regs;
-    if (sheng_dp_compute_sspp_frame(sx, outX, sw, sh, fullW, fullH, iova, stride,
-                                    solidBlack ? 1 : 0, nullptr, SHENG_DPU_UBWC_DEFAULT_HBB,
-                                    fetchCfg, &regs)) {
-        dpDpuWriteSsppFrame(m, dmaBase, regs, true);
-    }
+    dpDpuWriteSsppFrame(m, dmaBase, regs, true);
     wr32(m, dmaBase + 0x060u, dangerLut);
     wr32(m, dmaBase + 0x064u, safeLut);
     wr32(m, dmaBase + 0x06cu, qosCtrl);
@@ -1159,28 +1154,47 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
         }
     }
 
-    // Reserve DMA4/5 against new CTL_0 submissions until the handoff and stream setup succeed.
-    __atomic_store_n(&st->dpuActiveFlag, 1u, __ATOMIC_RELEASE);
-    if ((&sheng_dpu9_release_dma45 && !sheng_dpu9_release_dma45()) ||
-        !dpProgramStream(st, mode, false, false) || !st->pixelClkOn) {
-        __atomic_store_n(&st->dpuActiveFlag, 0u, __ATOMIC_RELEASE);
-        return false;
-    }
+    // Prepare the stream with SEND_VIDEO off. A clock or TU failure must
+    // leave the internal mixer's DMA4/5 routing intact.
+    st->snap.active_mode_valid = 0u;
+    st->snap.mainlink_ready = 0u;
+    if (!dpProgramStream(st, mode, false, false) || !st->pixelClkOn) return false;
 
     const uintptr_t m = st->mdss.va;
     const bool dual = plan.dual_lm != 0u;
+    // Clone firmware-tuned SM8550 QoS/LUT/CDP/CLK defaults from VIG0 (read-only), keeping linear fetch.
+    // Clear all 3 HBB bits [20:18] (UBWC 4.0 hbbEnc) when cloning VIG0 defaults for linear fetch.
+    const uint32_t rawFetch  = rd32(m, SHENG_DPU_VIG0 + 0x048u) & ~(7u << 18);
+    const uint32_t fetchCfg  = rawFetch ? rawFetch : SHENG_DPU_FETCH_CFG_RESET;
+    st->dpuLinearFetchCfg    = fetchCfg;
+    ShengDpSsppFrameRegs left{}, right{};
+    if (!sheng_dp_compute_sspp_frame(0u, 0u, plan.slice_left, plan.height, plan.width, plan.height,
+                                     iova, stride, solidBlack, nullptr, SHENG_DPU_UBWC_DEFAULT_HBB, fetchCfg, &left) ||
+        (dual && !sheng_dp_compute_sspp_frame(plan.slice_left, plan.slice_left, plan.slice_right, plan.height,
+                                              plan.width, plan.height, iova, stride, solidBlack, nullptr,
+                                              SHENG_DPU_UBWC_DEFAULT_HBB, fetchCfg, &right))) {
+        st->snap.active_mode_valid = 0u;
+        dispccDisablePixelClk(st);
+        return false;
+    }
+
+    // Reserve the pair against new CTL_0 submissions before detaching it.
+    __atomic_store_n(&st->dpuActiveFlag, 1u, __ATOMIC_RELEASE);
+    if (&sheng_dpu9_release_dma45 && !sheng_dpu9_release_dma45()) {
+        __atomic_store_n(&st->dpuActiveFlag, 0u, __ATOMIC_RELEASE);
+        st->snap.active_mode_valid = 0u;
+        dispccDisablePixelClk(st);
+        st->dirty = true;
+        return false;
+    }
 
     // 1. Disable INTF_0 timing engine while reconfiguring.
     wr32(m, SHENG_DPU_INTF0 + 0x000u, 0u);
 
     // 2. Program DMA4 (and DMA5 when dual-LM: width > 2560 or pclk > 300 MHz).
     // Under SM8550 DPU_MIXER_SOURCESPLIT, DMA5 takes shared-pair OUT_XY.x = slice_left.
-    dpDpuProgramSspp(st, SHENG_DPU_DMA4, 0u, 0u, plan.slice_left, plan.height,
-                     plan.width, plan.height, iova, stride, solidBlack);
-    if (dual) {
-        dpDpuProgramSspp(st, SHENG_DPU_DMA5, plan.slice_left, plan.slice_left, plan.slice_right, plan.height,
-                         plan.width, plan.height, iova, stride, solidBlack);
-    }
+    dpDpuProgramSspp(st, SHENG_DPU_DMA4, left);
+    if (dual) dpDpuProgramSspp(st, SHENG_DPU_DMA5, right);
 
     // 3. Program LM_4 (and LM_5 when dual) with opaque Stage-0 replace blend.
     wr32(m, SHENG_DPU_LM4 + 0x000u, 0u);
@@ -1276,6 +1290,15 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
     st->dpuActive = true;
     st->dpuDual = dual;
     st->dpuUbwcActive = false;
+    if (!st->snap.mainlink_ready) {
+        // INTF_0 was already enabled. Stop it before returning the pipes
+        // to CTL_0 and ask the worker to rediscover the sink.
+        IOLog("sheng dp: SEND_VIDEO timeout (%x), stopping CTL_1\n", st->snap.mainlink_ready_raw);
+        dpQuiesceLinkLocked(st, true);
+        st->snap.trained = st->snap.active_mode_valid = 0u;
+        st->dirty = true;
+        return false;
+    }
     st->dpuWidth = plan.width;
     st->dpuHeight = plan.height;
     st->dpuIova = iova;
