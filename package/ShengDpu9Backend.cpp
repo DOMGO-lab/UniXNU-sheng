@@ -2195,6 +2195,33 @@ void native_adreno_clear_ubwc_by_companion(void *companion_desc) {
     syncUbwcDiag();
 }
 
+void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa) {
+    if (!anchor_pa) return;
+#ifndef SHENG_DPU9_HOST_TEST
+    if (!gUbwcLock) return;
+#endif
+    void *comp = nullptr;
+    bool changed = false;
+    ubwcLock();
+    for (auto &e : gUbwcEntries) {
+        if (e.physical == anchor_pa) {
+            if (e.compDesc) {
+                comp = e.compDesc;
+                e = {};
+                if (gUbwcEntryCount) --gUbwcEntryCount;
+                changed = true;
+            }
+            break;
+        }
+    }
+    ubwcUnlock();
+#ifndef SHENG_DPU9_HOST_TEST
+    if (comp) static_cast<IOMemoryDescriptor *>(comp)->release();
+#endif
+    (void)comp;
+    if (changed) syncUbwcDiag();
+}
+
 #ifndef SHENG_DPU9_HOST_TEST
 bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, IOMemoryDescriptor **out_comp,
                                       uint32_t *out_total_bytes, uint32_t *out_pixel_offset,
