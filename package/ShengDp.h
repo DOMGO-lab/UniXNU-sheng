@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-typedef void (*ShengDpHotplugCb)(bool connected, void *ctx);
+typedef void (*ShengDpHotplugCb)(bool connected, void *ctx, uint64_t generation);
 
 void sheng_dp_probe(void);
 uint32_t sheng_dp_altmode_start(uint8_t *out);
@@ -38,6 +38,8 @@ bool sheng_dp_get_resume_mode(struct ShengDpTiming *out);
 bool sheng_dp_set_mode(const struct ShengDpTiming *mode, bool enable_tpg);
 void sheng_dp_get_identity(char mfg_out[4], uint16_t *prod_out, uint8_t *w_cm_out,
                            uint8_t *h_cm_out, char name_out[16]);
+// Unregister outside the display gate. Return only after captured deliveries finish.
+bool sheng_dp_hotplug_current(void *ctx, uint64_t generation);
 void sheng_dp_set_hotplug_cb(ShengDpHotplugCb cb, void *ctx);
 uint32_t sheng_dp_max_pclk_khz(void);
 
@@ -46,7 +48,12 @@ bool sheng_dp_dpu_start(const struct ShengDpTiming *mode, uint32_t iova, uint32_
 bool sheng_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height, bool solid_black);
 bool sheng_dp_dpu_flip_ubwc(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height,
                             bool solid_black, const struct ShengDpUbwc *ubwc);
-void sheng_dp_dpu_stop(void);
+bool sheng_dp_dpu_flip_ubwc_checked(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height,
+                                    const struct ShengDpUbwc *ubwc, uint64_t anchor, const void *comp);
+bool native_dpu_ubwc_companion_matches_layout(uint64_t anchor, const void *comp, bool active,
+                                             uint32_t total, uint32_t offset, uint32_t pitch, uint32_t flag);
+// False keeps the clocks, DMA pipes and all scanout mappings reserved for retry.
+bool sheng_dp_dpu_stop(void);
 uint32_t sheng_dp_dpu_frame_count(void);
 bool sheng_dp_dpu_flush_pending(void);
 bool sheng_dp_dpu_is_active(void);

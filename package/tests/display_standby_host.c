@@ -585,6 +585,14 @@ static void wr32(uintptr_t base, uint32_t reg, uint32_t val) {
             (val || !(stuck & (1u << i)))) timing[i] = val;
     }
 }
+static unsigned spiAttempts;
+int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+int armcpu_spi_attach(uint32_t id, bool edge, void (*handler)(void *), void *ctx, uint32_t *, uint64_t *) {
+    CHECK(!holdingIrqLock && id == SHENG_DISP_MDSS_GIC_INTID && !edge && handler && ctx == gState);
+    CHECK(!irqEnable && !irqStatus);
+    ++spiAttempts;
+    return 0;
+}
 #include "standby-irqs.inc"
 static void sampleAuditLocked(StandbyState *st) {
     st->audit.mmio_ready = 1;
@@ -607,6 +615,46 @@ static bool sendDualDsiDcsShort(StandbyState *, unsigned cmd, bool) {
     return !(failDcs & (1u << (cmd & 15u)));
 }
 #include "standby-runtime.inc"
+
+static void test_deferred_spi_and_dp_clock(void) {
+    StandbyState st{};
+    gState = &st;
+    st.vblankLock = &irqLock;
+    st.mdss.va = kIrqMdss;
+    st.mdp.va = kIrqMdp;
+    st.irqRequested = true;
+    st.panelQuiesced = 1;
+    const unsigned before = irqIo;
+    auditIrqAccess(&st, false);
+    unsigned calls = 0;
+    sheng_ext_vblank_register([](uint64_t, uint64_t, void *ctx) { ++*static_cast<unsigned *>(ctx); }, &calls);
+    sheng_ext_vblank_enable(true);
+    CHECK(!spiAttempts && irqIo == before && st.extVblankWanted && !sheng_display_standby_acquire_ext_clock());
+    irqStatus = irqEnable = kDisplayIrqBits;
+    auditIrqAccess(&st, true);
+    auditIrqAccess(&st, true);
+    CHECK(spiAttempts == 1 && st.extIrqReady && irqEnable == kExtIrqBits);
+    irqStatus = SHENG_DISP_MDP_IRQ_INTF0_VSYNC;
+    mdssVblankIrq(&st);
+    CHECK(calls == 1);
+    sheng_ext_vblank_register(nullptr, &calls);
+
+    // DP wins the race before publishing dpuActiveFlag. The gate cannot pass.
+    gMmioReady = 1;
+    CHECK(sheng_display_standby_acquire_ext_clock());
+    CHECK(!gateDispCcClocks(&st) && !isClocksGated(&st) && st.irqRegsAccessible);
+    CHECK(!sheng_display_standby_acquire_ext_clock());
+    sheng_display_standby_release_ext_clock();
+    CHECK(gateDispCcClocks(&st) && isClocksGated(&st));
+    gMmioReady = 1;
+    CHECK(!sheng_display_standby_acquire_ext_clock());
+    setClocksGated(&st, false);
+    auditIrqAccess(&st, true);
+    CHECK(sheng_display_standby_acquire_ext_clock() && spiAttempts == 1);
+    sheng_display_standby_release_ext_clock();
+    irqEnable = 0;
+    gState = nullptr;
+}
 
 static void test_vblank_irq(void) {
     StandbyState st{};
@@ -879,6 +927,7 @@ int main(void)
 #ifdef SHENG_TEST_STANDBY_RUNTIME
     test_runtime_recovery();
     test_vblank_irq();
+    test_deferred_spi_and_dp_clock();
     test_external_irq_lifetime();
 #endif
     printf("display_standby_host: %u checks PASS\n", g_checks);

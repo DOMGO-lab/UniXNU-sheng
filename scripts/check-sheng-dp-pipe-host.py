@@ -21,11 +21,14 @@ def function(signature):
 
 
 types = [function(s) + ';' for s in ('struct MmioWin {', 'struct ShengDpState {')]
-code = [function(s) for s in ('bool dpProgramStream(', 'void dpDpuWriteSsppFrame(', 'void dpDpuResetUbwcPipe(', 'void dpDpuObserveUbwcErrors(',
-                              'void dpDpuProgramSspp(', 'void dpDpuStopLocked(', 'void dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {', 'bool dpDpuStartLocked(',
-                              'bool dpDpuFlipLocked(', 'void teardownDpLocked(', 'void sheng_dp_sleep_quiesce(', 'int dpSettleIrqLocked(',
+code = [function(s) for s in ('bool waitMask(', 'bool dispccBranch(', 'bool dispccUpdateRcg(',
+                              'void dispccDisablePixelClk(', 'bool dispccEnablePixelClk(', 'bool dpProgramStream(', 'void dpDpuWriteSsppFrame(', 'void dpDpuResetUbwcPipe(', 'void dpDpuObserveUbwcErrors(',
+                              'void dpDpuProgramSspp(', 'bool dpDpuStopLocked(', 'bool dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {', 'bool dpDpuStartLocked(',
+                              'bool dpDpuFlipLocked(', 'void deliverHotplugLocked(', 'void notifyHotplugUnlocked(',
+                              'bool sheng_dp_hotplug_current(', 'void sheng_dp_set_hotplug_cb(',
+                              'bool teardownDpLocked(', 'void sheng_dp_sleep_quiesce(', 'int dpSettleIrqLocked(',
                               'bool dpKeepRunningLocked(', 'uint32_t dpMsSince(', 'bool sheng_dp_get_resume_mode(', 'bool sheng_dp_dpu_start(',
-                              'void sheng_dp_dpu_stop(')]
+                              'bool sheng_dp_dpu_stop(', 'bool sheng_dp_dpu_flush_pending(', 'uint32_t sheng_dp_dpu_frame_count(')]
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp)
     (out / 'sheng-dp-types.inc').write_text('\n\n'.join(types) + '\n')

@@ -3,12 +3,14 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include "../ShengDpCore.h"
 #include "NativeLegacyRequest.h"
 
 using IOByteCount = uint64_t;
 using addr64_t = uint64_t;
-enum { kIOReturnSuccess, kIOMemoryMapperNone, kIOMapAnywhere, kIOMapReadOnly, kIOMapCopybackCache };
+using IOReturn = int;
+enum { kIOReturnSuccess, kIOReturnUnsupported, kIOMemoryMapperNone, kIOMapAnywhere, kIOMapReadOnly, kIOMapCopybackCache };
 void flush_dcache64(addr64_t, unsigned, int) {}
 void extCleanDcachePoC(uintptr_t, uint64_t) {}
 bool extConvertHalfToBgra(void *, uint64_t, uint64_t, const void *, uint64_t, uint64_t, uint32_t, uint32_t) {
@@ -22,17 +24,25 @@ struct IOMemoryMap {
 };
 #define OSSafeReleaseNULL(ptr) ((ptr) = nullptr)
 bool native_adreno_is_dpu_scanout_surface(uint64_t);
+using IOBufferMemoryDescriptor = IOMemoryMap;
+static unsigned allocations, frees, releases, notifications;
+void *IOMallocData(size_t bytes) { assert(bytes == 65536); ++allocations; return malloc(bytes); }
+void IOFreeData(void *p, size_t bytes) { assert(bytes == 65536); ++frees; free(p); }
+void native_legacy_relbufinfo_notify_dispatch(void *, uint32_t, uint64_t, uint64_t) { ++releases; }
+void native_legacy_swap_info_dispatch(void *, void *) { ++notifications; }
 struct IOMemoryDescriptor : IOMemoryMap {
+    uint64_t length = 32;
+    uint64_t getLength() { return length; }
     uint64_t anchor = 0;
     unsigned wires = 0;
     bool metaCast(const char *) { return true; }
     void retain() {}
     void release() {}
     IOMemoryMap *map(unsigned) { return this; }
-    int prepare() { assert(!wires); ++wires; return 0; }
+    int prepare() { ++wires; return 0; }
     void complete() {
-        assert(!native_adreno_is_dpu_scanout_surface(anchor));
-        assert(wires == 1);
+        if (wires == 1) assert(!native_adreno_is_dpu_scanout_surface(anchor));
+        assert(wires);
         --wires;
     }
     uint64_t getPhysicalSegment(uint64_t, IOByteCount *len, unsigned) {
@@ -49,31 +59,69 @@ uint64_t native_legacy_surface_stride(OSObject *) { return generic; }
 uint64_t native_legacy_surface_allocation(OSObject *s) { return s->getLength(); }
 uint64_t native_legacy_surface_width(OSObject *) { return 2; }
 uint64_t native_legacy_surface_height(OSObject *) { return 2; }
-IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *s) { return s; }
+bool descriptorOk = true;
+IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *s) { return descriptorOk ? s : nullptr; }
 #include "external-helpers.inc"
 
 uint32_t native_ufs_dpu_state = 1u << 31;
-uint32_t native_ufs_dpu_map(unsigned k, const uint64_t *, unsigned) { return k << 24; }
-bool native_dpu_ubwc_companion_matches(uint64_t, IOMemoryDescriptor *, bool) { return true; }
-bool native_dpu_ubwc_ready() { return false; }
-bool native_dpu_retain_ubwc_companion(uint64_t, IOMemoryDescriptor **, uint32_t *, uint32_t *, uint32_t *, uint32_t *) {
-    return false;
+static bool unmapOk = true, stopOk = true, clockOk = true, sinkOn = true;
+static unsigned unmaps, blanks, submits;
+uint32_t native_ufs_dpu_map(unsigned k, const uint64_t *p, unsigned) {
+    if (!p) {
+        if (!unmapOk) return 0;
+        ++unmaps;
+    }
+    return k << 24;
+}
+static IOMemoryDescriptor *companion;
+static uint64_t registryAnchor;
+static uint32_t registryPitch = 256;
+static bool changeDuringSubmit;
+bool native_dpu_ubwc_companion_matches_layout(uint64_t a, const void *c, bool active,
+                                              uint32_t total, uint32_t off, uint32_t row, uint32_t flags) {
+    if (!companion || a != registryAnchor) return !active;
+    return active && c == companion && total == 8192 && off == 4096 && row == registryPitch && flags == 64;
+}
+bool native_dpu_ubwc_ready() { return true; }
+bool native_dpu_retain_ubwc_companion(uint64_t a, IOMemoryDescriptor **c, uint32_t *total,
+                                      uint32_t *off, uint32_t *row, uint32_t *flags) {
+    if (!companion || a != registryAnchor) return false;
+    *c = companion;
+    companion->prepare();
+    *total = 8192; *off = 4096; *row = registryPitch; *flags = 64;
+    return true;
 }
 
-uint32_t frame, directStride, gExtStats[12];
+uint32_t frame, directStride, directIova, gExtStats[12];
 bool pending, active = true, flipOk = true;
 uint64_t mach_absolute_time() { return frame; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 bool sheng_dp_dpu_is_active() { return active; }
+bool sheng_dp_dpu_stop() { if (stopOk) pending = false; return stopOk; }
+bool sheng_dp_dpu_start(ShengDpTiming *, uint32_t, uint32_t, bool) { return stopOk; }
+bool sheng_dp_set_sink_power(bool on) { return sinkOn = on; }
 bool sheng_dp_dpu_flush_pending() { return pending; }
-uint32_t sheng_dp_dpu_frame_count() { return frame; }
-bool sheng_dp_dpu_flip_ubwc(uint32_t, uint32_t stride, unsigned, unsigned, bool, const ShengDpUbwc *) {
-    directStride = stride;
-    return pending = true;
+uint32_t sheng_dp_dpu_frame_count() {
+    if (changeDuringSubmit) { registryPitch += 256; changeDuringSubmit = false; }
+    return frame;
 }
-bool sheng_dp_dpu_flip(uint32_t, uint32_t, unsigned, unsigned, bool) { return pending = flipOk; }
+bool sheng_dp_dpu_flip_ubwc_checked(uint32_t iova, uint32_t stride, unsigned, unsigned, const ShengDpUbwc *u,
+                                    uint64_t anchor, const void *comp) {
+    assert(!pending);
+    if (u) assert(comp == companion && anchor == registryAnchor && u->pixel_pitch == registryPitch);
+    ++submits;
+    directIova = iova;
+    directStride = stride;
+    return pending = flipOk;
+}
+bool sheng_dp_dpu_flip(uint32_t, uint32_t, unsigned, unsigned, bool black) {
+    assert(!pending);
+    if (black) ++blanks;
+    return pending = flipOk;
+}
 struct Timer {
     bool armed = false;
+    void setTimeoutMS(unsigned) { armed = true; }
     void setTimeoutUS(unsigned) { armed = true; }
     void cancelTimeout() { armed = false; }
 };
@@ -90,7 +138,29 @@ struct OriginalLegacySwapRequest {
     }
 };
 struct IOMobileFramebufferLegacy {
-    unsigned cleanups = 0;
+    unsigned char storage[9200]{};
+    unsigned cleanups = 0, finished = 0, failed = 0;
+    virtual IOReturn collectCompletionReports(uint32_t, void *, uint32_t *, uint32_t) = 0;
+    bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *r) {
+        memcpy(reinterpret_cast<unsigned char *>(this) + kLegacyCurrentSwap, &r, sizeof(r));
+        return true;
+    }
+    uint64_t timestamp() {
+        uint64_t t;
+        memcpy(&t, reinterpret_cast<unsigned char *>(this) + kLegacySwapInfoTime, sizeof(t));
+        return t;
+    }
+    void completeCurrentSwap() {
+        const auto before = timestamp();
+        const auto reports = releases;
+        if (collectCompletionReports(1, nullptr, nullptr, 0) == kIOReturnSuccess) {
+            assert(releases == reports + 1 && notifications == releases && timestamp() == frame);
+            ++finished;
+        } else {
+            assert(timestamp() == before && reports == releases && notifications == releases);
+            ++failed;
+        }
+    }
     virtual bool are_timings_enabled() const = 0;
     virtual bool validateSwap(const OriginalLegacySwapRequest *) = 0;
     virtual void clear_up_swap_queue_gated() { ++cleanups; }
@@ -98,14 +168,22 @@ struct IOMobileFramebufferLegacy {
 struct External : IOMobileFramebufferLegacy {
 #include "external-swaps.inc"
     DirectSlot directSlots[kExtDirectSlots]{};
-    uint64_t pages[1]{}, *pageList = pages, directClock = 0;
+    static constexpr unsigned kValidatedCap = 16, kSwapInfoRing = 6;
+    SwapInfo swapInfo[kSwapInfoRing]{};
+    unsigned swapInfoRead = 0, swapInfoWrite = 0;
+    const OriginalLegacySwapRequest *reportRequest = nullptr;
+    bool blankNeeded = false, pmOff = false, stopPending = false;
+    ShengDpTiming activeMode{};
+    uint64_t hwVblankAbs = 0, vsyncInterval = 16;
+    void armFallbackVsync() {}
+    uint64_t pages[2]{}, *pageList = pages, directClock = 0;
     uint32_t activeWidth = 2, activeHeight = 2, scratchIova = 0x7000000, scratchStride = 8, scratchBytes = 32;
     IOMemoryMap scratch, *scratchBuf = &scratch;
     Timer fence, latch, *fenceTimer = &fence, *latchTimer = &latch;
     int shownSlot = -1, pendingSlot = -1;
     bool latchArmed = false, logicalPM = true, connected = true, transferred = false, fenceCaptured = false;
     uint64_t latchStart = 0, fenceTarget = 0, fenceSince = 0;
-    uint32_t latchFrameCount = 0, finished = 0, kicks = 0;
+    uint32_t latchFrameCount = 0, kicks = 0;
     const OriginalLegacySwapRequest *validated = nullptr, *latchRequest = nullptr, *fenceFor = nullptr;
     void getDisplayDimensions(uint32_t *w, uint32_t *h) { *w = activeWidth; *h = activeHeight; }
     void addValidated(const OriginalLegacySwapRequest *r) { validated = r; }
@@ -113,18 +191,138 @@ struct External : IOMobileFramebufferLegacy {
     void removeValidated(const OriginalLegacySwapRequest *) { clearValidated(); }
     bool isValidated(const OriginalLegacySwapRequest *r) { return r == validated; }
     const OriginalLegacySwapRequest *pendingSwapRequest() { return validated; }
-    bool dispClockReady() { return true; }
+    bool dispClockReady() { return clockOk; }
     bool gpuWrote(const OriginalLegacySwapRequest *) { return true; }
     bool ensureScratch(unsigned, unsigned) { return true; }
-    void finishTransfer(const OriginalLegacySwapRequest *r) {
-        assert(r == validated);
-        ++finished;
-        transferred = false;
-        clearValidated();
-    }
     void kickSwapQueue() { ++kicks; kickOnce(); }
     void confirm() { ++frame; pending = false; checkLatchComplete(); }
 };
+
+static void failuresAndPower() {
+    External d;
+    OSObject s;
+    s.anchor = 0x81000;
+    OriginalLegacySwapRequest req(&s);
+    const auto before = releases;
+    for (unsigned i = 0; i < 5; ++i) {
+        assert(d.validateSwap(&req));
+        if (i == 0) d.latchTimer = nullptr;
+        if (i == 1) clockOk = false;
+        if (i == 2) descriptorOk = false;
+        if (i == 3) flipOk = false;
+        if (i == 4) s.length = 8;
+        d.kickOnce();
+        assert(!d.validated && !d.latchArmed && !d.transferred && !pending);
+        assert(d.failed == i + 1 && !d.finished && releases == before && !d.timestamp());
+        d.latchTimer = &d.latch;
+        clockOk = descriptorOk = flipOk = true;
+        s.length = 32;
+    }
+
+    assert(d.validateSwap(&req));
+    d.kickOnce();
+    assert(d.latchArmed && pending && d.pendingSlot >= 0);
+    const int slot = d.pendingSlot;
+    const auto priorBlanks = blanks;
+    d.setPowerOnGate(false);
+    ++frame;
+    d.checkLatchComplete();
+    assert(d.blankNeeded && blanks == priorBlanks && d.latchRequest == &req && !d.finished && sinkOn);
+    d.confirm();
+    assert(d.finished == 1 && releases == before + 1 && d.shownSlot == slot);
+    assert(pending && d.latchArmed && d.pendingSlot == -1 && !d.latchRequest && blanks == priorBlanks + 1);
+    assert(s.wires && sinkOn);
+    d.confirm();
+    assert(!sinkOn && d.shownSlot == -1 && !d.latchArmed && !d.transferred && releases == before + 1);
+    d.setPowerOnGate(true);
+    assert(sinkOn);
+    assert(d.validateSwap(&req));
+    d.kickOnce();
+    d.cancelTransfers();
+    assert(d.failed == 6 && !d.validated && d.latchArmed && releases == before + 1);
+    stopOk = false;
+    assert(!d.stopPipe() && d.stopPending && s.wires && d.latchArmed);
+    assert(!d.startPipe() && d.stopPending && s.wires); // cannot replace scratch during recovery
+    stopOk = true;
+    d.checkLatchComplete();
+    assert(!d.stopPending && !s.wires && !d.latchArmed);
+    d.connected = false;
+    stopOk = false;
+    assert(!d.startPipe() && d.stopPending && d.latch.armed); // late SEND_VIDEO failure
+    stopOk = true;
+    d.checkLatchComplete();
+    assert(!d.stopPending);
+}
+
+static void companionChanges() {
+    External d;
+    OSObject s[3];
+    for (unsigned i = 0; i < 3; ++i) s[i].anchor = 0x91000 + i * 4096;
+    IOMemoryDescriptor a, b;
+    a.length = b.length = 8192;
+    a.anchor = 0xa1000;
+    b.anchor = 0xb1000;
+    registryAnchor = s->anchor;
+    companion = &a;
+    OriginalLegacySwapRequest req(s);
+    assert(d.validateSwap(&req));
+    d.kickOnce();
+    d.confirm();
+    const auto oldIova = directIova;
+    const auto oldSlot = d.shownSlot;
+    assert(a.wires == 1 && d.directSlots[oldSlot].compMemory == &a);
+    // Eviction blocked: never submit the pinned stale slot or a CPU copy.
+    for (int i = 1; i <= 2; ++i) assert(d.mapDirectSlot(s + i, s + i) >= 0);
+    companion = &b;
+    unmapOk = false;
+    const auto oldSubmits = submits;
+    assert(d.validateSwap(&req));
+    d.kickOnce();
+    assert(d.fence.armed && d.validated == &req && !pending && submits == oldSubmits && a.wires == 1);
+    unmapOk = true;
+    changeDuringSubmit = true;
+    d.kickOnce(); // same descriptor, layout changed after mapping
+    assert(!pending && submits == oldSubmits && d.validated == &req);
+    d.kickOnce();
+    assert(pending && d.pendingSlot != oldSlot && directIova != oldIova && directStride == 512);
+    assert(d.directSlots[d.pendingSlot].compMemory == &b && a.wires && b.wires && s->wires == 2);
+    // The pending slot must also survive a return to linear backing.
+    companion = nullptr;
+    const int linear = d.mapDirectSlot(s, s);
+    assert(linear >= 0 && linear != oldSlot && linear != d.pendingSlot);
+    assert(!d.directSlots[linear].ubwc.active && a.wires && b.wires && s->wires == 3);
+    d.confirm();
+    d.releaseDirectSlots();
+    assert(!a.wires && !b.wires && !s->wires);
+}
+
+static void restartAndRecovery() {
+    External d;
+    OSObject s;
+    s.anchor = 0x71000;
+    d.pageList = nullptr;
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(d.claimMappings() && d.pageList);
+        assert(d.mapDirectSlot(&s, &s) >= 0 && s.wires);
+        d.retireMappings();
+        assert(!d.pageList && !s.wires && frees == i + 1 && allocations == frees);
+    }
+    assert(d.claimMappings());
+    d.scratchBuf = &d.scratch;
+    d.scratchIova = 0x7000000;
+    d.shownSlot = d.mapDirectSlot(&s, &s);
+    const unsigned before = unmaps;
+    stopOk = false;
+    d.retireMappings();
+    assert(!d.pageList && !d.scratchBuf && !d.claimMappings() && allocations == frees);
+    External::recoverScanout();
+    assert(s.wires && native_adreno_is_dpu_scanout_surface(s.anchor) && unmaps == before);
+    stopOk = true;
+    External::recoverScanout();
+    assert(!s.wires && unmaps == before + 2 && d.claimMappings());
+    d.retireMappings();
+    assert(allocations == frees);
+}
 
 int main() {
     External d;
@@ -135,6 +333,8 @@ int main() {
     d.kickOnce();
     assert(directStride == 16 && d.latchArmed);
     d.confirm();
+    assert(d.finished == 1 && releases == 1);
+    d.kicks = 0;
     const int shown = d.shownSlot;
     auto *canceled = new OriginalLegacySwapRequest(s + 1);
     assert(d.validateSwap(canceled));
@@ -174,7 +374,7 @@ int main() {
     assert(d.validateSwap(&next));
     pitch = UINT32_MAX; // stale validation must not authorize this new pitch
     d.kickOnce();
-    assert(!pending && !d.latchArmed);
+    assert(!pending && !d.latchArmed && d.failed == 1 && d.finished == 2);
     pitch = 0;
     assert(extSurfaceStride(s) == 8);
     pitch = 16;
@@ -195,7 +395,7 @@ int main() {
     flipOk = false;
     assert(d.validateSwap(&blank));
     d.kickOnce();
-    assert(!d.latchArmed && d.shownSlot == shown);
+    assert(!d.latchArmed && d.shownSlot == shown && d.failed == 2);
     flipOk = true;
     assert(d.validateSwap(&blank));
     d.kickOnce();
@@ -206,4 +406,8 @@ int main() {
     assert(d.latchArmed && s[2].wires);
     d.releaseDirectSlots(); // pipe quiesced
     for (auto &surface : s) assert(!surface.wires && !native_adreno_is_dpu_scanout_surface(surface.anchor));
+    active = true;
+    failuresAndPower();
+    companionChanges();
+    restartAndRecovery();
 }

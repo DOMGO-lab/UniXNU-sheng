@@ -441,6 +441,16 @@ next_action = ["Record frame timing, pixel format and presentation evidence for 
 [[area.evidence]]
 kind = "source"
 reference = "package/ShengExternalDisplay.cpp"
+result = "Only a confirmed latch produces presentation reports. Power management queues a blank behind the pending swap. A changed UBWC companion or layout needs a current mapping outside the pinned slots. Stop frees page-list storage and transfers any unconfirmed scanout pins to the DP worker. The internal backend keeps the sheng BGRA unpack order across video and UBWC restarts. Device checks for hotplug, 30 Hz stop and sleep remain pending."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengDp.cpp"
+result = "On macOS 27.3 the DP pipe checks the pixel clock update and branch before taking DMA4/5. Standby reserves MDP clocks from the first VIG0 read through CTL_1 detach, fetch disable and INTF_0 inactivity. A timeout retains the clocks, pipes and mappings for retry. Hotplug teardown invalidates the generation and drains both worker and registration callbacks."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengExternalDisplay.cpp"
 result = "On macOS 27.3 the external display returns false from the const timing query at slot 470. Slot 471 cancels the family request and calls the family cleanup. CTL_1 keeps its pending and displayed slots until latch confirmation or pipe stop. Retirement withdraws the matching scanout anchor before releasing the descriptor. Single-plane &BGA uses the plane-zero pitch for validation, direct scanout and scratch copies."
 
 [[area.evidence]]
@@ -1765,6 +1775,11 @@ next_action = ["Measure PD/PPS and MiPPS input power, both charge pumps and batt
 [[area.evidence]]
 kind = "source"
 reference = "package/ShengDisplayStandby.cpp"
+result = "The clock gate and external reservation share the interrupt lock. A failed first clock audit defers SPI attachment and preserves external callback and enable requests until the register bank is accessible."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengDisplayStandby.cpp"
 result = "The shared MDSS interrupt checks readiness and acknowledges panel and external events under the clock gating lock. It delivers both callbacks after unlocking. Hardware sleep and wake testing remains pending for this change."
 
 [[area.evidence]]
@@ -2325,6 +2340,11 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/tests/sheng_dp_pipe_host.cpp"
+result = "The DP register model injects separate pixel clock failures and delayed timing, fetch and flush completion. The display tests race callback teardown, verify deferred IRQ attachment, exercise failed swaps and PM blanking, remap changing companions and check keyless boot scanout after restart."
 
 [[area.evidence]]
 kind = "source"

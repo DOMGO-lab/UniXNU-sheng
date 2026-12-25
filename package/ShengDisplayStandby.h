@@ -702,6 +702,9 @@ static inline struct sheng_disp_readiness_sync sheng_disp_sync_readiness(
 
 bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
 bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
+// The DP pipe holds this reservation from its first MDP read through confirmed detach.
+bool sheng_display_standby_acquire_ext_clock(void);
+void sheng_display_standby_release_ext_clock(void);
 void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));
 void sheng_display_standby_wake_async(void) __attribute__((weak_import));
 void sheng_touch_post_display_wake(void) __attribute__((weak_import));

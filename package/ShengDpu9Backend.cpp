@@ -552,8 +552,10 @@ struct Dpu9State {
     uint32_t curLm0B3Op = 0u, curLm0B4Op = 0u;
     uint32_t bootVig0Fmt = 0u, bootVig0Op = 0u;
     uint32_t refreshHz = kShengDefaultHz;
-    uint32_t defaultBgraFmt = 0x000237ffu;
-    uint32_t defaultBgraPat = 0x03020001u;
+    // Verified sheng GOP BGRX order with alpha enabled for compositor layers.
+    // VIG0 can still contain video or compressed planes at a later start.
+    static constexpr uint32_t defaultBgraFmt = 0x000237ffu;
+    static constexpr uint32_t defaultBgraPat = 0x03020001u;
     Vig0QosSnapshot vig0Qos{};
     uint32_t qseedOpSaved[sm8550_dpu9::kVigCount] = {};
 
@@ -1370,16 +1372,11 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     st->srcSplit = (st->topo.mixers >= 2u) &&
                    (vig1OutXy == st->topo.sliceWidth() || (lm1Op & (1u << 31)) != 0u);
 
-    // Snapshot live UEFI VIG0 format and QoS/LUT/CDP/CLK once for initializing VIG2..3 and DMA0..5.
-    // Enforce BGRA8888 with ALPHA_ENABLE (BIT 8, 0x000237ff): UEFI BGRX splash (e.g. 0x236ff, ALPHA_ENABLE=0)
-    // would otherwise force fg_alpha=0xff on DMA overlays staged at LM_BLEND4=0x600 (opaque black box over L0).
+    // Read the current VIG0 state for diagnostics and QoS only.
     const uint32_t liveFmt = st->io.rdMdp(st->io.cookie, vig0 + sm8550_dpu9::kSsppSrcFormat) & ~(3u << 30);
-    const uint32_t livePat = st->io.rdMdp(st->io.cookie, vig0 + sm8550_dpu9::kSsppSrcUnpackPat);
     const uint32_t liveOp  = st->io.rdMdp(st->io.cookie, vig0 + sm8550_dpu9::kSsppSrcOpMode);
     st->bootVig0Fmt = liveFmt;
     st->bootVig0Op = liveOp;
-    st->defaultBgraFmt = (liveFmt && ((liveFmt & 0x3ffffu) == 0x237ffu)) ? liveFmt : 0x000237ffu;
-    st->defaultBgraPat = livePat ? livePat : 0x03020001u;
 
     st->vig0Qos.fetchCfg   = st->io.rdMdp(st->io.cookie, vig0 + sm8550_dpu9::kSsppFetchConfig) & ~(7u << 18);
     st->vig0Qos.dangerLut  = st->io.rdMdp(st->io.cookie, vig0 + kSsppDangerLut);
@@ -2256,27 +2253,41 @@ bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, void **out_comp,
     return true;
 }
 
-#ifndef SHENG_DPU9_HOST_TEST
-bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const IOMemoryDescriptor *comp_desc, bool cur_active) {
-#else
-bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const void *comp_desc, bool cur_active) {
-#endif
+// Check descriptor and geometry in the same registry snapshot. Keep the
+// original identity-only hook for existing internal display clients.
+static bool companionMatches(uint64_t anchor_pa, const void *comp_desc, bool cur_active,
+                             bool checkLayout, uint32_t total, uint32_t offset, uint32_t pitch, uint32_t flag) {
     if (!anchor_pa) return !cur_active;
 #ifndef SHENG_DPU9_HOST_TEST
     if (!gUbwcLock) return !cur_active;
 #endif
     bool found = false;
-    const void *cur = nullptr;
+    bool matches = false;
     ubwcLock();
     for (const auto &e : gUbwcEntries) {
         if (e.physical == anchor_pa) {
             found = true;
-            cur = e.compDesc;
+            matches = e.compDesc == comp_desc &&
+                      (!checkLayout || (e.totalBytes == total && e.pixelOffset == offset &&
+                                        e.pixelPitch == pitch && e.flagPitch == flag));
             break;
         }
     }
     ubwcUnlock();
-    return (found == cur_active) && (!found || cur == comp_desc);
+    return (found == cur_active) && (!found || matches);
+}
+
+#ifndef SHENG_DPU9_HOST_TEST
+bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const IOMemoryDescriptor *comp_desc, bool cur_active) {
+#else
+bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const void *comp_desc, bool cur_active) {
+#endif
+    return companionMatches(anchor_pa, comp_desc, cur_active, false, 0, 0, 0, 0);
+}
+
+bool native_dpu_ubwc_companion_matches_layout(uint64_t anchor, const void *comp, bool active,
+                                             uint32_t total, uint32_t offset, uint32_t pitch, uint32_t flag) {
+    return companionMatches(anchor, comp, active, true, total, offset, pitch, flag);
 }
 
 void sheng_dpu9_backend_probe(void) {

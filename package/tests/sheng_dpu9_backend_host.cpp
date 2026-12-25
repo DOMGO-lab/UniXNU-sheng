@@ -703,6 +703,8 @@ int main() {
     assert(compOut == &dummyComp);
     assert(native_dpu_ubwc_companion_matches(0x931000000ull, &dummyComp, true));
     assert(!native_dpu_ubwc_companion_matches(0x931000000ull, nullptr, true));
+    assert(native_dpu_ubwc_companion_matches_layout(0x931000000ull, &dummyComp, true, uTotal, uOff, uPitch, uFlag));
+    assert(!native_dpu_ubwc_companion_matches_layout(0x931000000ull, &dummyComp, true, uTotal, uOff, uPitch + 256, uFlag));
     native_adreno_clear_ubwc_by_companion(&dummyComp);
     assert(native_dpu_ubwc_companion_matches(0x931000000ull, &dummyComp, false));
     native_dpu_set_scanout_slot(0u, 0u);
@@ -1141,6 +1143,32 @@ int main() {
     mock.hwLatchClearAll();
     assert(ops->pollLatched(ops->context, nullptr));
     assert(!gDpu9.dma45DetachPending && !gDpu9.usedPipeMask && !gDpu9.stopPendingClear);
+    // Restart with non-linear VIG0 state left behind, then submit a keyless GOP frame.
+    gHostDpActive = false;
+    auto gop = linear;
+    gop.surface = {};
+    for (auto *previous : {&vid, &ubwcLayer}) {
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        assert(ops->present(ops->context, previous, 1u, false, nullptr));
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, nullptr));
+        mock.clearOnCtlFlushRead = mock.ctlFlushReads + 1u;
+        ops->stop(ops->context);
+        assert(!gDpu9.stopPendingClear);
+        assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcUnpackPat] ==
+               (previous == &vid ? kSsppVideoUnpackPat : kUbwcBgraUnpackWzyx));
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        gop.iova = 0xd4000000u;
+        assert(!ops->presentWithBackground(ops->context, &gop, 1u, 0u, false, nullptr));
+        gop.iova = 0xb8000000u;
+        assert(ops->presentWithBackground(ops->context, &gop, 1u, 0u, false, nullptr));
+        assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcUnpackPat] == 0x03020001u);
+        assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcFormat] == 0x237ffu);
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, nullptr));
+        mock.clearOnCtlFlushRead = mock.ctlFlushReads + 1u;
+        ops->stop(ops->context);
+    }
     std::printf("PASS: ShengDpu9Backend v2 host test (2-LM src_split, 4-layer, DP-safe 0x0f0f slots, LM0+1 blend, VIG0 QoS, SmartDMA REC1, CTL_LAYER_EXT4, DMA4/5 release, split QSEED4+CSC10, UBWC data+meta, 3-stage busy, mainline lifetime/deadline/clear-order guards, cursor seam, layer counters, keyless stop, routing-only flush, latch acknowledgments, lock allocation, mapped extents, pending DMA4/5, retired anchors)\n");
     return 0;
 }

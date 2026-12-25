@@ -83,6 +83,7 @@ struct External : IOMobileFramebufferLegacy {
     void *fenceFor = this, *latchRequest = this;
     int pendingSlot = 2, fenceTarget = 3, fenceSince = 4;
     bool fenceCaptured = true, transferred = true, validated = true, latchArmed = true;
+    bool blankNeeded = false, stopPending = false;
     unsigned cleanups = 0;
     void clearValidated() { validated = false; }
 ''' + hooks + '''
@@ -127,7 +128,9 @@ int main() {
 def check_external_flips(out, mac, gop):
     backend = (ROOT / 'package/ShengDpu9Backend.cpp').read_text()
     constants = [line for line in mac['header'].splitlines()
-                 if line.startswith(('#define NATIVE_LEGACY_', 'static constexpr unsigned kRequestRect0='))]
+                 if line.startswith(('#define NATIVE_LEGACY_', 'static constexpr unsigned kRequestRect0=',
+                                     'static constexpr unsigned kLegacyCurrentSwap=', 'static constexpr unsigned kRequestDropReasons=',
+                                     'static constexpr unsigned kLegacySwapInfoTime='))]
     (out / 'external-helpers.inc').write_text('\n'.join(constants) + '\n' +
         section(EXTERNAL, 'constexpr unsigned kExtSmmuSlotBase', '// [0]=conn') +
         section(EXTERNAL, 'inline bool extIsBgra(', '// Explicit PoC') +
@@ -135,19 +138,20 @@ def check_external_flips(out, mac, gop):
         section(backend, 'uint64_t gScanoutSlotPa[', 'uint32_t gUbwcEntryCount') +
         section(backend, 'void native_dpu_set_scanout_slot(', 'bool native_adreno_note_ubwc_surface('))
     (out / 'external-swaps.inc').write_text(
-        section(EXTERNAL, '    struct DirectSlot {', '    struct SwapInfo {') +
+        section(EXTERNAL, '    struct DirectSlot {', '    bool logicalPM;') +
         section(EXTERNAL, '    static void retireDirectSlot(', '    bool publishEdidProperties(') +
-        section(EXTERNAL, '    void armLatch(', '    void finishTransfer(') +
+        section(EXTERNAL, '    void armLatch(', '    static bool dispClockReady(') +
+        section(EXTERNAL, '    static void recoverScanout()', '    void free() override') +
         section(EXTERNAL, '    void kickOnce()', '    static void dpHotplugCallback(') +
         section(EXTERNAL, '    bool validateSwap(', '    void kickSwapQueue()') +
-        section(EXTERNAL, '#if defined(NATIVE_LEGACY_MACOS)', '    IOReturn collectCompletionReports('))
+        section(EXTERNAL, '#if defined(NATIVE_LEGACY_MACOS)', '    IOReturn doSwapInfoNotify('))
     exe = out / 'external-flips'
     subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-address',
                     '-Wno-pointer-bool-conversion', '-Wno-tautological-pointer-compare', '-O1', '-g',
                     '-fsanitize=address,undefined', '-I', out, '-I', gop,
                     ROOT / 'package/tests/sheng_external_display_host.cpp', '-o', exe], check=True)
     subprocess.run([exe], check=True)
-    print('PASS: CTL_1 cancellation, slot retirement, plane-zero direct and scratch stride (ASan/UBSan)')
+    print('PASS: CTL_1 cancellation, PM blank, failed reports, UBWC remap, deferred stop, restart and plane-zero stride (ASan/UBSan)')
 
 
 def check_display_objects(out, mac, gop):
