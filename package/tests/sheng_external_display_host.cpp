@@ -11,8 +11,9 @@
 using IOByteCount = uint64_t;
 using addr64_t = uint64_t;
 using IOReturn = int;
+using task_t = void *;
 enum { kIOReturnSuccess, kIOReturnUnsupported, kIOReturnBadArgument, kIOReturnNotReady,
-       kIOMemoryMapperNone, kIOMapAnywhere, kIOMapReadOnly, kIOMapCopybackCache };
+       kIOReturnCannotLock, kIOMemoryMapperNone, kIOMapAnywhere, kIOMapReadOnly, kIOMapCopybackCache };
 #define IOLog(...) ((void)0)
 void flush_dcache64(addr64_t, unsigned, int) {}
 void extCleanDcachePoC(uintptr_t, uint64_t) {}
@@ -87,6 +88,25 @@ bool native_dpu_ubwc_ready() { return true; }
 uint32_t frame, directStride, directIova, gExtStats[12];
 bool pending, active = true, flipOk = true, startOk = true;
 static unsigned starts, refreshUpdates;
+static unsigned connects, disconnects;
+static uint32_t native_external_display_active;
+static uint64_t generation;
+static bool edidOk = true, invalidateAtStart, invalidateAtEdid, invalidateAtPower;
+bool sheng_dp_hotplug_current(void *, uint64_t token) { return token == generation; }
+void native_legacy_hotplug_notify(void *, uint64_t state) {
+    assert(state == native_external_display_active);
+    if (state) ++connects;
+    else ++disconnects;
+}
+unsigned sheng_dp_get_modes(ShengDpTiming *out, unsigned count) {
+    assert(count >= 2);
+    out[0] = {148500, 1920, 280, 88, 44, 1080, 45, 4, 5, 60, 0, 0, 0};
+    out[1] = {74250, 1280, 370, 110, 40, 720, 30, 5, 5, 50, 0, 0, 1};
+    return 2;
+}
+uint32_t sheng_dp_max_pclk_khz() { return 270000; }
+bool sheng_dp_get_resume_mode(ShengDpTiming *) { return false; }
+bool sheng_dp_get_active_mode(ShengDpTiming *) { return false; }
 static ShengDpTiming lastStart;
 void native_legacy_set_refresh_properties(void *) { ++refreshUpdates; }
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
@@ -94,7 +114,9 @@ uint64_t mach_absolute_time() { return frame; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 bool sheng_dp_dpu_is_active() { return active; }
 bool sheng_dp_dpu_stop() { if (stopOk) active = pending = false; return stopOk; }
-bool sheng_dp_dpu_start(const ShengDpTiming *mode, uint32_t, uint32_t, bool) {
+bool sheng_dp_dpu_start_checked(const ShengDpTiming *mode, uint32_t, uint32_t, bool, void *ctx, uint64_t token) {
+    if (ctx) assert(token && token == generation);
+    if (invalidateAtStart) ++generation;
     ++starts;
     lastStart = *mode;
     active = startOk;
@@ -131,9 +153,19 @@ struct Timer {
     void setTimeoutUS(unsigned) { armed = true; }
     void cancelTimeout() { armed = false; }
 };
+using IOTimerEventSource = Timer;
+struct Gate {
+    OSObject *owner;
+    bool contended = false;
+    IOReturn attemptAction(IOReturn (*action)(OSObject *, void *, void *, void *, void *), void *a, void *b) {
+        if (contended) { contended = false; return kIOReturnCannotLock; }
+        return action(owner, a, b, nullptr, nullptr);
+    }
+};
+void IOSleep(unsigned ms) { assert(ms == 1); ++generation; }
 struct OriginalLegacySwapRequest {
     uint8_t data[kRequestNext + 8]{};
-    explicit OriginalLegacySwapRequest(OSObject *s) {
+    explicit OriginalLegacySwapRequest(OSObject *s = nullptr) {
         uint32_t rect[] = {0, 0, 2, 2};
         memcpy(data + kRequestRect0, rect, sizeof(rect));
         memcpy(data + kRequestRect1, rect, sizeof(rect));
@@ -143,11 +175,14 @@ struct OriginalLegacySwapRequest {
         data[kRequestMasks + 4] = s ? 0 : 1;
     }
 };
-struct IOMobileFramebufferLegacy {
+struct IOMobileFramebufferLegacy : OSObject {
     unsigned char storage[9200]{};
+    const OriginalLegacySwapRequest *head = nullptr;
     unsigned cleanups = 0, finished = 0, failed = 0;
     virtual IOReturn collectCompletionReports(uint32_t, void *, uint32_t *, uint32_t) = 0;
     bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *r) {
+        if (head != r) return false;
+        head = nullptr;
         memcpy(reinterpret_cast<unsigned char *>(this) + kLegacyCurrentSwap, &r, sizeof(r));
         return true;
     }
@@ -168,24 +203,38 @@ struct IOMobileFramebufferLegacy {
         }
     }
     virtual bool are_timings_enabled() const = 0;
+    virtual bool getRefreshAttributes(uint64_t *, bool) { return true; }
+    virtual IOReturn getDigitalModeBlock(task_t, uint32_t, uint32_t, const uint64_t *, uint32_t, uint8_t *, size_t) const = 0;
     virtual IOReturn setDigitalOutMode(uint32_t, uint32_t) = 0;
     virtual bool validateSwap(const OriginalLegacySwapRequest *) = 0;
-    virtual void clear_up_swap_queue_gated() { ++cleanups; }
+    virtual void clear_up_swap_queue_gated() { head = nullptr; ++cleanups; }
 };
 struct External : IOMobileFramebufferLegacy {
+    using ShengExternalDisplay = External;
 #include "external-swaps.inc"
+    External() : validated{} {}
     DirectSlot directSlots[kExtDirectSlots]{};
-    static constexpr unsigned kValidatedCap = 16, kSwapInfoRing = 6;
+    static constexpr unsigned kSwapInfoRing = 6;
     SwapInfo swapInfo[kSwapInfoRing]{};
     unsigned swapInfoRead = 0, swapInfoWrite = 0;
     const OriginalLegacySwapRequest *reportRequest = nullptr;
     bool blankNeeded = false, pmOff = false, stopPending = false;
-    ShengDpTiming activeMode{}, modes[2]{};
+    ShengDpTiming activeMode{}, modes[kExtMaxModes]{};
     unsigned modeCount = 2, activeModeIdx = 0, activeTimingID = kExtTimingBase, vsyncHz = 60;
     unsigned properties = 0, dimensions = 0, announcements = 0;
     void installBootDimensions(unsigned w, unsigned h) { assert(w == activeWidth && h == activeHeight); ++dimensions; }
     void setProperty(const char *, unsigned, unsigned) { ++properties; }
-    void announcePowered(bool on) { assert(on); ++announcements; }
+    void announcePowered(bool on) {
+        if (on && invalidateAtPower) ++generation;
+        ++announcements;
+    }
+    bool publishEdidProperties(unsigned selected) {
+        assert(selected == 1);
+        if (invalidateAtEdid) ++generation;
+        return edidOk;
+    }
+    Gate gate{this}, *hotplugGate = &gate;
+    Timer *vsyncFallbackTimer = nullptr;
     unsigned directRetries = 0;
     const OriginalLegacySwapRequest *directRetryFor = nullptr;
     uint64_t hwVblankAbs = 0, vsyncInterval = 16;
@@ -198,13 +247,15 @@ struct External : IOMobileFramebufferLegacy {
     bool latchArmed = false, logicalPM = true, connected = true, transferred = false, fenceCaptured = false;
     uint64_t latchStart = 0, fenceTarget = 0, fenceSince = 0;
     uint32_t latchFrameCount = 0, kicks = 0;
-    const OriginalLegacySwapRequest *validated = nullptr, *latchRequest = nullptr, *fenceFor = nullptr;
+    const OriginalLegacySwapRequest *latchRequest = nullptr, *fenceFor = nullptr;
     void getDisplayDimensions(uint32_t *w, uint32_t *h) { *w = activeWidth; *h = activeHeight; }
-    void addValidated(const OriginalLegacySwapRequest *r) { validated = r; }
-    void clearValidated() { validated = nullptr; }
-    void removeValidated(const OriginalLegacySwapRequest *) { clearValidated(); }
-    bool isValidated(const OriginalLegacySwapRequest *r) { return r == validated; }
-    const OriginalLegacySwapRequest *pendingSwapRequest() { return validated; }
+    bool enqueue(const OriginalLegacySwapRequest *r) {
+        assert(!head);
+        if (!validateSwap(r)) return false;
+        head = r;
+        return true;
+    }
+    const OriginalLegacySwapRequest *pendingSwapRequest() { return head; }
     bool dispClockReady() { return clockOk; }
     bool gpuWrote(const OriginalLegacySwapRequest *) { return true; }
     bool ensureScratch(unsigned, unsigned) { return true; }
@@ -219,21 +270,21 @@ static void failuresAndPower() {
     OriginalLegacySwapRequest req(&s);
     const auto before = releases;
     for (unsigned i = 0; i < 5; ++i) {
-        assert(d.validateSwap(&req));
+        assert(d.enqueue(&req));
         if (i == 0) d.latchTimer = nullptr;
         if (i == 1) clockOk = false;
         if (i == 2) descriptorOk = false;
         if (i == 3) flipOk = false;
         if (i == 4) s.length = 8;
         d.kickOnce();
-        assert(!d.validated && !d.latchArmed && !d.transferred && !pending);
+        assert(!d.head && !d.latchArmed && !d.transferred && !pending);
         assert(d.failed == i + 1 && !d.finished && releases == before && !d.timestamp());
         d.latchTimer = &d.latch;
         clockOk = descriptorOk = flipOk = true;
         s.length = 32;
     }
 
-    assert(d.validateSwap(&req));
+    assert(d.enqueue(&req));
     d.kickOnce();
     assert(d.latchArmed && pending && d.pendingSlot >= 0);
     const int slot = d.pendingSlot;
@@ -250,10 +301,10 @@ static void failuresAndPower() {
     assert(!sinkOn && d.shownSlot == -1 && !d.latchArmed && !d.transferred && releases == before + 1);
     d.setPowerOnGate(true);
     assert(sinkOn);
-    assert(d.validateSwap(&req));
+    assert(d.enqueue(&req));
     d.kickOnce();
     d.cancelTransfers();
-    assert(d.failed == 6 && !d.validated && d.latchArmed && releases == before + 1);
+    assert(d.failed == 6 && !d.head && d.latchArmed && releases == before + 1);
     stopOk = false;
     assert(!d.stopPipe() && d.stopPending && s.wires && d.latchArmed);
     assert(!d.startPipe(d.activeMode) && d.stopPending && s.wires); // cannot replace scratch during recovery
@@ -279,7 +330,7 @@ static void companionChanges() {
     b.anchor = 0xb1000;
     entry = {s->anchor, &a, 8192, 4096, 256, 64, 1};
     OriginalLegacySwapRequest req(s);
-    assert(d.validateSwap(&req));
+    assert(d.enqueue(&req));
     d.kickOnce();
     d.confirm();
     const auto oldIova = directIova;
@@ -290,13 +341,24 @@ static void companionChanges() {
     entry.compDesc = &b;
     unmapOk = false;
     const auto oldSubmits = submits;
-    assert(d.validateSwap(&req));
+    assert(d.enqueue(&req));
     d.kickOnce();
-    assert(d.fence.armed && d.validated == &req && !pending && submits == oldSubmits && a.wires == 1);
+    assert(d.fence.armed && d.head == &req && !pending && submits == oldSubmits && a.wires == 1);
+    // Validation runs ahead of the family queue. Fill all sixteen real
+    // slots and keep validating while the replacement waits on slot zero.
+    static_assert(External::kValidatedCap == 16);
+    OriginalLegacySwapRequest speculative[20];
+    assert(d.validated[0] == &req && d.directRetryFor == &req);
+    for (unsigned i = 0; i < 20; ++i) {
+        assert(d.validateSwap(&speculative[i]) == (i < 15));
+        assert(d.isValidated(&req) && d.head == &req && d.fence.armed && d.directRetries == 1);
+    }
+    assert(d.validateSwap(&req) && gExtStats[7] == 5);
     unmapOk = true;
     changeDuringSubmit = true;
-    d.kickOnce(); // same descriptor, layout changed after mapping
-    assert(!pending && submits == oldSubmits && d.validated == &req);
+    d.fence.armed = false;
+    d.fenceTimerFired(&d, &d.fence); // same descriptor, layout changed after mapping
+    assert(!pending && submits == oldSubmits && d.head == &req && d.fence.armed && d.directRetries == 2);
     changeAtFlip = true;
     d.kickOnce(); // replacement while waiting for the DP lock
     assert(!pending && d.fence.armed && !b.wires && !b.retains && a.wires == 1);
@@ -309,6 +371,9 @@ static void companionChanges() {
     assert(linear >= 0 && linear != oldSlot && linear != d.pendingSlot);
     assert(!d.directSlots[linear].ubwc.active && a.wires && b.wires && s->wires == 3);
     d.confirm();
+    assert(!d.head && !d.directRetryFor && !d.isValidated(&req) && d.finished == 2);
+    assert(d.validateSwap(&speculative[19])); // the retired slot can now be reused
+    d.clearValidated();
     d.releaseDirectSlots();
     assert(!a.wires && !b.wires && !s->wires);
 }
@@ -325,9 +390,9 @@ static void companionFailures() {
     const auto before = releases, beforeMaps = maps, beforeSubmits = submits;
     auto invalid = [&] {
         const auto failures = d.failed;
-        assert(d.validateSwap(&req));
+        assert(d.enqueue(&req));
         d.kickOnce();
-        assert(d.failed == failures + 1 && !d.finished && !d.validated && !d.latchArmed && !d.fence.armed);
+        assert(d.failed == failures + 1 && !d.finished && !d.head && !d.latchArmed && !d.fence.armed);
         assert(!s.wires && !s.retains && !c.wires && !c.retains && !native_adreno_is_dpu_scanout_surface(s.anchor));
         assert(maps == beforeMaps && submits == beforeSubmits && !pending && releases == before && !d.timestamp());
     };
@@ -345,6 +410,16 @@ static void companionFailures() {
 
     // Each request gets three timer retries. A request address can be reused.
     entry = {s.anchor, &c, 8192, 4096, 256, 64, 1};
+    const auto failed = d.failed;
+    changeDuringSubmit = true;
+    assert(d.enqueue(&req));
+    d.kickOnce();
+    assert(d.directRetryFor == &req && d.fence.armed);
+    d.removeValidated(&req); // unexpected invalidation while the family still owns the head
+    d.fence.armed = false;
+    d.fenceTimerFired(&d, &d.fence);
+    assert(d.failed == failed + 1 && !d.head && !d.directRetryFor && !d.fence.armed);
+    assert(!d.finished && releases == before && !pending);
     for (bool churn : {true, false}) {
         OSObject other[3];
         if (!churn) {
@@ -355,26 +430,81 @@ static void companionFailures() {
             unmapOk = false;
         }
         const auto failures = d.failed;
-        assert(d.validateSwap(&req));
+        assert(d.enqueue(&req));
         for (unsigned attempt = 0; attempt < 4; ++attempt) {
             changeDuringSubmit = churn;
             d.kickOnce();
             assert(d.fence.armed == (attempt < 3) && !pending && !d.latchArmed && !s.wires && !c.wires);
             assert(!s.retains && !c.retains && releases == before && submits == beforeSubmits);
         }
-        assert(d.failed == failures + 1 && !d.validated && !d.directRetryFor && !d.finished);
+        assert(d.failed == failures + 1 && !d.head && !d.directRetryFor && !d.finished);
         if (!churn) for (auto &o : other) assert(o.wires && native_adreno_is_dpu_scanout_surface(o.anchor));
         unmapOk = true;
         d.releaseDirectSlots();
         for (auto &o : other) assert(!o.wires && !o.retains);
     }
-    assert(d.validateSwap(&req));
+    assert(d.enqueue(&req));
     d.kickOnce();
     d.confirm();
     assert(d.finished == 1 && releases == before + 1);
     d.releaseDirectSlots();
     assert(!s.wires && !s.retains && !c.wires && !c.retains);
     entry = {};
+}
+
+static void initialPlug() {
+    External d;
+    d.connected = active = false;
+    d.activeMode.h_active = d.activeMode.v_active = 2;
+    d.activeMode.refresh_hz = 60;
+    const auto count = starts, refresh = refreshUpdates, plugs = connects;
+    uint32_t stats[4];
+    memcpy(stats, gExtStats + 1, sizeof(stats));
+    auto plug = [&] { d.dpHotplugCallback(true, &d, ++generation); };
+    auto checkMode = [&](uint32_t index, uint32_t hz) {
+        uint32_t mode[11]{};
+        uint64_t words[4]{};
+        assert(d.getDigitalModeBlock(nullptr, 65, 0, nullptr, 0,
+                                     reinterpret_cast<uint8_t *>(mode), sizeof(mode)) == kIOReturnSuccess);
+        assert(mode[2] == kExtTimingBase + index && d.activeModeIdx == index && d.activeTimingID == mode[2]);
+        assert(d.getRefreshAttributes(words, true) && words[0] == (1ull << 32) / hz && words[2] == words[0]);
+    };
+    d.gate.contended = true;
+    plug(); // invalidation while attempting the gate
+    clockOk = false;
+    plug();
+    clockOk = true;
+    edidOk = false;
+    plug();
+    edidOk = true;
+    invalidateAtEdid = true;
+    plug(); // invalidation between EDID setup and start
+    invalidateAtEdid = false;
+    assert(starts == count && connects == plugs && !d.connected);
+
+    startOk = false;
+    plug();
+    startOk = true;
+    assert(starts == count + 1 && lastStart.h_active == 1280 && !active && !d.connected);
+    invalidateAtStart = true;
+    plug(); // the pipe came up but the delivery was withdrawn before publication
+    invalidateAtStart = false;
+    assert(!active && !d.connected && !native_external_display_active && connects == plugs);
+    assert(!d.dimensions && !d.properties && !d.announcements && refreshUpdates == refresh);
+    assert(!memcmp(stats, gExtStats + 1, sizeof(stats)));
+    assert(d.activeWidth == 2 && d.activeHeight == 2 && d.activeMode.h_active == 2 && d.vsyncInterval == 16);
+    checkMode(0, 60);
+
+    invalidateAtPower = true;
+    plug();
+    invalidateAtPower = false;
+    assert(!active && !d.connected && !native_external_display_active && connects == plugs);
+    plug();
+    assert(active && d.connected && native_external_display_active && connects == plugs + 1);
+    assert(d.activeWidth == 1280 && d.activeHeight == 720 && d.vsyncInterval == 20000000);
+    checkMode(1, 50);
+    d.dpHotplugCallback(false, &d, ++generation);
+    assert(!active && !d.connected && !native_external_display_active && disconnects == 1);
 }
 
 static void modeFailure() {
@@ -443,7 +573,7 @@ int main() {
     OSObject s[5];
     for (unsigned i = 0; i < 5; ++i) s[i].anchor = 4096u * (i + 1u);
     OriginalLegacySwapRequest first(s), next(s + 2), blank(nullptr);
-    assert(d.validateSwap(&first)); // generic stride is too short
+    assert(d.enqueue(&first)); // generic stride is too short
     d.kickOnce();
     assert(directStride == 16 && d.latchArmed);
     d.confirm();
@@ -451,7 +581,7 @@ int main() {
     d.kicks = 0;
     const int shown = d.shownSlot;
     auto *canceled = new OriginalLegacySwapRequest(s + 1);
-    assert(d.validateSwap(canceled));
+    assert(d.enqueue(canceled));
     d.kickOnce();
     const int armed = d.pendingSlot;
     assert(armed >= 0 && shown >= 0 && armed != shown && pending);
@@ -459,7 +589,7 @@ int main() {
     delete canceled;
     d.clear_up_swap_queue_gated();
     assert(d.cleanups == 2 && !d.latchRequest && d.latch.armed && d.latchArmed);
-    assert(d.validateSwap(&next));
+    assert(d.enqueue(&next));
     d.kickOnce();
     assert(!s[2].wires && d.pendingSlot == armed);
     // Force eviction pressure independently of the queue.
@@ -483,9 +613,9 @@ int main() {
 
     generic = 8;
     pitch = 4;
-    assert(!d.validateSwap(&next)); // reject a short plane even with a valid generic stride
+    assert(!d.enqueue(&next)); // reject a short plane even with a valid generic stride
     pitch = 16;
-    assert(d.validateSwap(&next));
+    assert(d.enqueue(&next));
     pitch = UINT32_MAX; // stale validation must not authorize this new pitch
     d.kickOnce();
     assert(!pending && !d.latchArmed && d.failed == 1 && d.finished == 2);
@@ -496,22 +626,22 @@ int main() {
     assert(extSurfaceStride(s) == 8);
     planes = 1;
     d.pageList = nullptr; // force scratch copy with padding between rows
-    assert(d.validateSwap(&next));
+    assert(d.enqueue(&next));
     d.kickOnce();
     assert(d.scratch.data[2] == 3 && d.scratch.data[3] == 4);
     assert(d.shownSlot == shown && d.latchArmed);
     d.confirm();
     assert(d.shownSlot == -1);
     d.pageList = d.pages;
-    assert(d.validateSwap(&next));
+    assert(d.enqueue(&next));
     d.kickOnce();
     d.confirm();
     flipOk = false;
-    assert(d.validateSwap(&blank));
+    assert(d.enqueue(&blank));
     d.kickOnce();
     assert(!d.latchArmed && d.shownSlot == shown && d.failed == 2);
     flipOk = true;
-    assert(d.validateSwap(&blank));
+    assert(d.enqueue(&blank));
     d.kickOnce();
     assert(d.latchArmed && d.shownSlot == shown);
     d.clear_up_swap_queue_gated();
@@ -524,6 +654,7 @@ int main() {
     failuresAndPower();
     companionChanges();
     companionFailures();
+    initialPlug();
     modeFailure();
     restartAndRecovery();
 }

@@ -441,6 +441,16 @@ next_action = ["Record frame timing, pixel format and presentation evidence for 
 [[area.evidence]]
 kind = "source"
 reference = "package/ShengDp.cpp"
+result = "On macOS 27.3 (26C5035r), the driver tracks LINK and INTF branch writes through partial enables. PHY shutdown and PLL reset wait for PIXEL0, LINK and INTF to stop and for both clock roots to return to the oscillator. Cleanup polling uses no activation attempts. A failed plug, including an early frontend failure, allows up to three rediscoveries. HPD and orientation changes withdraw pending delivery. A successful mode retry clears only the failed restart."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengExternalDisplay.cpp"
+result = "The display checks the plug generation before scanout and connection notification. Initial and connected mode changes publish active dimensions, timing and refresh after startup. A full validation cache rejects new speculative requests. A queued swap that loses validation retires unshown. Device checks for clock stalls, cable changes and swap recovery remain pending."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengDp.cpp"
 result = "PIXEL0 shutdown waits for the branch to stop and the root clock to switch back to the oscillator. A timeout blocks PHY shutdown and PLL reset. The worker withdraws hotplug replay before disconnect and ignores redundant TPG-off requests. Failed initial stream programming invalidates the connection and allows up to three rediscovery attempts."
 
 [[area.evidence]]
@@ -2355,6 +2365,16 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/tests/sheng_dp_pipe_host.cpp"
+result = "The register model checks partial LINK and INTF enable, stalled branch shutdown and LINK root updates. Worker tests cover stale plug generations, bounded activation with delayed detach and PIXEL0 rollback, mode retry before the next poll and control delivery across Alt Mode notifications."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/tests/sheng_external_display_host.cpp"
+result = "The frontend tests exercise standby, EDID and initial start failures through the display gate and check the public timing and refresh queries. Twenty speculative validations compete with a queued UBWC retry in the production 16-entry cache. A separate timer test withdraws validation before wakeup."
 
 [[area.evidence]]
 kind = "source"

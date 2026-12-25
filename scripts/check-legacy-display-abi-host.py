@@ -139,10 +139,15 @@ def check_external_flips(out, mac, gop):
         section(backend, 'void native_dpu_set_scanout_slot(', 'bool native_adreno_note_ubwc_surface('))
     (out / 'external-swaps.inc').write_text(
         section(EXTERNAL, '    struct DirectSlot {', '    bool logicalPM;') +
+        section(EXTERNAL, '    static constexpr unsigned kValidatedCap', '    const OriginalLegacySwapRequest *fenceFor;') +
+        section(EXTERNAL, '    bool isValidated(', '    bool vsyncWanted(') +
         section(EXTERNAL, '    static void retireDirectSlot(', '    bool publishEdidProperties(') +
-        section(EXTERNAL, '    void armLatch(', '    static bool dispClockReady(') +
+        section(EXTERNAL, '    static void fenceTimerFired(', '    static bool dispClockReady(') +
         section(EXTERNAL, '    static void recoverScanout()', '    void free() override') +
-        section(EXTERNAL, '    void kickOnce()', '    static void dpHotplugCallback(') +
+        section(EXTERNAL, '    void kickOnce()', '    void announcePowered(') +
+        section(EXTERNAL, '    void handleHotplugOnGate(', '    void publishBaselineLimits(') +
+        section(EXTERNAL, '    bool getRefreshAttributes(', '    IOReturn setPowerState(') +
+        section(EXTERNAL, '    IOReturn getDigitalModeBlock(', '#endif') +
         section(EXTERNAL, '    IOReturn setDigitalOutMode(', '    void kickSwapQueue()') +
         section(EXTERNAL, '#if defined(NATIVE_LEGACY_MACOS)', '    IOReturn doSwapInfoNotify('))
     exe = out / 'external-flips'
@@ -151,7 +156,7 @@ def check_external_flips(out, mac, gop):
                     '-fsanitize=address,undefined', '-I', out, '-I', gop,
                     ROOT / 'package/tests/sheng_external_display_host.cpp', '-o', exe], check=True)
     subprocess.run([exe], check=True)
-    print('PASS: CTL_1 cancellation, PM blank, failed reports, UBWC limits and retries, deferred stop, mode restart and plane-zero stride (ASan/UBSan)')
+    print('PASS: CTL_1 cancellation, PM blank, failed reports, UBWC retries and cache pressure, deferred stop, hotplug, mode restart and plane-zero stride (ASan/UBSan)')
 
 
 def check_display_objects(out, mac, gop):

@@ -347,16 +347,17 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         }
         return false;
     }
-    void addValidated(const OriginalLegacySwapRequest *request) {
-        if (!request || isValidated(request)) return;
+    bool addValidated(const OriginalLegacySwapRequest *request) {
+        if (!request) return false;
+        if (isValidated(request)) return true;
         for (unsigned i = 0; i < kValidatedCap; ++i) {
             const OriginalLegacySwapRequest *expected = nullptr;
             if (__atomic_compare_exchange_n(&validated[i], &expected, request, false,
-                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-                return;
-            }
+                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED) || expected == request) return true;
         }
-        __atomic_store_n(&validated[0], request, __ATOMIC_RELEASE);
+        // Validation can run ahead of the family queue. Every occupied
+        // slot may still be needed by a queued swap or its retry timer.
+        return false;
     }
     void removeValidated(const OriginalLegacySwapRequest *request) {
         if (!request) return;
@@ -621,7 +622,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         return pick;
     }
 
-    bool publishEdidProperties() {
+    unsigned selectPlugMode() {
         ShengDpTiming raw[kExtMaxModes];
         const unsigned rawCount = sheng_dp_get_modes(raw, kExtMaxModes);
         const uint32_t maxPclk = sheng_dp_max_pclk_khz();
@@ -647,22 +648,20 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             }
         }
 
-        activeModeIdx = 0;
+        unsigned selected = 0;
         for (unsigned i = 0; i < modeCount; ++i) {
-            if (modes[i].preferred) { activeModeIdx = i; break; }
+            if (modes[i].preferred) { selected = i; break; }
         }
         ShengDpTiming resume = {};
         if (sheng_dp_get_resume_mode(&resume)) {
             const int at = sheng_dp_find_mode(modes, modeCount, &resume);
-            if (at >= 0) activeModeIdx = static_cast<unsigned>(at);
+            if (at >= 0) selected = static_cast<unsigned>(at);
         }
-        activeMode     = modes[activeModeIdx];
-        activeTimingID = static_cast<uint32_t>(kExtTimingBase + activeModeIdx);
-        activeWidth    = activeMode.h_active;
-        activeHeight   = activeMode.v_active;
-        vsyncHz        = activeMode.refresh_hz ? activeMode.refresh_hz : 60u;
-        nanoseconds_to_absolutetime(1000000000ull / vsyncHz, &vsyncInterval);
+        return selected;
+    }
 
+    bool publishEdidProperties(unsigned selected) {
+        const auto &preferred = modes[selected];
         char mfg[4] = {};
         char name[16] = {};
         uint16_t prodId = 0;
@@ -731,7 +730,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 OSObject *te = native_legacy_ioav_timing(td, 2, 4);
                 if (!te) { timingsOk = false; break; }
                 const uint64_t tid = kExtTimingBase + i;
-                const uint32_t score = (i == activeModeIdx) ? 200000u : (100000u - i);
+                const uint32_t score = (i == selected) ? 200000u : (100000u - i);
                 setElemId(te, tid, score);
                 native_legacy_ioav_timing_colors(te, timingColors);
                 if (!timings->setObject(te)) { te->release(); timingsOk = false; break; }
@@ -756,9 +755,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 !attributes->setObject("DefaultWhitePoint", white) ||
                 !attributes->setObject("SupportsStandby", kOSBooleanTrue) ||
                 !putNumber(attributes, "ContinuousFrequencySupport", 3) ||
-                !putNumber(attributes, "NativeFormatHorizontalPixels", activeWidth) ||
-                !putNumber(attributes, "NativeFormatVerticalPixels", activeHeight) ||
-                !putNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(activeWidth) << 16) / activeHeight)) break;
+                !putNumber(attributes, "NativeFormatHorizontalPixels", preferred.h_active) ||
+                !putNumber(attributes, "NativeFormatVerticalPixels", preferred.v_active) ||
+                !putNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(preferred.h_active) << 16) / preferred.v_active)) break;
 
             if (wCm && hCm) {
                 putNumber(attributes, "MaxHorizontalImageSize", wCm);
@@ -951,6 +950,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     // Only a confirmed latch may authorize family presentation reports.
     bool retireSwap(const OriginalLegacySwapRequest *request, bool shown) {
         if (!activateOnlyPendingSwap(request)) return false;
+        fenceFor = nullptr;
         directRetryFor = nullptr;
         removeValidated(request);
         reportRequest = shown ? request : nullptr;
@@ -1011,11 +1011,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         return true;
     }
 
-    bool startPipe(const ShengDpTiming &mode) {
+    bool startPipe(const ShengDpTiming &mode, uint64_t generation = 0) {
         if (stopPending || latchArmed) return false;
         const bool scratchReady = ensureScratch(mode.h_active, mode.v_active);
-        if (sheng_dp_dpu_start(&mode, scratchReady ? scratchIova : 0u,
-                                scratchReady ? scratchStride : mode.h_active * 4u, true)) return true;
+        if (sheng_dp_dpu_start_checked(&mode, scratchReady ? scratchIova : 0u,
+                                       scratchReady ? scratchStride : mode.h_active * 4u, true,
+                                       generation ? this : nullptr, generation)) return true;
         // SEND_VIDEO may have failed after enabling INTF_0.
         stopPending = sheng_dp_dpu_is_active();
         if (stopPending && latchTimer) latchTimer->setTimeoutMS(100);
@@ -1097,10 +1098,16 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     void kickOnce() {
         if (!logicalPM || !connected || transferred || latchArmed || pmOff || stopPending) return;
         const OriginalLegacySwapRequest *request = pendingSwapRequest();
-        if (!request || !isValidated(request)) return;
+        if (!request) return;
         // A queue kick can beat the timer. Leave no outstanding retry when
         // this attempt succeeds or exhausts its budget.
         if (directRetryFor && fenceTimer) fenceTimer->cancelTimeout();
+        if (!isValidated(request)) {
+            // A lost validation on timer wake must retire unshown. The
+            // family checks that we still own the queue head.
+            failTransfer(request);
+            return;
+        }
         if (!latchTimer || !dispClockReady() || !sheng_dp_dpu_is_active()) {
             failTransfer(request);
             return;
@@ -1244,8 +1251,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             const auto rc = self->hotplugGate->attemptAction(
                 [](OSObject *owner, void *a0, void *a1, void *, void *) -> IOReturn {
                     auto *display = static_cast<ShengExternalDisplay *>(owner);
-                    if (sheng_dp_hotplug_current(display, *static_cast<uint64_t *>(a1)))
-                        display->handleHotplugOnGate(a0 != nullptr);
+                    const uint64_t token = *static_cast<uint64_t *>(a1);
+                    if (sheng_dp_hotplug_current(display, token))
+                        display->handleHotplugOnGate(a0 != nullptr, token);
                     return kIOReturnSuccess;
                 }, plug ? self : nullptr, &generation);
             if (rc != kIOReturnCannotLock) break;
@@ -1259,7 +1267,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         applyStateRequest(&req, false);
     }
 
-    void handleHotplugOnGate(bool plug) {
+    void handleHotplugOnGate(bool plug, uint64_t generation) {
         __atomic_fetch_add(&gExtStats[11], 1u, __ATOMIC_RELAXED);
         if (plug) {
             if (connected || (stopPending && !stopPipe())) return;
@@ -1267,32 +1275,34 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 IOLog("sheng ext: skip plug while display clocks sleeping\n");
                 return;
             }
-            if (!publishEdidProperties()) {
+            const unsigned selected = selectPlugMode();
+            if (!publishEdidProperties(selected)) {
                 IOLog("sheng ext: EDID properties failed\n");
                 return;
             }
-            installBootDimensions(activeWidth, activeHeight);
-            setProperty("DisplayWidth", activeWidth, 32);
-            setProperty("DisplayHeight", activeHeight, 32);
-            setProperty("DPTimingModeId", activeTimingID, 32);
-            native_legacy_set_refresh_properties(this);
-
-            if (!startPipe(activeMode)) {
-                IOLog("sheng ext: DPU start failed %ux%u@%u\n", activeWidth, activeHeight, vsyncHz);
+            const auto &mode = modes[selected];
+            if (!sheng_dp_hotplug_current(this, generation)) return;
+            if (!startPipe(mode, generation)) {
+                IOLog("sheng ext: DPU start failed %ux%u@%u\n", mode.h_active, mode.v_active, mode.refresh_hz);
+                return;
+            }
+            if (!sheng_dp_hotplug_current(this, generation)) {
+                (void)stopPipe();
+                return;
+            }
+            publishActiveMode(selected);
+            announcePowered(true);
+            if (!sheng_dp_hotplug_current(this, generation)) {
+                announcePowered(false);
+                (void)stopPipe();
                 return;
             }
             connected = true;
             __atomic_store_n(&native_external_display_active, 1u, __ATOMIC_RELEASE);
             gExtStats[0] = 1;
-            gExtStats[1] = activeWidth;
-            gExtStats[2] = activeHeight;
-            gExtStats[3] = vsyncHz;
-            gExtStats[4] = activeTimingID;
-
+            native_legacy_hotplug_notify(this, 1);
             IOLog("sheng ext: plug %ux%u@%u modes=%u tid=%u\n",
                   activeWidth, activeHeight, vsyncHz, modeCount, activeTimingID);
-            announcePowered(true);
-            native_legacy_hotplug_notify(this, 1);
             armFallbackVsync();
         } else {
             connected = false;
@@ -1536,9 +1546,20 @@ public:
             cancelTransfers();
             if (!stopPipe() || !startPipe(m)) return kIOReturnNotReady;
         }
+        publishActiveMode(idx);
+        if (restart) {
+            announcePowered(true);
+            armFallbackVsync();
+            IOLog("sheng ext: mode %ux%u@%u tid=%u\n", activeWidth, activeHeight, vsyncHz, activeTimingID);
+        }
+        return kIOReturnSuccess;
+    }
+
+    void publishActiveMode(unsigned idx) {
+        const ShengDpTiming &m = modes[idx];
         activeModeIdx  = idx;
         activeMode     = m;
-        activeTimingID = timingID;
+        activeTimingID = static_cast<uint32_t>(kExtTimingBase + idx);
         activeWidth    = m.h_active;
         activeHeight   = m.v_active;
         vsyncHz        = m.refresh_hz ? m.refresh_hz : 60u;
@@ -1554,13 +1575,6 @@ public:
         gExtStats[2] = activeHeight;
         gExtStats[3] = vsyncHz;
         gExtStats[4] = activeTimingID;
-
-        if (restart) {
-            announcePowered(true);
-            armFallbackVsync();
-            IOLog("sheng ext: mode %ux%u@%u tid=%u\n", activeWidth, activeHeight, vsyncHz, activeTimingID);
-        }
-        return kIOReturnSuccess;
     }
 
     bool validateSwap(const OriginalLegacySwapRequest *request) override {
@@ -1633,11 +1647,15 @@ public:
             }
         }
 
+        if (!accepted) {
+            removeValidated(request);
+        } else if (!addValidated(request)) {
+            accepted = false;
+            reason = 5; // validation cache full
+        }
         if (accepted) {
-            addValidated(request);
             __atomic_fetch_add(&gExtStats[5], 1u, __ATOMIC_RELAXED);
         } else {
-            removeValidated(request);
             __atomic_fetch_add(&gExtStats[6], 1u, __ATOMIC_RELAXED);
             gExtStats[7] = reason;
         }
