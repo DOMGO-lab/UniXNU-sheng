@@ -83,6 +83,7 @@ struct ShengDpState {
     bool quiescePending; // Poll shutdown even when no activation is scheduled.
     bool modeRestartFailed;
     bool reprobeReq;
+    bool reprobeRetry; // Automatic forced-probe retry bound to attachGen.
     bool diagProbeReq;
     bool teardownReq;
     bool tpgOnReq;
@@ -145,6 +146,7 @@ struct ShengDpState {
     static constexpr unsigned kMaxStartRetries = 3;
     unsigned startRetries;
     uint64_t hotplugGeneration;
+    uint64_t attachGen;
     unsigned hotplugInFlight;
 
     ShengDpAltmodeEvent alt;
@@ -1635,7 +1637,7 @@ int dpSettleIrqLocked(ShengDpState *st) {
             st->irqWaitedMs = 0u;   // the wake, or the next plug, starts over
             return SHENG_DP_IRQ_WAIT;
         }
-        if (st->dirty || st->reprobeReq || st->teardownReq) {
+        if (st->dirty || st->reprobeReq || st->reprobeRetry || st->teardownReq) {
             st->irqWaitedMs = waited;
             return SHENG_DP_IRQ_WAIT;
         }
@@ -1778,7 +1780,9 @@ void dpWorker(void *param, wait_result_t) {
         }
         if (st->pixelClkOffPending && !st->modeRestartFailed) (void)dispccDisablePixelClk(st);
         const bool dirty = st->dirty || st->modeRestartFailed;
-        const bool reprobe = st->reprobeReq;
+        const bool reprobeExplicit = st->reprobeReq;
+        const bool reprobe = reprobeExplicit || st->reprobeRetry;
+        const auto attachGen = st->attachGen;
         const bool diagReq = st->diagProbeReq;
         const bool tearReq = st->teardownReq;
         const bool tpgOn = st->tpgOnReq;
@@ -1786,7 +1790,7 @@ void dpWorker(void *param, wait_result_t) {
         const bool tpgOff = st->tpgOffReq && (st->tpgOffAccepted || st->snap.tpg_enabled);
         const bool toggleMap = st->toggleLaneMapReq;
         const bool cycleMode = st->cycleModeReq;
-        st->dirty = st->reprobeReq = st->diagProbeReq = st->teardownReq = false;
+        st->dirty = st->reprobeReq = st->reprobeRetry = st->diagProbeReq = st->teardownReq = false;
         st->tpgOnReq = st->tpgOffReq = st->toggleLaneMapReq = st->cycleModeReq = false;
         st->tpgOffAccepted = false;
         const ShengDpAltmodeEvent ev = st->alt;
@@ -1837,7 +1841,9 @@ void dpWorker(void *param, wait_result_t) {
             };
             const auto requeue = [&] {
                 st->dirty |= dirty;
-                st->reprobeReq |= reprobe;
+                st->reprobeReq |= reprobeExplicit;
+                // Drop an automatic forced-probe retry if the attachment changed.
+                if (reprobe && !reprobeExplicit && attachGen == st->attachGen) st->reprobeRetry = true;
                 st->toggleLaneMapReq |= toggleMap;
                 st->cycleModeReq |= cycleMode;
                 requeueTpg();
@@ -1924,9 +1930,9 @@ void dpWorker(void *param, wait_result_t) {
                         if (!ev.hpd_state || !sinkReady) wantHotplugOff = true;
                     }
                     if (retry && ev.hpd_state && retryStreamLocked(st)) {
-                        // Preserve the forced probe without renewing its budget.
+                        // Preserve automatic forced-probe intent only for this attachment.
                         // Lane and mode changes have already been applied.
-                        st->reprobeReq |= reprobe;
+                        if (reprobe && attachGen == st->attachGen) st->reprobeRetry = true;
                         requeueTpg();
                     }
                 }
@@ -2051,6 +2057,8 @@ uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t 
             // A plug may be waiting for the display gate. Withdraw it now,
             // but keep a running display's disconnect (including a mode cut).
             if (st->plugPending || st->hotplugReported) ++st->hotplugGeneration;
+            ++st->attachGen;
+            st->reprobeRetry = false;
             st->plugPending = st->linkReady = st->modeRestartFailed = st->serviceReplacePending = false;
             st->snap.trained = st->snap.active_mode_valid = 0u;
             st->startRetries = 0;

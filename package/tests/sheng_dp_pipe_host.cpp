@@ -703,7 +703,67 @@ static void forcedProbeRetry() {
         }
         CHECK(st.snap.edid.valid && st.snap.dpcd.downstream_present && !st.snap.sink_count);
         CHECK(st.dpuActive && timing && st.hotplugReported && st.linkReady);
-        CHECK(!st.dirty && !st.reprobeReq && !st.startRetries);
+        CHECK(!st.dirty && !st.reprobeReq && !st.reprobeRetry && !st.startRetries);
+        sheng_dp_set_hotplug_cb(nullptr, &st);
+        CHECK(dpQuiesceLinkLocked(&st, true));
+    }
+}
+
+static void forcedProbeWithdrawnByHpd() {
+    enum Fault { Aux, Fallback };
+    for (Fault fault : {Aux, Fallback}) {
+        IOLock lock{};
+        ShengDpState st{};
+        setupSink(st, lock);
+        dockSink.dpcd.downstream_present = 1;
+        dockSink.sink_count = 0;
+        sheng_dp_set_hotplug_cb(startExternal, &st);
+        const auto beforeTrains = trains.size();
+        CHECK(!sheng_dp_control(1, 1));
+        auxRcg.stallReparent = fault == Aux;
+        trainingWorks = fault != Fallback;
+        stallAfterTraining = fault == Fallback;
+        workerPass();
+        CHECK(st.quiescePending && st.dirty && st.reprobeRetry && !st.reprobeReq && !st.dpuActive);
+        // Harmless duplicate notification keeps automatic forced-probe intent.
+        postAlt(true);
+        CHECK(st.reprobeRetry);
+        // HPD withdrawal invalidates automatic forced-probe intent.
+        postAlt(false);
+        CHECK(!st.reprobeRetry);
+        auxRcg.stallReparent = stallAfterTraining = linkBranch.stallOff = false;
+        trainingWorks = true;
+        for (unsigned i = 0; i < 4; ++i) workerPass();
+        CHECK(!st.dpuActive && !st.hotplugReported && !st.linkReady && !st.reprobeRetry);
+        CHECK(trains.size() == beforeTrains + (fault == Fallback ? 1u : 0u));
+        sheng_dp_set_hotplug_cb(nullptr, &st);
+        CHECK(dpQuiesceLinkLocked(&st, true));
+    }
+    // Stale-snapshot requeue: HPD-low during the snapshot drops reprobeRetry,
+    // harmless duplicate keeps it, and explicit ctrl=1 stays queued.
+    {
+        IOLock lock{};
+        ShengDpState st{};
+        setupSink(st, lock);
+        dockSink.dpcd.downstream_present = 1;
+        dockSink.sink_count = 0;
+        st.reprobeRetry = true;
+        duringWorker = [&] { postAlt(true); };
+        workerPass();
+        duringWorker = nullptr;
+        CHECK(st.reprobeRetry && !st.reprobeReq);
+        duringWorker = [&] { postAlt(false); };
+        workerPass();
+        duringWorker = nullptr;
+        CHECK(!st.reprobeRetry && !st.dpuActive && !st.hotplugReported);
+        workerPass();
+        CHECK(!st.dpuActive && !st.hotplugReported && !st.reprobeRetry);
+        // Fresh explicit ctrl=1 remains honored via reprobeReq.
+        sheng_dp_set_hotplug_cb(startExternal, &st);
+        CHECK(!sheng_dp_control(1, 1));
+        CHECK(st.reprobeReq && !st.reprobeRetry);
+        workerPass();
+        CHECK(st.dpuActive && st.hotplugReported && st.linkReady && !st.reprobeReq);
         sheng_dp_set_hotplug_cb(nullptr, &st);
         CHECK(dpQuiesceLinkLocked(&st, true));
     }
@@ -793,7 +853,8 @@ static void stalledTrainingBudget(bool forced) {
         workerPass();
         CHECK(st.linkBranchOwned && st.quiescePending && trains.size() == before + i + 1);
         CHECK(st.dirty == (i < ShengDpState::kMaxStartRetries));
-        CHECK(st.reprobeReq == (forced && st.dirty));
+        CHECK(!st.reprobeReq);
+        CHECK(st.reprobeRetry == (forced && st.dirty));
     }
     stallAfterTraining = linkBranch.stallOff = false;
     trainingWorks = true;
@@ -1188,6 +1249,7 @@ int main() {
     delayedAuxUpdate();
     delayedTrainingFallback();
     forcedProbeRetry();
+    forcedProbeWithdrawnByHpd();
     tpgRetryBudget();
     tpgOffAcrossDiscovery();
     stalledTrainingBudget(false);
