@@ -1287,13 +1287,16 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         auto *self = static_cast<ShengExternalDisplay *>(ctx);
         // A stop may race gate acquisition. Never block unconditionally
         // behind a gate owner that is draining this registration.
-        while (sheng_dp_hotplug_current(ctx, generation)) {
+        // Disconnect must still run if a newer cable event bumped generation
+        // while the gate was briefly contended; only unregistration cancels it.
+        while (plug ? sheng_dp_hotplug_current(ctx, generation) : sheng_dp_hotplug_owner(ctx)) {
             const auto rc = self->hotplugGate->attemptAction(
                 [](OSObject *owner, void *a0, void *a1, void *, void *) -> IOReturn {
                     auto *display = static_cast<ShengExternalDisplay *>(owner);
                     const uint64_t token = *static_cast<uint64_t *>(a1);
-                    if (sheng_dp_hotplug_current(display, token))
-                        display->handleHotplugOnGate(a0 != nullptr, token);
+                    const bool isPlug = (a0 != nullptr);
+                    if (isPlug ? sheng_dp_hotplug_current(display, token) : sheng_dp_hotplug_owner(display))
+                        display->handleHotplugOnGate(isPlug, token);
                     return kIOReturnSuccess;
                 }, plug ? self : nullptr, &generation);
             if (rc != kIOReturnCannotLock) break;

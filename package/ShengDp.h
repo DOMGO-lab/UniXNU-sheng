@@ -42,6 +42,7 @@ void sheng_dp_get_identity(char mfg_out[4], uint16_t *prod_out, uint8_t *w_cm_ou
                            uint8_t *h_cm_out, char name_out[16]);
 // Unregister outside the display gate. Return only after captured deliveries finish.
 bool sheng_dp_hotplug_current(void *ctx, uint64_t generation);
+bool sheng_dp_hotplug_owner(void *ctx);
 void sheng_dp_set_hotplug_cb(ShengDpHotplugCb cb, void *ctx);
 uint32_t sheng_dp_max_pclk_khz(void);
 

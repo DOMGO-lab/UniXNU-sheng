@@ -109,7 +109,9 @@ struct OSData {
     }
     void release() { ++rawReleases; }
 };
-bool sheng_dp_hotplug_current(void *, uint64_t token) { return token == generation; }
+static bool hotplugOwned = true;
+bool sheng_dp_hotplug_current(void *, uint64_t token) { return hotplugOwned && token == generation; }
+bool sheng_dp_hotplug_owner(void *) { return hotplugOwned; }
 void native_legacy_hotplug_notify(void *, uint64_t state) {
     assert(state == native_external_display_active);
     if (state) ++connects;

@@ -1120,9 +1120,10 @@ bool dpDpuStopLocked(ShengDpState *st) {
         wr32(m, SHENG_DPU_CTL1 + 0x134u, 0u);            // CTL_INTF_MASTER
         wr32(m, SHENG_DPU_CTL1 + 0x100u, 1u << 2);       // CTL_MERGE_3D_FLUSH (MERGE_3D_2)
         wr32(m, SHENG_DPU_CTL1 + 0x110u, 1u);            // CTL_INTF_FLUSH (INTF_0)
+        wr32(m, SHENG_DPU_CTL1 + 0x128u, 1u);            // CTL_PERIPH_FLUSH (INTF_0 -> DP0)
         wr32(m, SHENG_DPU_CTL1 + 0x018u,
              SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_DMA5 | SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_LM5 |
-             SHENG_DPU_FLUSH_MERGE3D | SHENG_DPU_FLUSH_INTF | SHENG_DPU_FLUSH_CTL);
+             SHENG_DPU_FLUSH_MERGE3D | SHENG_DPU_FLUSH_PERIPH | SHENG_DPU_FLUSH_INTF | SHENG_DPU_FLUSH_CTL);
     }
     bool idle = false;
     for (unsigned ms = 0; ms < 80u; ++ms) {
@@ -2089,11 +2090,25 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     ShengDpStatusSnapshot snap;
     memset(&snap, 0, sizeof(snap));
+    bool haveRegs = false;
+    uint32_t dbgCtlFlush = 0u, dbgCtlFetch = 0u, dbgCtlIntf = 0u, dbgIntfEn = 0u, dbgIntfCfg = 0u;
+    uint32_t dbgQuiesce = 0u, dbgStopping = 0u, dbgHpRep = 0u, dbgLinkReady = 0u, dbgRetries = 0u;
     if (st && st->lock) {
         IOLockLock(st->lock);
         snap = st->snap;
-        if (st->dpuActive && st->mdss.va) {
+        dbgQuiesce = st->quiescePending ? 1u : 0u;
+        dbgStopping = st->dpuStopping ? 1u : 0u;
+        dbgHpRep = st->hotplugReported ? 1u : 0u;
+        dbgLinkReady = st->linkReady ? 1u : 0u;
+        dbgRetries = st->startRetries;
+        if (st->dpuActive && st->mdss.va && !st->systemSleeping && st->pixelClkOn) {
             snap.dpu_frames = rd32(st->mdss.va, SHENG_DPU_INTF0 + 0x0acu);
+            dbgCtlFlush = rd32(st->mdss.va, SHENG_DPU_CTL1 + 0x018u);
+            dbgCtlFetch = rd32(st->mdss.va, SHENG_DPU_CTL1 + 0x0fcu);
+            dbgCtlIntf = rd32(st->mdss.va, SHENG_DPU_CTL1 + 0x0f4u);
+            dbgIntfEn = rd32(st->mdss.va, SHENG_DPU_INTF0 + SHENG_DISP_INTF_TIMING_EN);
+            dbgIntfCfg = rd32(st->mdss.va, SHENG_DPU_INTF0 + SHENG_DISP_INTF_STATUS);
+            haveRegs = true;
         }
         IOLockUnlock(st->lock);
         if (&sheng_ext_vblank_count) snap.ext_vblanks = sheng_ext_vblank_count();
@@ -2117,6 +2132,17 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
                                    e[0], e[1], e[2], e[3], e[5], e[6], e[7], e[8], e[9], e[10], e[11]);
             if (n > 0) pos = (static_cast<size_t>(n) < capacity - pos) ? pos + static_cast<size_t>(n) : capacity - 1u;
         }
+    }
+    if (st && pos + 1u < capacity) {
+        const int n = haveRegs
+            ? snprintf(out + pos, capacity - pos,
+                       "dbg ctl1=%x/%x/%x i0=%x/%x q=%u/%u/%u/%u/%u\n",
+                       dbgCtlFlush, dbgCtlFetch, dbgCtlIntf, dbgIntfEn, dbgIntfCfg,
+                       dbgQuiesce, dbgStopping, dbgHpRep, dbgLinkReady, dbgRetries)
+            : snprintf(out + pos, capacity - pos,
+                       "dbg q=%u/%u/%u/%u/%u\n",
+                       dbgQuiesce, dbgStopping, dbgHpRep, dbgLinkReady, dbgRetries);
+        if (n > 0) pos = (static_cast<size_t>(n) < capacity - pos) ? pos + static_cast<size_t>(n) : capacity - 1u;
     }
     return pos;
 }
@@ -2235,6 +2261,15 @@ bool sheng_dp_hotplug_current(void *ctx, uint64_t generation) {
     const bool current = hotplugCurrentLocked(st, ctx, generation);
     IOLockUnlock(st->lock);
     return current;
+}
+
+bool sheng_dp_hotplug_owner(void *ctx) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return false;
+    IOLockLock(st->lock);
+    const bool owned = st->hotplugCtx == ctx && st->hotplugCb != nullptr;
+    IOLockUnlock(st->lock);
+    return owned;
 }
 
 bool sheng_dp_commit_resume_mode(void *ctx, uint64_t generation) {
