@@ -29,15 +29,22 @@ static std::map<uint32_t, uint32_t> reg;            // what software wrote
 static bool latchStopped;                           // whether a flush lands while the timing engine is off
 static bool timing;
 static uint32_t pending, pendingMerge;
-static struct {uint32_t merge, fetch, lm4, lm5;} live;   // what the hardware uses
+static struct {uint32_t merge, fetch, lm4, lm5, lm5Split, lm5Out;} live;   // what the hardware uses
 static void latch() {
     if ((pending & SHENG_DPU_FLUSH_MERGE3D) && (pendingMerge & (1u << 2))) live.merge = reg[SHENG_DPU_MERGE3D2 + 4];
     if (pending & SHENG_DPU_FLUSH_LM4) live.lm4 = reg[SHENG_DPU_CTL1 + 0x0c8];
-    if (pending & SHENG_DPU_FLUSH_LM5) live.lm5 = reg[SHENG_DPU_CTL1 + 0x0cc];
+    if (pending & SHENG_DPU_FLUSH_LM5) {
+        live.lm5 = reg[SHENG_DPU_CTL1 + 0x0cc];
+        live.lm5Split = reg[SHENG_DPU_LM5 + 0x000u];
+        live.lm5Out = reg[SHENG_DPU_LM5 + 0x004u];
+    }
     if (pending & SHENG_DPU_FLUSH_CTL) live.fetch = reg[SHENG_DPU_CTL1 + 0x0fc];
     pending = 0;
 }
-static void vsync() {if (timing) latch();}
+static void vsync() {
+    // SM8550 DPU 9.0 only latches CTL_FLUSH from a running INTF_0 while CTL_INTF_ACTIVE and CTL_INTF_MASTER stay set.
+    if (timing && reg[SHENG_DPU_CTL1 + 0x0f4] == 1u && reg[SHENG_DPU_CTL1 + 0x134] == 1u) latch();
+}
 // Merging two halves with only one of them fetched never completes a line: the interface underruns on every frame.
 static bool starved() {return live.merge == 3 && live.fetch != 0x30;}
 
@@ -94,6 +101,17 @@ void sheng_display_standby_release_ext_clock() {
     CHECK(reserved);
     reserved = false;
 }
+static bool ctlResetStuck;
+static unsigned ctlResetDelay;
+static unsigned ctlSwResets, ctlStartWrites;
+static bool cleanupResetSeen, cleanupPeriphSeen, cleanupIntfSeen, cleanupMergeSeen;
+static bool cleanupFlushSeen, cleanupStartAfterFlush;
+static uint32_t cleanupFlushMask;
+static void resetCleanupTrace() {
+    cleanupResetSeen = cleanupPeriphSeen = cleanupIntfSeen = cleanupMergeSeen = false;
+    cleanupFlushSeen = cleanupStartAfterFlush = false;
+    cleanupFlushMask = 0u;
+}
 static uint32_t rd32(uintptr_t base, uint32_t off) {
     if (base == kCc) {
         if (off == SHENG_DISPCC_DPTX0_AUX_RCG) return auxRcg.read();
@@ -107,6 +125,14 @@ static uint32_t rd32(uintptr_t base, uint32_t off) {
     }
     if (base != kMdss) return mainlinkReady;
     CHECK(reserved);
+    if (off == SHENG_DPU_CTL1 + 0x030u) {
+        if (reg[off] & 1u) {
+            if (ctlResetStuck) return 1u;
+            if (ctlResetDelay) { --ctlResetDelay; return 1u; }
+            reg[off] = 0u;
+        }
+        return 0u;
+    }
     if (off == SHENG_DPU_CTL1 + 0x018) return pending;
     if (off == SHENG_DPU_CTL1 + 0x0fc && fetchStuck) return 0x30;
     if (off == SHENG_DPU_INTF0 + SHENG_DISP_INTF_STATUS) return timing || activeDelay;
@@ -152,12 +178,44 @@ static void wr32(uintptr_t base, uint32_t off, uint32_t v) {
     if (base != kMdss) return;
     CHECK(reserved);
     reg[off] = v;
+    if (off == SHENG_DPU_CTL1 + 0x030u && (v & 1u)) {
+        CHECK(!timing && !activeDelay); // Reset CTL_1 only after INTF_0 timing and status are inactive.
+        reg[SHENG_DPU_CTL1 + 0x014u] = 0u;
+        reg[SHENG_DPU_CTL1 + 0x100u] = 0u;
+        reg[SHENG_DPU_CTL1 + 0x110u] = 0u;
+        reg[SHENG_DPU_CTL1 + 0x128u] = 0u;
+        reg[off] = (ctlResetStuck || ctlResetDelay) ? 1u : 0u;
+        pending = pendingMerge = 0u;
+        cleanupResetSeen = true;
+        cleanupPeriphSeen = cleanupIntfSeen = cleanupMergeSeen = cleanupFlushSeen = cleanupStartAfterFlush = false;
+        cleanupFlushMask = 0u;
+        ++ctlSwResets;
+        return;
+    }
+    if (cleanupResetSeen && !timing) {
+        if (off == SHENG_DPU_CTL1 + 0x100u && (v & (1u << 2))) cleanupMergeSeen = true;
+        if (off == SHENG_DPU_CTL1 + 0x110u && (v & 1u)) cleanupIntfSeen = true;
+        if (off == SHENG_DPU_CTL1 + 0x128u && (v & 1u)) cleanupPeriphSeen = true;
+    }
+    if (off == SHENG_DPU_CTL1 + 0x01cu && (v & 1u)) {
+        ++ctlStartWrites;
+        if (cleanupResetSeen && !timing && cleanupFlushSeen) {
+            cleanupStartAfterFlush = true;
+            if (latchStopped) latch();
+            else if (!(pending & SHENG_DPU_FLUSH_DMA4)) pending = 0u;
+        }
+    }
     if (off == SHENG_DPU_INTF0) timing = v & 1u;
     if (off == SHENG_DPU_CTL1 + 0x018) {
+        if (timing && (v & SHENG_DPU_FLUSH_DMA4)) {
+            CHECK(reg[SHENG_DPU_CTL1 + 0x0f4] == 1u && reg[SHENG_DPU_CTL1 + 0x134] == 1u);
+        }
         pending |= v;
         if (v & SHENG_DPU_FLUSH_MERGE3D) pendingMerge = reg[SHENG_DPU_CTL1 + 0x100];
-        if (!timing && latchStopped) latch();
-        else if (!timing && !(v & SHENG_DPU_FLUSH_DMA4)) pending = 0;   // the stop's flush is lost, only the next start counts
+        if (cleanupResetSeen && !timing) {
+            cleanupFlushSeen = true;
+            cleanupFlushMask = v;
+        }
     }
 }
 static std::vector<unsigned> retimer;
@@ -1210,13 +1268,61 @@ int main() {
             CHECK(!starved());
         };
         // A dock's HDMI, a 4K monitor on one cable, the dock again.
+        const uint32_t kCleanupFlush = SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_LM5 |
+            SHENG_DPU_FLUSH_MERGE3D | SHENG_DPU_FLUSH_PERIPH | SHENG_DPU_FLUSH_INTF | SHENG_DPU_FLUSH_CTL;
         start(single);
         activeDelay = 34; // 30 Hz, longer than the old fixed delay
         const auto before = nowMs;
+        resetCleanupTrace();
         CHECK(sheng_dp_dpu_stop() && nowMs - before >= 34 && !reserved);
-        start(dual); dpDpuStopLocked(&st);
-        if (latchStopped) CHECK(!live.merge && !live.lm4 && !live.lm5);
-        start(single); dpDpuStopLocked(&st);
+        const auto prevResets = ctlSwResets, prevStarts = ctlStartWrites;
+        start(dual);
+        resetCleanupTrace();
+        CHECK(sheng_dp_dpu_stop() && !st.dpuDetachLatched && !st.dpuCtlResetPending);
+        CHECK(ctlSwResets == prevResets + 1 && ctlStartWrites == prevStarts + 2);
+        CHECK(cleanupResetSeen && cleanupMergeSeen && cleanupIntfSeen && cleanupPeriphSeen &&
+              cleanupFlushSeen && cleanupStartAfterFlush && cleanupFlushMask == kCleanupFlush);
+        CHECK(reg[SHENG_DPU_CTL1 + 0x014u] == 0xf0000000u && !reg[SHENG_DPU_CTL1 + 0x0f4u] &&
+              !reg[SHENG_DPU_CTL1 + 0x134u] && reg[SHENG_DPU_INTF0 + 0x25cu] == 0x000f000fu);
+        if (latchStopped) CHECK(!live.merge && !live.lm4 && !live.lm5 && !live.lm5Split && !live.lm5Out);
+        // Stop with INTF_0 already disabled must finish immediately, clear mixer state, and sequence CTL_START after CTL_FLUSH.
+        start(single);
+        reg[SHENG_DPU_INTF0 + SHENG_DISP_INTF_TIMING_EN] = 0u;
+        timing = false;
+        resetCleanupTrace();
+        const auto stoppedBefore = nowMs;
+        CHECK(sheng_dp_dpu_stop() && nowMs == stoppedBefore && !reserved && !st.dpuActiveFlag);
+        CHECK(cleanupResetSeen && cleanupMergeSeen && cleanupIntfSeen && cleanupPeriphSeen &&
+              cleanupFlushSeen && cleanupStartAfterFlush && cleanupFlushMask == kCleanupFlush);
+        if (latchStopped) CHECK(!live.merge && !live.lm4 && !live.lm5 && !live.lm5Split && !live.lm5Out);
+        // Delayed and stuck CTL_SW_RESET must retain ownership and avoid reissuing reset across retries.
+        start(single);
+        ctlResetStuck = true;
+        const auto stuckResets = ctlSwResets;
+        resetCleanupTrace();
+        CHECK(!sheng_dp_dpu_stop() && st.dpuStopping && st.dpuDetachLatched && st.dpuCtlResetPending && reserved && st.dpuActiveFlag);
+        CHECK(ctlSwResets == stuckResets + 1);
+        CHECK(!sheng_dp_dpu_stop() && ctlSwResets == stuckResets + 1 && reserved && st.dpuActiveFlag);
+        ctlResetStuck = false;
+        ctlResetDelay = 3;
+        CHECK(sheng_dp_dpu_stop() && ctlSwResets == stuckResets + 1 && !st.dpuCtlResetPending &&
+              cleanupResetSeen && cleanupMergeSeen && cleanupIntfSeen && cleanupPeriphSeen &&
+              cleanupFlushSeen && cleanupStartAfterFlush && cleanupFlushMask == kCleanupFlush &&
+              !reserved && !st.dpuActiveFlag && !st.dpuStopping);
+        // Pending detach recovers if INTF_0 becomes disabled externally between retries.
+        st.snap.trained = 1;
+        start(dual);
+        flushDelay = 100;
+        CHECK(!sheng_dp_dpu_stop() && st.dpuStopping && !st.dpuDetachLatched && reserved && st.dpuActiveFlag);
+        reg[SHENG_DPU_INTF0 + SHENG_DISP_INTF_TIMING_EN] = 0u;
+        timing = false;
+        resetCleanupTrace();
+        CHECK(sheng_dp_dpu_stop() && cleanupResetSeen && cleanupMergeSeen && cleanupIntfSeen && cleanupPeriphSeen &&
+              cleanupFlushSeen && cleanupStartAfterFlush && cleanupFlushMask == kCleanupFlush &&
+              !reserved && !st.dpuActiveFlag);
+        if (latchStopped) CHECK(!live.merge && !live.lm4 && !live.lm5 && !live.lm5Split && !live.lm5Out);
+        flushDelay = 0;
+        st.snap.trained = 1;
         // The same without a stop in between, as with a resolution change or merged plug events.
         start(dual); start(single); start(dual); start(dual); start(single);
         fetchStuck = true;

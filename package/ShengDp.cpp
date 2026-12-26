@@ -107,6 +107,9 @@ struct ShengDpState {
     bool phyPowered;
     bool dpuActive;
     bool dpuStopping; // detach submitted, ownership retained until the last poll succeeds
+    bool dpuDetachLatched; // Stage 1 pipe/LM detach latched while INTF_0 stayed attached
+    bool dpuCtlResetPending; // Stage 2 CTL_SW_RESET issued, awaiting bit 0 clear
+    uint8_t dpuStopTimeoutLogged; // bit 0: stop poll timeout, bit 1: reset poll timeout
     bool dpuDual;
     bool dpuUbwcActive;
     volatile uint32_t dpuActiveFlag;
@@ -1101,33 +1104,41 @@ bool dpDpuStopLocked(ShengDpState *st) {
     if (!st->dpuActive) return true;
     if (!st->mdss.va || !st->pixelClkOn) return false;
     const uintptr_t m = st->mdss.va;
-    // Some sinks never latch CTL_FLUSH after timing stops. Detach at a
-    // frame boundary first, then stop INTF_0. Never reissue a late flush.
+    // On SM8550 DPU 9.0, clearing CTL_INTF_ACTIVE/CTL_INTF_MASTER before
+    // CTL_FLUSH disconnects CTL_1 from INTF_0's frame trigger, leaving
+    // CTL_FLUSH stuck forever. Stage 1 detaches DMA4/5 and LM4/5 while
+    // INTF_0, CTL_INTF_ACTIVE, CTL_INTF_MASTER, and MERGE_3D_2 stay valid so
+    // the next live VSync latches the empty mixer; Stage 2 stops INTF_0,
+    // resets CTL_1, clears routing, and flushes with CTL_START like Linux
+    // dpu_encoder_helper_phys_cleanup().
     if (!st->dpuStopping) {
         st->dpuStopping = true;
+        st->dpuDetachLatched = false;
+        st->dpuCtlResetPending = false;
+        st->dpuStopTimeoutLogged = 0u;
         if (st->dpuUbwcActive) dpDpuObserveUbwcErrors(st, m);
-        wr32(m, SHENG_DPU_MERGE3D2 + 0x000u, 0u);        // MERGE_3D_MUX = 0
-        wr32(m, SHENG_DPU_MERGE3D2 + 0x004u, 0u);        // MERGE_3D_MODE = 0 (precedes CTL_FLUSH)
-        wr32(m, SHENG_DPU_LM5 + 0x000u, 0u);             // clear LM_5 SPLIT_LEFT_RIGHT
-        wr32(m, SHENG_DPU_LM5 + 0x004u, 0u);
         wr32(m, SHENG_DPU_CTL1 + 0x010u, 0u);            // CTL_LAYER(LM_4)
         wr32(m, SHENG_DPU_CTL1 + 0x024u, 0u);            // CTL_LAYER(LM_5)
         wr32(m, SHENG_DPU_CTL1 + 0x0c8u, 0u);            // CTL_LAYER_EXT4(LM_4)
         wr32(m, SHENG_DPU_CTL1 + 0x0ccu, 0u);            // CTL_LAYER_EXT4(LM_5)
         wr32(m, SHENG_DPU_CTL1 + 0x0fcu, 0u);            // CTL_FETCH_PIPE_ACTIVE
-        wr32(m, SHENG_DPU_CTL1 + 0x0e4u, 0u);            // CTL_MERGE_3D_ACTIVE
-        wr32(m, SHENG_DPU_CTL1 + 0x0f4u, 0u);            // CTL_INTF_ACTIVE
-        wr32(m, SHENG_DPU_CTL1 + 0x134u, 0u);            // CTL_INTF_MASTER
-        wr32(m, SHENG_DPU_CTL1 + 0x100u, 1u << 2);       // CTL_MERGE_3D_FLUSH (MERGE_3D_2)
-        wr32(m, SHENG_DPU_CTL1 + 0x110u, 1u);            // CTL_INTF_FLUSH (INTF_0)
-        wr32(m, SHENG_DPU_CTL1 + 0x128u, 1u);            // CTL_PERIPH_FLUSH (INTF_0 -> DP0)
-        wr32(m, SHENG_DPU_CTL1 + 0x018u,
-             SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_DMA5 | SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_LM5 |
-             SHENG_DPU_FLUSH_MERGE3D | SHENG_DPU_FLUSH_PERIPH | SHENG_DPU_FLUSH_INTF | SHENG_DPU_FLUSH_CTL);
+        if (rd32(m, SHENG_DPU_INTF0 + SHENG_DISP_INTF_TIMING_EN) & 1u) {
+            const uint32_t detachFlush = SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_CTL |
+                                         (st->dpuDual ? (SHENG_DPU_FLUSH_DMA5 | SHENG_DPU_FLUSH_LM5) : 0u);
+            wr32(m, SHENG_DPU_CTL1 + 0x018u, detachFlush);
+        } else {
+            st->dpuDetachLatched = true;
+        }
     }
     bool idle = false;
     for (unsigned ms = 0; ms < 80u; ++ms) {
-        if (!rd32(m, SHENG_DPU_CTL1 + 0x018u) && !rd32(m, SHENG_DPU_CTL1 + 0x0fcu)) {
+        if (!st->dpuDetachLatched) {
+            const bool flushDone = !rd32(m, SHENG_DPU_CTL1 + 0x018u) && !rd32(m, SHENG_DPU_CTL1 + 0x0fcu);
+            const bool intfOff = !(rd32(m, SHENG_DPU_INTF0 + SHENG_DISP_INTF_TIMING_EN) & 1u) &&
+                                 !(rd32(m, SHENG_DPU_INTF0 + SHENG_DISP_INTF_STATUS) & SHENG_DISP_INTF_STATUS_ACTIVE);
+            if (flushDone || intfOff) st->dpuDetachLatched = true;
+        }
+        if (st->dpuDetachLatched) {
             if (rd32(m, SHENG_DPU_INTF0 + SHENG_DISP_INTF_TIMING_EN) & 1u)
                 wr32(m, SHENG_DPU_INTF0 + SHENG_DISP_INTF_TIMING_EN, 0u);
             if (!(rd32(m, SHENG_DPU_INTF0 + SHENG_DISP_INTF_TIMING_EN) & 1u) &&
@@ -1139,14 +1150,59 @@ bool dpDpuStopLocked(ShengDpState *st) {
         IOSleep(1);
     }
     if (!idle) {
+        if (!(st->dpuStopTimeoutLogged & 1u)) {
+            st->dpuStopTimeoutLogged |= 1u;
+            IOLog("sheng dp: dpu stop timeout d=%u ctl1=%x/%x/%x/%x i0=%x/%x\n",
+                  st->dpuDetachLatched ? 1u : 0u,
+                  rd32(m, SHENG_DPU_CTL1 + 0x018u), rd32(m, SHENG_DPU_CTL1 + 0x0fcu),
+                  rd32(m, SHENG_DPU_CTL1 + 0x0f4u), rd32(m, SHENG_DPU_CTL1 + 0x134u),
+                  rd32(m, SHENG_DPU_INTF0 + SHENG_DISP_INTF_TIMING_EN),
+                  rd32(m, SHENG_DPU_INTF0 + SHENG_DISP_INTF_STATUS));
+        }
         st->snap.trained = 0u;
         return false;
     }
-    wr32(m, SHENG_DPU_INTF0 + 0x25cu, 0x000f000fu); // unbind INTF_MUX
+    // Stage 2: INTF_0 is stopped and DMA4/5 are detached (or INTF_0 is idle).
+    // Match Linux dpu_hw_ctl_reset_control() and phys_cleanup(): wait for
+    // CTL_SW_RESET before programming teardown routing or releasing ownership.
+    if (!st->dpuCtlResetPending) {
+        st->dpuCtlResetPending = true;
+        wr32(m, SHENG_DPU_CTL1 + 0x030u, 1u);            // CTL_SW_RESET
+    }
+    if (!waitMask(m, SHENG_DPU_CTL1 + 0x030u, 1u, 0u, 400u, 5u)) {
+        if (!(st->dpuStopTimeoutLogged & 2u)) {
+            st->dpuStopTimeoutLogged |= 2u;
+            IOLog("sheng dp: dpu ctl1 reset timeout rst=%x\n", rd32(m, SHENG_DPU_CTL1 + 0x030u));
+        }
+        st->snap.trained = 0u;
+        return false;
+    }
+    wr32(m, SHENG_DPU_CTL1 + 0x014u, 0xf0000000u);       // CTL_TOP (CTL_DEFAULT_GROUP_ID)
+    wr32(m, SHENG_DPU_MERGE3D2 + 0x000u, 0u);            // MERGE_3D_MUX = 0
+    wr32(m, SHENG_DPU_MERGE3D2 + 0x004u, 0u);            // MERGE_3D_MODE = 0 (precedes CTL_FLUSH)
+    wr32(m, SHENG_DPU_LM5 + 0x000u, 0u);                 // clear LM_5 SPLIT_LEFT_RIGHT
+    wr32(m, SHENG_DPU_LM5 + 0x004u, 0u);
+    wr32(m, SHENG_DPU_CTL1 + 0x010u, 0u);                // CTL_LAYER(LM_4)
+    wr32(m, SHENG_DPU_CTL1 + 0x024u, 0u);                // CTL_LAYER(LM_5)
+    wr32(m, SHENG_DPU_CTL1 + 0x0c8u, 0u);                // CTL_LAYER_EXT4(LM_4)
+    wr32(m, SHENG_DPU_CTL1 + 0x0ccu, 0u);                // CTL_LAYER_EXT4(LM_5)
+    wr32(m, SHENG_DPU_CTL1 + 0x0fcu, 0u);                // CTL_FETCH_PIPE_ACTIVE
+    wr32(m, SHENG_DPU_CTL1 + 0x0e4u, 0u);                // CTL_MERGE_3D_ACTIVE
+    wr32(m, SHENG_DPU_CTL1 + 0x0f4u, 0u);                // CTL_INTF_ACTIVE
+    wr32(m, SHENG_DPU_CTL1 + 0x134u, 0u);                // CTL_INTF_MASTER
+    wr32(m, SHENG_DPU_INTF0 + 0x25cu, 0x000f000fu);      // unbind INTF_MUX
+    wr32(m, SHENG_DPU_CTL1 + 0x100u, 1u << 2);           // CTL_MERGE_3D_FLUSH (MERGE_3D_2)
+    wr32(m, SHENG_DPU_CTL1 + 0x110u, 1u);                // CTL_INTF_FLUSH (INTF_0)
+    wr32(m, SHENG_DPU_CTL1 + 0x128u, 1u);                // CTL_PERIPH_FLUSH (INTF_0 -> DP0)
+    wr32(m, SHENG_DPU_CTL1 + 0x018u,
+         SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_LM5 |
+         SHENG_DPU_FLUSH_MERGE3D | SHENG_DPU_FLUSH_PERIPH | SHENG_DPU_FLUSH_INTF | SHENG_DPU_FLUSH_CTL);
+    wr32(m, SHENG_DPU_CTL1 + 0x01cu, 1u);                // CTL_START
     // Leave DMA4/DMA5 in clean linear defaults before releasing them back to ShengDpu9Backend.
     dpDpuResetUbwcPipe(m, SHENG_DPU_DMA4);
     if (st->dpuDual) dpDpuResetUbwcPipe(m, SHENG_DPU_DMA5);
-    st->dpuActive = st->dpuStopping = false;
+    st->dpuActive = st->dpuStopping = st->dpuDetachLatched = st->dpuCtlResetPending = false;
+    st->dpuStopTimeoutLogged = 0u;
     st->dpuDual = false;
     st->dpuUbwcActive = false;
     st->snap.dpu_active = 0u;
@@ -2091,13 +2147,14 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
     ShengDpStatusSnapshot snap;
     memset(&snap, 0, sizeof(snap));
     bool haveRegs = false;
-    uint32_t dbgCtlFlush = 0u, dbgCtlFetch = 0u, dbgCtlIntf = 0u, dbgIntfEn = 0u, dbgIntfCfg = 0u;
-    uint32_t dbgQuiesce = 0u, dbgStopping = 0u, dbgHpRep = 0u, dbgLinkReady = 0u, dbgRetries = 0u;
+    uint32_t dbgCtlFlush = 0u, dbgCtlFetch = 0u, dbgCtlIntf = 0u, dbgCtlMaster = 0u, dbgIntfEn = 0u, dbgIntfCfg = 0u;
+    uint32_t dbgQuiesce = 0u, dbgStopping = 0u, dbgDetach = 0u, dbgHpRep = 0u, dbgLinkReady = 0u, dbgRetries = 0u;
     if (st && st->lock) {
         IOLockLock(st->lock);
         snap = st->snap;
         dbgQuiesce = st->quiescePending ? 1u : 0u;
         dbgStopping = st->dpuStopping ? 1u : 0u;
+        dbgDetach = st->dpuDetachLatched ? 1u : 0u;
         dbgHpRep = st->hotplugReported ? 1u : 0u;
         dbgLinkReady = st->linkReady ? 1u : 0u;
         dbgRetries = st->startRetries;
@@ -2106,6 +2163,7 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
             dbgCtlFlush = rd32(st->mdss.va, SHENG_DPU_CTL1 + 0x018u);
             dbgCtlFetch = rd32(st->mdss.va, SHENG_DPU_CTL1 + 0x0fcu);
             dbgCtlIntf = rd32(st->mdss.va, SHENG_DPU_CTL1 + 0x0f4u);
+            dbgCtlMaster = rd32(st->mdss.va, SHENG_DPU_CTL1 + 0x134u);
             dbgIntfEn = rd32(st->mdss.va, SHENG_DPU_INTF0 + SHENG_DISP_INTF_TIMING_EN);
             dbgIntfCfg = rd32(st->mdss.va, SHENG_DPU_INTF0 + SHENG_DISP_INTF_STATUS);
             haveRegs = true;
@@ -2136,12 +2194,12 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
     if (st && pos + 1u < capacity) {
         const int n = haveRegs
             ? snprintf(out + pos, capacity - pos,
-                       "dbg ctl1=%x/%x/%x i0=%x/%x q=%u/%u/%u/%u/%u\n",
-                       dbgCtlFlush, dbgCtlFetch, dbgCtlIntf, dbgIntfEn, dbgIntfCfg,
-                       dbgQuiesce, dbgStopping, dbgHpRep, dbgLinkReady, dbgRetries)
+                       "dbg ctl1=%x/%x/%x/%x i0=%x/%x q=%u/%u/%u/%u/%u/%u\n",
+                       dbgCtlFlush, dbgCtlFetch, dbgCtlIntf, dbgCtlMaster, dbgIntfEn, dbgIntfCfg,
+                       dbgQuiesce, dbgStopping, dbgDetach, dbgHpRep, dbgLinkReady, dbgRetries)
             : snprintf(out + pos, capacity - pos,
-                       "dbg q=%u/%u/%u/%u/%u\n",
-                       dbgQuiesce, dbgStopping, dbgHpRep, dbgLinkReady, dbgRetries);
+                       "dbg q=%u/%u/%u/%u/%u/%u\n",
+                       dbgQuiesce, dbgStopping, dbgDetach, dbgHpRep, dbgLinkReady, dbgRetries);
         if (n > 0) pos = (static_cast<size_t>(n) < capacity - pos) ? pos + static_cast<size_t>(n) : capacity - 1u;
     }
     return pos;
