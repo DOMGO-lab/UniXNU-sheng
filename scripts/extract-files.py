@@ -14,8 +14,24 @@ import argparse
 import hashlib
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
+
+
+def fetch_url(request, timeout=60, attempts=6):
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as reply:
+                return reply.read()
+        except urllib.error.HTTPError as error:
+            if error.code not in (429, 502, 503, 504) or attempt == attempts:
+                raise
+        except urllib.error.URLError:
+            if attempt == attempts:
+                raise
+        time.sleep(min(2 ** attempt, 20))
 
 
 def device_root(argument):
@@ -47,8 +63,7 @@ def read_source(source, base, name):
     if source is None:
         if not base:
             raise SystemExit('no SOURCE given and proprietary-files.txt has no @fetch')
-        with urllib.request.urlopen(urllib.request.Request(base + name, headers={'User-Agent': 'unixnu-extract-files'}), timeout=60) as reply:
-            return reply.read()
+        return fetch_url(urllib.request.Request(base + name, headers={'User-Agent': 'unixnu-extract-files'}), timeout=60)
     if ':' in source and not Path(source).exists():
         host, _, directory = source.partition(':')
         return subprocess.run(['ssh', '-o', 'BatchMode=yes', host, 'cat', f'{directory.rstrip("/")}/{name}'], check=True, capture_output=True).stdout

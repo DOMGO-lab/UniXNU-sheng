@@ -7,7 +7,23 @@ from pathlib import Path
 import re
 import os
 import tempfile
+import time
+import urllib.error
 import urllib.request
+
+
+def fetch_url(url, timeout=30, attempts=6):
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as response:
+                return response.read()
+        except urllib.error.HTTPError as error:
+            if error.code not in (429, 502, 503, 504) or attempt == attempts:
+                raise
+        except urllib.error.URLError:
+            if attempt == attempts:
+                raise
+        time.sleep(min(2 ** attempt, 20))
 
 root = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser(description=__doc__)
@@ -26,8 +42,7 @@ for name, expected in manifest['files'].items():
     fetched = False
     if not source.exists() and a.fetch:
         url = manifest['repository'].replace('github.com', 'raw.githubusercontent.com')+'/'+manifest['commit']+'/qca/'+name
-        with urllib.request.urlopen(url, timeout=30) as response:
-            data = response.read()
+        data = fetch_url(url, timeout=30)
         fetched = True
     else:
         data = source.read_bytes()
