@@ -441,10 +441,10 @@ bool snapshot(Session &s) {
 bool enable(Session &s) {
     mark(s, 2);
     // GPLL0 feeds the DFS levels; vote for it (a shared vote, not an exclusive enable) and wait for lock.
-    wr32(s.gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff, rd32(s.gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff) | 1u);
+    if (!sheng_qup_page_vote(s.gccVote.va, TB_GCC_GPLL0_ENABLE, 1u)) {fail(2, -5); return false;}
     for (unsigned i = 0; i < 10000 && !(rd32(s.gccLow.va, TB_GCC_GPLL0_MODE) & (1u << 31)); ++i) IODelay(10);
     s.vals[6] = rd32(s.gccLow.va, TB_GCC_GPLL0_MODE);
-    wr32(s.gccVote.va, TB_GCC_VOTE_ENABLE & 0xfff, rd32(s.gccVote.va, TB_GCC_VOTE_ENABLE & 0xfff) | TB_VOTE_ALL);
+    if (!sheng_qup_page_vote(s.gccVote.va, TB_GCC_VOTE_ENABLE, TB_VOTE_ALL)) {fail(2, -5); return false;}
     // Branches with hardware clock gating (bit 1) show CLK_OFF while idle and wake on access, so only a branch
     // without that bit must have CLK_OFF clear.
     auto running = [](uint32_t cbcr) {return !(cbcr & TB_CBCR_CLK_OFF) || (cbcr & 2u);};

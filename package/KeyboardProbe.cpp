@@ -59,7 +59,6 @@ extern "C" void sheng_keyboard_cover_output_sink(void (*)(void *, uint8_t), void
 extern "C" void sheng_battery_keyboard_attached(int) __attribute__((weak_import));
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" int armcpu_spi_share(uint32_t, void (*)(void *), void *) __attribute__((weak_import));
-extern "C" bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t) __attribute__((weak_import));
 // ShengDevauthProbe.cpp, in macOS builds only: the token service. submit takes one request without waiting; done runs on its thread.
 extern "C" bool sheng_devauth_ready(void) __attribute__((weak_import));
 extern "C" bool sheng_devauth_submit(uint32_t gen, const uint8_t uid[16], const uint8_t challenge[16],
@@ -343,12 +342,9 @@ bool setupClocks() {
     Keyboard *kb = gKb;
     if (!mapRegion(kGcc, 0x1000, kb->gccLow) || !mapRegion(kGcc + 0x1e000, 0x1000, kb->gcc1e) ||
         !mapRegion(kGcc + 0x23000, 0x1000, kb->gcc23) || !mapRegion(kGcc + 0x52000, 0x1000, kb->gccVote)) return fail(3, -12);
-    wr32(kb->gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff, rd32(kb->gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff) | 1u);
+    if (!sheng_qup_page_vote(kb->gccVote.va, TB_GCC_GPLL0_ENABLE, 1u)) return fail(3, -5);
     for (unsigned i = 0; i < 10000 && !(rd32(kb->gccLow.va, TB_GCC_GPLL0_MODE) & (1u << 31)); ++i) IODelay(10);
-    volatile uint32_t *vote = reinterpret_cast<volatile uint32_t *>(kb->gccVote.va + (kVote & 0xfff));
-    if (sm8550_gcc_update32) {
-        if (!sm8550_gcc_update32(vote, 0, kVoteBits)) return fail(3, -5);
-    } else wr32(kb->gccVote.va, kVote & 0xfff, rd32(kb->gccVote.va, kVote & 0xfff) | kVoteBits);
+    if (!sheng_qup_page_vote(kb->gccVote.va, kVote, kVoteBits)) return fail(3, -5);
     for (unsigned i = 0; i < 2000; ++i) {
         bool running = true;
         for (uint32_t reg : kHalts) {

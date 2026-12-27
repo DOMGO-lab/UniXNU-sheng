@@ -27,6 +27,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include "GeniI2c.h"
+#include "TouchBoard.h"
 #include "LidClamshell.h"
 #include "ShengPowerPolicy.h"
 #include "ShengDisplayStandby.h"
@@ -1064,7 +1065,7 @@ extern "C" void sheng_backlight_display(bool on) {
 extern "C" void sheng_backlight_start(void) {
     if (!mapWindow(gGcc, kGcc, 0x60000) || !mapWindow(gSe[0], kSeA, 0x4000) || !mapWindow(gSe[1], kSeB, 0x4000)) {fail(1, -12); return;}
     native_backlight_stats[0] = 1;
-    wr(gGcc.va, kGccVote, rd(gGcc.va, kGccVote) | kVoteBits);
+    if (!sheng_qup_vote(&gGcc.va[kGccVote / 4], kVoteBits)) {fail(2, -5); return;}
     for (uint32_t halt : kHalt) {
         // The AHB branches run under hardware clock gating (HW_CTL, bit 1 of the branch register): their CLK_OFF bit says off while the
         // bus is idle, so, as clk-branch.c does in that mode, they are not waited for (int-231 failed here on wrap 1 s_ahb, 0x23280).

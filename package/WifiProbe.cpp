@@ -6,8 +6,8 @@
 // clock between Wi-Fi and Bluetooth; the PCIe NoC vote belongs to Wi-Fi.
 // The devicetree facts: the WCN7850 sits on PCIe0 (pcie@1c00000, qcom,pcie-sm8550, two lanes, device 17cb:1107 below the root port),
 // WLAN_EN is GPIO 80, BT_EN GPIO 81, SW_CTRL GPIO 82, PERST# GPIO 94 (active low), WAKE# GPIO 96.
-// gcc-sm8550.c: PCIe0 GDSC at 0x6b004 (bit 31 PWR_ON); clock votes in 0x52008 (slv_axi 0, mstr_axi 1, cfg_ahb 2, aux 3, pipe 4,
-// slv_q2a 5, cnoc_sf 6) and 0x52000 (aggre_noc 12, ddrss_sf 19, phy_rchng 22); each branch reports CLK_OFF in bit 31 of its halt
+// gcc-sm8550.c: PCIe0 GDSC at 0x6b004 (bit 31 PWR_ON, +4 bit 16 CFG_GDSCR complete); clock votes in 0x52008 (slv_axi 0, mstr_axi 1, cfg_ahb 2, aux 3, pipe 4,
+// slv_q2a 5, cnoc_sf 6) and 0x52000 (aggre_noc 12, ddrss_sf 19, cfg_noc_pcie_anoc_ahb 20, phy_rchng 22); each branch reports CLK_OFF in bit 31 of its halt
 // register. The controller's registers are read only when the GDSC is on and the cfg_ahb, aux, master and slave branches run: a read
 // of an unclocked block stalls the bus.
 #include <IOKit/IOLib.h>
@@ -95,20 +95,102 @@ extern "C" uint64_t sheng_wifi_pending_power_cycle(void);
 extern "C" void sheng_wifi_observe_power_on(uint64_t cycle);
 extern "C" void sheng_wifi_station_leave(void);
 extern "C" void sheng_wifi_awdl_start(const uint8_t mac[6]) __attribute__((weak_import));
+extern "C" bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t) __attribute__((weak_import));
 #include "ShengPowerBus.h"
 namespace {
 constexpr uint64_t kGcc = 0x100000, kTlmm = 0xf100000, kParf = 0x1c00000, kDbi = 0x60000000, kPhy = 0x1c06000, kTcsrClkref = 0x1fd5000;
 constexpr uint64_t kAtu = 0x60001000, kConfig = 0x60100000;
 constexpr uint32_t kVote8 = 0x52008, kVote0 = 0x52000, kGdsc = 0x6b004, kPhyGdsc = 0x6c000, kCollapse = 0x52020;
-// slv_axi, mstr_axi, cfg_ahb, aux, pipe, slv_q2a, cnoc_sf, aggre_noc, ddrss_sf, phy_rchng
-constexpr uint32_t kBranches[] = {0x6b020, 0x6b02c, 0x6b038, 0x6b03c, 0x6b048, 0x6b01c, 0x10030, 0x1003c, 0x1004c, 0x6b054};
-constexpr uint32_t kNeeded = 0xf;   // slv_axi, mstr_axi, cfg_ahb, aux
+constexpr uint32_t kGdscSleepVote = 0x52024; // gcc-sm8550.c: GDSC_SLEEP_ENA_VOTE (clear to stop auto-remove in sleep)
+// gcc-sm8550.c halt_check and hwcg_reg. Preserve the diagnostic bit order.
+// PIPE has no PHY source yet. The master and fabric HALT_SKIP votes have
+// no reliable halt indication. Only branches with hwcg_reg may idle on bit 1.
+enum class Halt { Skip, Voted, HardwareGated };
+struct PcieBranch {uint32_t offset; Halt halt;};
+constexpr PcieBranch kBranches[] = {
+    {0x6b020, Halt::HardwareGated}, // SLV_AXI
+    {0x6b02c, Halt::Skip},          // MSTR_AXI
+    {0x6b038, Halt::HardwareGated}, // CFG_AHB
+    {0x6b03c, Halt::Voted},         // AUX
+    {0x6b048, Halt::Skip},          // PIPE
+    {0x6b01c, Halt::Voted},         // SLV_Q2A
+    {0x10030, Halt::HardwareGated}, // CNOC_SF
+    {0x1003c, Halt::Skip},          // AGGRE_NOC
+    {0x1004c, Halt::Skip},          // DDRSS_SF
+    {0x6b054, Halt::Voted},         // PHY_RCHNG
+    {0x10028, Halt::Skip},          // CFG_NOC_PCIE_ANOC_AHB
+};
+// The read-only probe has no votes of its own. Require all four controller
+// branches to be running before inspecting a link left up by firmware.
+constexpr uint32_t kNeeded = 0xf;
 constexpr unsigned kGpios[] = {80, 82, 94};
 constexpr uint32_t kParfLtssm = 0x1b0, kParfPhyCtrl = 0x40, kLinkControl = 0x80;
 constexpr unsigned kWlanEn = 80, kPerst = 94, kClkReq = 95;
 // gcc-sm8550.c: block resets, the pipe source mux (0 PHY, 2 TCXO) and the aux (TCXO) and rchng (GPLL0 even / 3) sources
 constexpr uint32_t kPcieBcr = 0x6b000, kPhyBcr = 0x6c01c, kPipeMux = 0x6b070, kAuxRcg = 0x6b074, kRchngRcg = 0x6b058;
-constexpr uint32_t kVote8Bits = 0x7f, kVote0Bits = 1u << 12 | 1u << 19 | 1u << 22;
+constexpr uint32_t kVote8Bits = 0x7f, kVote0Bits = 1u << 12 | 1u << 19 | 1u << 20 | 1u << 22;
+constexpr uint32_t kGdscPwrOn = 1u << 31;
+constexpr uint32_t kGdscCfgPowerUpComplete = 1u << 16; // gdsc.c: GDSC_POWER_UP_COMPLETE at GDSCR+4 (POLL_CFG_GDSCR)
+constexpr uint32_t kGdscRetainFf = 1u << 11; // gdsc.c: GDSC_RETAIN_FF_ENABLE (pcie_0_gdsc / pcie_0_phy_gdsc)
+constexpr uint32_t kBcmVoteSh1 = 1u << 30 | 1u << 29 | 1u;              // SH1: enable_mask=1, keepalive=false (0x60000001)
+constexpr uint32_t kBcmVoteCn0 = 1u << 30 | 1u << 29 | 1u << 14 | 1u;   // CN0: enable_mask=1, keepalive=true  (0x60004001)
+
+inline bool gccUpdate32(volatile uint32_t *reg, uint32_t clear, uint32_t set) {
+    if (&sm8550_gcc_update32 != nullptr) {
+        return sm8550_gcc_update32(reg, clear, set);
+    }
+    return false; // No unlocked fallback for shared device registers.
+}
+
+inline bool gdscPoweredOn(volatile uint32_t *g, uint32_t gdscrOff) {
+    return (g[gdscrOff / 4] & kGdscPwrOn) != 0u &&
+           (g[(gdscrOff + 4u) / 4] & kGdscCfgPowerUpComplete) != 0u;
+}
+
+// Shared bounded PCIe0 + PHY GDSC power-up sequence (Linux v6.12 gcc-sm8550.c + gdsc.c):
+// clears GDSC_SLEEP_ENA_VOTE, uncollapses both votable domains via serialized GCC update,
+// polls both GDSCR.PWR_ON and CFG_GDSCR.GDSC_POWER_UP_COMPLETE, settles, and sets RETAIN_FF_ENABLE.
+bool enablePcieGdscs(volatile uint32_t *g, uint32_t *outPower = nullptr) {
+    g[kGdscSleepVote / 4] = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (!gccUpdate32(&g[kCollapse / 4], (1u << 0) | (1u << 3), 0u)) {
+        if (outPower) *outPower = 0u;
+        return false;
+    }
+    for (unsigned tries = 0; tries < 200u && !(gdscPoweredOn(g, kGdsc) && gdscPoweredOn(g, kPhyGdsc)); ++tries) {
+        IODelay(10);
+    }
+    const bool pcieOn = gdscPoweredOn(g, kGdsc);
+    const bool phyOn = gdscPoweredOn(g, kPhyGdsc);
+    const uint32_t power = (pcieOn ? 1u : 0u) | (phyOn ? 2u : 0u);
+    if (outPower) *outPower = power;
+    if (power != 3u) return false;
+    IODelay(10);
+    g[kGdsc / 4] |= kGdscRetainFf;
+    g[kPhyGdsc / 4] |= kGdscRetainFf;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return true;
+}
+// Vote readback establishes ownership, not branch readiness. Sample each
+// CBCR once per pass so CLK_OFF and HW_CTL always describe the same instant.
+bool waitPcieBranches(volatile uint32_t *g, uint32_t &off, unsigned retries = 200u) {
+    for (unsigned pass = 0; ; ++pass) {
+        off = 0;
+        bool ready = true;
+        for (unsigned i = 0; i < sizeof kBranches / sizeof kBranches[0]; ++i) {
+            const auto &branch = kBranches[i];
+            const uint32_t cbcr = g[branch.offset / 4];
+            if (!(cbcr & (1u << 31))) continue;
+            off |= 1u << i;
+            if (branch.halt == Halt::Skip) continue;
+            if (branch.halt == Halt::HardwareGated && (cbcr & 2u)) continue;
+            ready = false;
+        }
+        if (ready || pass == retries) return ready;
+        IODelay(10);
+    }
+}
+
 // pcie-qcom.c
 constexpr uint32_t kParfSysCtrl = 0x0, kParfPmCtrl = 0x20, kParfDbiBase = 0x350, kParfDbiBaseHi = 0x354, kParfMhiClockReset = 0x174;
 constexpr uint32_t kParfAxiHalt = 0x1a8, kParfAtuBase = 0x634, kParfAtuBaseHi = 0x638, kParfDeviceType = 0x1000;
@@ -299,9 +381,7 @@ void pmicPrepare() {
     pmicSleepClk(p, apid, native_wifi_pmic + 7);
 }
 
-// The WCN7850 PMU's six supplies are RPMh rails nothing else needs at boot, so nothing has turned them on. Each is a VRM resource of the
-// command database (smp<pmic id><n>, ldo<pmic id><n>) with its voltage in millivolts at +0 and its enable at +4. Two rails go in one active
-// request (four commands); the request's done flag is polled in the RSC's status register.
+// Each supply is a VRM resource with millivolts at +0, enable at +4 and mode at +8.
 // The PMU's supplies in the order the power sequencer takes them (vdd, vddio, vddaon, vdddig, vddrfa1p2, vddrfa1p8). ppid is the PMIC peripheral
 // that makes the rail (0: not known), used to see whether the request had an effect: SMPS n of a PM8550VS sits at page 0x9b + 3 * (n - 1) of its SID.
 // The pairing of SID 6 with the "g" PMIC and SID 4 with "e" rests on the setpoint registers there reading 852 mV (smps2, smps5 of SID 6), 1304 mV
@@ -327,70 +407,156 @@ int powerRails(bool shared, bool pcie, bool on = true) {
     // so the active ones are 0 to 2; sleep and wake TCSs are only run by the solver on a low power entry or exit
     const unsigned tcs = 0;
     native_wifi_stats[21] = r[0];
-    // the done interrupt of the active TCSs stays enabled, as the RSC driver leaves it: the latch in the status register needs it.
-    // [26] the DRV's TCS configuration register (TCS count per DRV, commands per TCS), [27] the interrupt enable register afterwards, [28] the DRV id
-    r[kRscTcs / 4] = 7u;
-    __asm__ volatile("dsb sy" ::: "memory");
+    // SPI 5 services TCS1 only. Leave IRQ_ENABLE alone and poll TCS0 here.
     native_wifi_stats[26] = r[0x0c / 4];
     native_wifi_stats[27] = r[kRscTcs / 4];
     native_wifi_stats[28] = r[0];
-    uint32_t result = 0, enabledMask = 0;
+    uint32_t result = 0;
     const uint64_t t0 = mach_absolute_time();
-    // One request per register of a rail, as the RPMh regulator driver sends them: the mode (7: HPM for the SMPSs and LDOs of these PMICs), the voltage
-    // in millivolts, then the enable. The done interrupt cannot be seen here (the TCS reads zero), so each request is followed by a fixed wait and the
-    // enable request by a look at the PMIC's own enable register.
-    auto send = [&](uint32_t address, uint32_t value) {
+    volatile uint32_t *const t = r + kRscTcs / 4;
+    auto send = [&](uint32_t address, uint32_t value) -> bool {
         QcomRpmhWrite writes[16];
         const unsigned n = qcom_rpmh_active_request(&layout, tcs, &address, &value, 1, writes, 16);
-        for (unsigned i = 0; i < n; ++i) r[(kRscTcs + writes[i].offset) / 4] = writes[i].value;
-        __asm__ volatile("dsb sy" ::: "memory");
-        IOSleep(2);
-        const unsigned m = qcom_rpmh_finish(&layout, tcs, writes, 16);
-        for (unsigned i = 0; i < m; ++i) r[(kRscTcs + writes[i].offset) / 4] = writes[i].value;
-    };
-    for (unsigned step = 0; shared && step < sizeof kRails / sizeof kRails[0]; ++step) {
-        const unsigned i = on ? step : (unsigned)(sizeof kRails / sizeof kRails[0]) - 1 - step;
-        QcomRpmhResource res;
-        if (qcom_cmd_db_find(db, kCmdDbSize, kRails[i].name, &res)) continue;
-        native_wifi_pmic[11 + i] = res.address;
-        result |= 1u << i;
-        if (!on) {send(res.address + 4, 0); continue;}
-        send(res.address + 8, 7);
-        send(res.address, kRails[i].millivolts);
-        send(res.address + 4, 1);
-        int owner = -1, apid = kRails[i].ppid ? pmicApid(gPmic, kRails[i].ppid, &owner) : -1;
-        unsigned waited = 0;
-        if (apid < 0) IOSleep(20);
-        else for (; waited < 50; ++waited) {
-            uint8_t en = 0;
-            if (!br_read8(gPmic.obs.va, &gPmic.arb, apid, 0x46, &en) && (en & 0x80)) {enabledMask |= 1u << i; break;}
-            IOSleep(1);
+        if (!n) return false;
+        // Never reprogram a still-busy TCS after a timeout.
+        for (unsigned i = 0; !(t[layout.status / 4] & 1u); ++i) {
+            if (i == 200u) return false;
+            IODelay(50);
         }
-        native_wifi_pmic[22] = enabledMask | (apid < 0 ? 0 : 1u << (8 + i)) | waited << 16;
+        for (unsigned i = 0; i < n; ++i) t[writes[i].offset / 4] = writes[i].value;
+        __asm__ volatile("dsb sy" ::: "memory");
+        // Wait for an idle controller before retiring the request. The
+        // command completion bit also works with the TCS0 interrupt masked.
+        bool done = false;
+        for (unsigned i = 0; i < 400u; ++i) {
+            IODelay(50);
+            if (!(t[layout.status / 4] & 1u)) continue;
+            if ((t[layout.irq_status / 4] & (1u << tcs)) ||
+                (t[(layout.cmd_data + 4u) / 4] & (1u << 16))) {
+                done = true;
+                break;
+            }
+        }
+        if (!done && !(t[layout.status / 4] & 1u)) return false;
+        const unsigned m = qcom_rpmh_finish(&layout, tcs, writes, 16);
+        for (unsigned i = 0; i < m; ++i) t[writes[i].offset / 4] = writes[i].value;
+        __asm__ volatile("dsb sy" ::: "memory");
+        return done && m != 0;
+    };
+    constexpr unsigned kRailCount = static_cast<unsigned>(sizeof kRails / sizeof kRails[0]);
+    QcomRpmhResource railRes[kRailCount] = {};
+    QcomRpmhResource bcmSn7 = {}, bcmSh1 = {}, bcmCn0 = {};
+    if (on) {
+        // Validate every required shared rail and PCIe BCM entry BEFORE submitting any RPMh vote
+        // so a missing resource never leaves partial rail enables or orphan shared interconnect votes.
+        if (shared) {
+            uint32_t foundRails = 0u;
+            for (unsigned i = 0; i < kRailCount; ++i) {
+                if (qcom_cmd_db_find(db, kCmdDbSize, kRails[i].name, &railRes[i]) == 0) {
+                    native_wifi_pmic[11 + i] = railRes[i].address;
+                    foundRails |= 1u << i;
+                }
+            }
+            if (foundRails != ((1u << kRailCount) - 1u)) {
+                native_wifi_stats[20] = foundRails;
+                release(rsc);
+                return -3;
+            }
+        }
+        if (pcie) {
+            const bool haveSn7 = qcom_cmd_db_find(db, kCmdDbSize, "SN7", &bcmSn7) == 0;
+            const bool haveSh1 = qcom_cmd_db_find(db, kCmdDbSize, "SH1", &bcmSh1) == 0;
+            const bool haveCn0 = qcom_cmd_db_find(db, kCmdDbSize, "CN0", &bcmCn0) == 0;
+            if (!haveSn7) native_wifi_pon[9] = 0x40000000u;
+            if (!haveSn7 || !haveSh1 || !haveCn0) {
+                native_wifi_stats[20] = result;
+                release(rsc);
+                return -4;
+            }
+        }
+    }
+    uint32_t changed = 0, observed = 0, enabled = 0;
+    auto failed = [&]() {
+        // Roll back only this acquisition, in reverse order. A pre-existing
+        // PMIC enable or another radio's shared rails do not belong to us.
+        for (unsigned i = kRailCount; i-- > 0;) {
+            if ((changed & (1u << i)) && !send(railRes[i].address + 4, 0))
+                native_wifi_logf(3, "wifi: RPMh rollback failed for %s", kRails[i].name);
+        }
+        native_wifi_stats[20] = result;
+        release(rsc);
+        return -5;
+    };
+    for (unsigned step = 0; shared && step < kRailCount; ++step) {
+        const unsigned i = on ? step : kRailCount - 1u - step;
+        const uint32_t bit = 1u << i;
+        QcomRpmhResource &res = railRes[i];
+        if (!on) {
+            if (qcom_cmd_db_find(db, kCmdDbSize, kRails[i].name, &res)) continue;
+            native_wifi_pmic[11 + i] = res.address;
+            if (send(res.address + 4, 0)) result |= bit | (bit << 8);
+            continue;
+        }
+        int owner = -1;
+        const int apid = kRails[i].ppid ? pmicApid(gPmic, kRails[i].ppid, &owner) : -1;
+        uint8_t before = 0;
+        if (apid >= 0 && br_read8(gPmic.obs.va, &gPmic.arb, apid, 0x46, &before)) return failed();
+        result |= bit;
+        if (!send(res.address + 8, 7) || !send(res.address, kRails[i].millivolts)) return failed();
+        if (!send(res.address + 4, 1)) {
+            // A lost completion can still leave the PMIC enabled. Reconcile
+            // an observable off-to-on transition before undoing earlier rails.
+            uint8_t after = 0;
+            if (apid >= 0 && !(before & 0x80) &&
+                !br_read8(gPmic.obs.va, &gPmic.arb, apid, 0x46, &after) && (after & 0x80)) changed |= bit;
+            return failed();
+        }
+        result |= bit << 8;
+        unsigned waited = 0;
+        if (apid < 0) {
+            // No readable enable (including ldob15). The completed TCS
+            // response is the only acknowledgement available for this vote.
+            changed |= bit;
+            IOSleep(20);
+        } else {
+            observed |= bit;
+            for (; waited < 50; ++waited) {
+                uint8_t en = 0;
+                if (!br_read8(gPmic.obs.va, &gPmic.arb, apid, 0x46, &en) && (en & 0x80)) {
+                    enabled |= bit;
+                    if (!(before & 0x80)) changed |= bit;
+                    break;
+                }
+                IOSleep(1);
+            }
+        }
+        native_wifi_pmic[22] = enabled | (observed << 8) | (waited << 16);
+        if (observed & ~enabled) return failed();
     }
     // The endpoint's DMA runs over the PCIe NoC, whose bus clock manager (SN7) the interconnect driver votes for when the link is brought up (pcie-mem path,
     // always tag); nothing has done that here. Bandwidth in the units of the manager's aux data: vote = ceil(ceil(kBps * width / buswidth) * 1000 / unit), buswidth 16.
-    if (pcie) {
-        QcomRpmhResource bcm;
-        if (!qcom_cmd_db_find(db, kCmdDbSize, "SN7", &bcm)) {
-            uint32_t vote = 0x400;
-            if (bcm.level_count >= 3 && (bcm.levels[0] | (uint32_t)bcm.levels[1] << 16) && bcm.levels[2]) {
-                const uint64_t unit = bcm.levels[0] | (uint32_t)bcm.levels[1] << 16;
-                const uint64_t kBps = 2000000;
-                const uint64_t scaled = (kBps * bcm.levels[2] + 15) / 16;
-                const uint64_t x = (scaled * 1000 + unit - 1) / unit;
-                vote = x < 1 ? 1 : x > 0x3fff ? 0x3fff : (uint32_t)x;
-            }
-            send(bcm.address, 1u << 30 | 1u << 29 | vote << 14 | vote);
-            native_wifi_pon[9] = vote | (bcm.level_count << 16) | 0x80000000u;
-        } else native_wifi_pon[9] = 0x40000000u;
+    if (pcie && on) {
+        uint32_t vote = 0x400;
+        if (bcmSn7.level_count >= 3 && (bcmSn7.levels[0] | (uint32_t)bcmSn7.levels[1] << 16) && bcmSn7.levels[2]) {
+            const uint64_t unit = bcmSn7.levels[0] | (uint32_t)bcmSn7.levels[1] << 16;
+            const uint64_t kBps = 2000000;
+            const uint64_t scaled = (kBps * bcmSn7.levels[2] + 15) / 16;
+            const uint64_t x = (scaled * 1000 + unit - 1) / unit;
+            vote = x < 1 ? 1 : x > 0x3fff ? 0x3fff : (uint32_t)x;
+        }
+        if (!send(bcmSn7.address, 1u << 30 | 1u << 29 | vote << 14 | vote)) return failed();
+        native_wifi_pon[9] = vote | (bcmSn7.level_count << 16) | 0x80000000u;
+        // Linux v6.12 pcie-qcom.c qcom_pcie_icc_init() + drivers/interconnect/qcom/sm8550.c:
+        // "cpu-pcie" path (MASTER_APPSS_PROC -> SLAVE_PCIE_0) traverses GEM_NOC SH1 (enable_mask=1)
+        // and CNOC_MAIN CN0 (enable_mask=1, keepalive=true -> X=1, Y=1, matching QcomCamHw.c).
+        if (!send(bcmSh1.address, kBcmVoteSh1) || !send(bcmCn0.address, kBcmVoteCn0)) return failed();
     }
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
     native_wifi_pmic[23] = uint32_t(ns / 1000000);
     native_wifi_stats[20] = result;
     release(rsc);
-    return shared && result != 0x3f ? -3 : 0;
+    return shared && (result >> 8) != (1u << kRailCount) - 1u ? -3 : 0;
 }
 
 // Wi-Fi holds its vote while PCIe remains live. Bluetooth may power down its
@@ -407,7 +573,8 @@ IOLock *wcnLock() {
     }
     return candidate;
 }
-extern "C" int sheng_wcn_power_get(unsigned radio) {
+int wcnPowerAcquire(unsigned radio, bool *acquired) {
+    if (acquired) *acquired = false;
     if (radio > SHENG_WCN_BLUETOOTH) return EINVAL;
     IOLock *lock = wcnLock(); if (!lock) return ENOMEM;
     IOLockLock(lock);
@@ -419,9 +586,14 @@ extern "C" int sheng_wcn_power_get(unsigned radio) {
         if (native_wifi_pmic[10] != 0 && native_wifi_pmic[10] != 0xff) error = EIO;
     }
     if (!error && powerRails(!gWcnOwners, radio == SHENG_WCN_WLAN)) error = EIO;
-    if (!error) gWcnOwners |= bit;
-    else if (!gWcnOwners) (void)powerRails(true, false, false);
+    if (!error) {
+        gWcnOwners |= bit;
+        if (acquired) *acquired = true;
+    }
     IOLockUnlock(lock); return error;
+}
+extern "C" int sheng_wcn_power_get(unsigned radio) {
+    return wcnPowerAcquire(radio, nullptr);
 }
 extern "C" int sheng_wcn_power_put(unsigned radio) {
     if (radio > SHENG_WCN_BLUETOOTH) return EINVAL;
@@ -1370,10 +1542,27 @@ extern "C" int sheng_wifi_link_l2(int enter) {
     }
     // Re-ensure GDSCs, RCGs, clock branches, and 100 MHz REFCLK are active before host/PHY reinit (qcom_pcie_init_2_7_0 + bringUp).
     volatile uint32_t *g = gcc.va;
-    g[kCollapse / 4] &= ~(1u << 0 | 1u << 3);
-    for (unsigned tries = 0; tries < 100 && (!(g[kGdsc / 4] & (1u << 31)) || !(g[kPhyGdsc / 4] & (1u << 31))); ++tries) IODelay(10);
-    g[kVote8 / 4] |= kVote8Bits;
-    g[kVote0 / 4] |= kVote0Bits;
+    if (!enablePcieGdscs(g)) {
+        const uint32_t g0 = g[kGdsc / 4], c0 = g[(kGdsc + 4u) / 4];
+        const uint32_t g1 = g[kPhyGdsc / 4], c1 = g[(kPhyGdsc + 4u) / 4];
+        release(clkref); release(atu); release(phy); release(gcc);
+        s.stats[5] = s.stats[5] + 1;
+        native_wifi_logf(3, "wifi: PCIe GDSC power-up failed after L2 (pcie %x/%x phy %x/%x); Wi-Fi stays off", g0, c0, g1, c1);
+        return -3;
+    }
+    if (!gccUpdate32(&g[kVote8 / 4], 0u, kVote8Bits) || !gccUpdate32(&g[kVote0 / 4], 0u, kVote0Bits)) {
+        release(clkref); release(atu); release(phy); release(gcc);
+        s.stats[5] = s.stats[5] + 1;
+        native_wifi_logf(3, "wifi: PCIe GCC vote update failed after L2; Wi-Fi stays off");
+        return -4;
+    }
+    uint32_t off = 0;
+    if (!waitPcieBranches(g, off)) {
+        release(clkref); release(atu); release(phy); release(gcc);
+        ++s.stats[5];
+        native_wifi_logf(3, "wifi: PCIe clocks halted after L2 (mask %x); Wi-Fi stays off", off);
+        return -4;
+    }
     clkref.va[0x100 / 4] |= 1u;
     __asm__ volatile("dsb sy" ::: "memory");
     release(clkref);
@@ -1381,7 +1570,7 @@ extern "C" int sheng_wifi_link_l2(int enter) {
     unsigned polls = 0;
     const bool phyReady = pcieHostReinit(g, s.parf.va, gDbi, phy.va, &polls);
     const uint32_t pcsStat = phy.va[wifi_phy::kPcsStatus1 / 4];
-    const uint32_t pipeHalt = g[kBranches[4] / 4];
+    const uint32_t pipeHalt = g[kBranches[4].offset / 4];
     release(phy); release(gcc);
     if (!phyReady) {
         release(atu);
@@ -1882,7 +2071,8 @@ void endpointProbe(volatile uint32_t *a, volatile uint32_t *c, volatile uint32_t
 // Stage 2; the step reached stays in native_wifi_stats[0], a negative value names the step that failed.
 void bringUp(Window &gcc, Window &tlmm) {
     volatile uint32_t *g = gcc.va, *t = tlmm.va;
-    const int rails = sheng_wcn_power_get(SHENG_WCN_WLAN);
+    bool acquired = false;
+    const int rails = wcnPowerAcquire(SHENG_WCN_WLAN, &acquired);
     IOSleep(20);
     if (gPmic.obs.va) {pmicSurvey(true); pmicFind1800(gPmic, native_wifi_ldo + 12);}
     if (rails) {native_wifi_stats[0] = -9; return;}
@@ -1902,13 +2092,30 @@ void bringUp(Window &gcc, Window &tlmm) {
     native_wifi_stats[19] = (t[kClkReq * 0x1000 / 4] & 0xffff) | t[(kClkReq * 0x1000 + 4) / 4] << 16;
     native_wifi_stats[0] = 10;
 
-    // both GDSCs are votable: a set bit in the collapse register (PCIe0 bit 0, PHY bit 3) keeps them collapsed
-    g[kCollapse / 4] &= ~(1u << 0 | 1u << 3);
-    unsigned tries = 0;
-    while (tries++ < 100 && (!(g[kGdsc / 4] & (1u << 31)) || !(g[kPhyGdsc / 4] & (1u << 31)))) IODelay(10);
-    uint32_t power = (g[kGdsc / 4] >> 31) | (g[kPhyGdsc / 4] >> 31) << 1;
+    Window parf = {}, dbi = {}, atu = {}, config = {};
+    auto releaseLinkWindows = [&] {
+        release(config); release(atu); release(dbi); release(parf);
+    };
+    volatile uint32_t *ltssm = nullptr;
+    auto failPreLink = [&](int stage) {
+        if (ltssm) {
+            *ltssm = *ltssm & ~SHENG_PCIE_PARF_LTSSM_EN;
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+        setPin(t, kPerst, 1u | 1u << 9, 0);
+        setPin(t, kWlanEn, 1u | 3u << 6 | 1u << 9, 0);
+        __asm__ volatile("dsb sy" ::: "memory");
+        releaseLinkWindows();
+        const int error = acquired ? sheng_wcn_power_put(SHENG_WCN_WLAN) : 0;
+        native_wifi_stats[0] = static_cast<uint32_t>(stage);
+        native_wifi_logf(3, "wifi: PCIe bring-up failed at %d (power/clocks %x, WLAN release %d)",
+                         stage, native_wifi_stats[11], error);
+    };
+
+    uint32_t power = 0u;
+    const bool gdscOk = enablePcieGdscs(g, &power);
     native_wifi_stats[11] = power;
-    if (power != 3) {native_wifi_stats[0] = -11; return;}
+    if (!gdscOk) return failPreLink(-11);
     native_wifi_stats[0] = 11;
 
     // sources first (an RCG takes a new CFG on CMD bit 0), the pipe mux parked on TCXO until the PHY runs, then the branch votes
@@ -1919,35 +2126,36 @@ void bringUp(Window &gcc, Window &tlmm) {
     waitClear(&g[kAuxRcg / 4], 1u, 100);
     waitClear(&g[kRchngRcg / 4], 1u, 100);
     g[kPipeMux / 4] = (g[kPipeMux / 4] & ~3u) | 2u;
-    g[kVote8 / 4] |= kVote8Bits;
-    g[kVote0 / 4] |= kVote0Bits;
+    if (!gccUpdate32(&g[kVote8 / 4], 0u, kVote8Bits) || !gccUpdate32(&g[kVote0 / 4], 0u, kVote0Bits)) {
+        return failPreLink(-12);
+    }
+    uint32_t off = 0;
+    const bool branchesReady = waitPcieBranches(g, off);
+    native_wifi_stats[11] = power | off << 8;
+    if (!branchesReady) return failPreLink(-12);
     Window clkref = {};
-    if (!mapWindow(clkref, kTcsrClkref, 0x1000)) {native_wifi_stats[0] = -12; return;}
+    if (!mapWindow(clkref, kTcsrClkref, 0x1000)) return failPreLink(-12);
     clkref.va[0x100 / 4] |= 1u;
+    __asm__ volatile("dsb sy" ::: "memory");
     release(clkref);
     IODelay(200);
-    uint32_t off = 0;
-    for (unsigned i = 0; i < sizeof kBranches / sizeof kBranches[0]; ++i)
-        if (g[kBranches[i] / 4] & (1u << 31)) off |= 1u << i;
-    native_wifi_stats[11] = power | off << 8;
-    if (off & ~(1u << 4)) {native_wifi_stats[0] = -12; return;}   // the pipe branch runs only once the PHY drives it
     pulseReset(g, kPcieBcr);
     pulseReset(g, kPhyBcr);
     native_wifi_stats[0] = 12;
 
     // qcom_pcie_init_2_7_0 after its resets, before the PHY powers on (qcom_pcie_host_init): PHY_CTRL's test power-down bit holds the PHY
-    Window parf = {}, dbi = {}, phy = {};
-    if (!mapWindow(parf, kParf, 0x3000) || !mapWindow(dbi, kDbi, 0x1000)) {release(parf); native_wifi_stats[0] = -13; return;}
+    Window phy = {};
+    if (!mapWindow(parf, kParf, 0x3000) || !mapWindow(dbi, kDbi, 0x1000)) return failPreLink(-13);
     volatile uint32_t *f = parf.va, *d = dbi.va;
-    if (!mapWindow(phy, kPhy, 0x2000)) {release(dbi); release(parf); native_wifi_stats[0] = -14; return;}
+    if (!mapWindow(phy, kPhy, 0x2000)) return failPreLink(-14);
     volatile uint32_t *p = phy.va;
     unsigned polls = 0;
     uint8_t hash = 0;
     const bool ready = pcieHostReinit(g, f, d, p, &polls, &hash);
     native_wifi_stats[12] = (p[wifi_phy::kPcsStatus1 / 4] & 0xffffu) | polls << 16;
-    native_wifi_pmic[17] = g[kBranches[4] / 4];
+    native_wifi_pmic[17] = g[kBranches[4].offset / 4];
     release(phy);
-    if (!ready) {release(dbi); release(parf); native_wifi_stats[0] = -14; return;}
+    if (!ready) return failPreLink(-14);
     native_wifi_pon[10] = hash | f[0x2c00 / 4] << 8 | (f[(0x2000 + 4 * hash) / 4] != 0) << 31;   // hash, bypass register, entry written
     native_wifi_stats[7] = d[0];
     native_wifi_stats[0] = 14;
@@ -1957,7 +2165,8 @@ void bringUp(Window &gcc, Window &tlmm) {
     setPin(t, kPerst, 1u | 1u << 9, 1);
     IODelay(1000);
     native_wifi_stats[0] = 15;
-    f[kParfLtssm / 4] |= 1u << 8;
+    ltssm = &f[kParfLtssm / 4];
+    *ltssm = *ltssm | SHENG_PCIE_PARF_LTSSM_EN;
     const uint64_t start = mach_absolute_time();
     unsigned ms = 0;
     for (; ms < 1000; ++ms) {
@@ -1975,18 +2184,16 @@ void bringUp(Window &gcc, Window &tlmm) {
     native_wifi_stats[6] = f[kParfLtssm / 4];
     native_wifi_stats[8] = d[kLinkControl / 4];
     native_wifi_stats[9] = f[kParfPhyCtrl / 4];
-    if (ms == 1000) {release(dbi); release(parf); native_wifi_stats[0] = -16; return;}
+    if (ms == 1000) return failPreLink(-16);
     native_wifi_stats[0] = 16;
 
     // outbound iATU region 0 (unrolled at the ATU base) turns the 1 MiB config window into type 0 accesses to bus 1 device 0
-    Window atu = {}, config = {};
-    if (mapWindow(atu, kAtu, 0x1000) && mapWindow(config, kConfig, 0x1000)) {
-        pcieSetupAtu(atu.va, false);
-        native_wifi_stats[15] = config.va[0];
-        native_wifi_stats[0] = 17;
-        if ((config.va[0] & 0xffff) == 0x17cb) endpointProbe(atu.va, config.va, d);
-    } else native_wifi_stats[0] = -17;
-    release(config); release(atu); release(dbi); release(parf);
+    if (!mapWindow(atu, kAtu, 0x1000) || !mapWindow(config, kConfig, 0x1000)) return failPreLink(-17);
+    pcieSetupAtu(atu.va, false);
+    native_wifi_stats[15] = config.va[0];
+    native_wifi_stats[0] = 17;
+    if ((config.va[0] & 0xffff) == 0x17cb) endpointProbe(atu.va, config.va, d);
+    releaseLinkWindows();
 }
 
 void wifiThread(void *arg, wait_result_t) {
@@ -2000,13 +2207,13 @@ void wifiThread(void *arg, wait_result_t) {
     const uint32_t gdsc = gcc.va[kGdsc / 4];
     native_wifi_stats[3] = gdsc;
     uint32_t off = 0;
-    for (unsigned i = 0; i < sizeof kBranches / sizeof kBranches[0]; ++i)
-        if (gcc.va[kBranches[i] / 4] & (1u << 31)) off |= 1u << i;
+    const bool branchesReady = waitPcieBranches(gcc.va, off, 0u);
     native_wifi_stats[4] = off;
     native_wifi_stats[5] = pinWord(tlmm.va);
     native_wifi_stats[0] = 2;
     if (reinterpret_cast<uintptr_t>(arg) >= 2) {bringUp(gcc, tlmm); release(tlmm); release(gcc); return;}
-    if ((gdsc & (1u << 31)) && !(off & kNeeded) && mapWindow(parf, kParf, 0x3000) && mapWindow(dbi, kDbi, 0x1000)) {
+    if (gdscPoweredOn(gcc.va, kGdsc) && gdscPoweredOn(gcc.va, kPhyGdsc) && branchesReady && !(off & kNeeded) &&
+        mapWindow(parf, kParf, 0x3000) && mapWindow(dbi, kDbi, 0x1000)) {
         native_wifi_stats[6] = parf.va[kParfLtssm / 4];
         native_wifi_stats[9] = parf.va[kParfPhyCtrl / 4];
         native_wifi_stats[7] = dbi.va[0];

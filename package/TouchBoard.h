@@ -1,9 +1,31 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// sheng (SM8550) touch controller board facts and the pure helpers around them. Every constant states its source.
-// Nothing here touches hardware; TouchProbe.cpp owns the MMIO. Host-tested by TouchBoardTests.c.
+// sheng (SM8550) touch controller board facts and shared QUP clock votes. Every constant states its source.
+// Callers own the GCC mapping. The C helpers below are host-tested by TouchBoardTests.c.
 #ifndef SHENG_TOUCH_BOARD_H
 #define SHENG_TOUCH_BOARD_H
 #include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t) __attribute__((weak_import));
+
+// QUP users share the APCS vote page with PCIe and Bluetooth. Only the SoC
+// provider may update device registers. Host fixtures use ordinary memory.
+static inline bool sheng_qup_vote(volatile uint32_t *reg, uint32_t bits) {
+    if (sm8550_gcc_update32) return sm8550_gcc_update32(reg, 0u, bits);
+#ifdef KERNEL
+    return false;
+#else
+    if (!reg) return false;
+    __atomic_fetch_or(reg, bits, __ATOMIC_SEQ_CST);
+    return true;
+#endif
+}
+
+static inline bool sheng_qup_page_vote(uintptr_t page, uint32_t offset, uint32_t bits) {
+    if (!page) return false;
+    return sheng_qup_vote(reinterpret_cast<volatile uint32_t *>(page + (offset & 0xfffu)), bits);
+}
+#endif
 
 // Board DT (build/sheng/sheng.preprocessed.dts): spi4 = wrapper geniqup@ac0000, engine reg 0xa90000 size 0x4000.
 #define TB_QUP_WRAPPER_BASE 0x00ac0000ULL

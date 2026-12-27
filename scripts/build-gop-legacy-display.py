@@ -2,22 +2,51 @@
 """Bind an owned concrete backend to the unchanged original Legacy lifecycle."""
 import hashlib
 import json
+import os
 from pathlib import Path
+import runpy
 import struct
 import subprocess
 import sys
 from kernel_target import ARCH, IOS_VERSION, TRIPLE
-if ARCH != 'arm64' or IOS_VERSION.split('.')[0] != '17':
+# 23F84 lists this recipe but leaves the legacy framebuffer disabled.
+gcc_only = (ARCH == 'arm64e' and IOS_VERSION.split('.')[0] == '26' and
+            os.environ.get('UNIXNU_IPSW_BUILD') == '23F84' and os.environ.get('XNU_NATIVE_LEGACY_DISPLAY', '0') == '0')
+if not gcc_only and (ARCH != 'arm64' or IOS_VERSION.split('.')[0] != '17'):
     raise SystemExit('The legacy display ABI builder only supports arm64 iOS 17. '
                      'Its fixed original addresses and class layout are not qualified for iOS 26.')
 ROOT=Path(__file__).resolve().parents[1];OUT=ROOT/'build/native-legacy-display';OUT.mkdir(parents=True,exist_ok=True)
-sys.path.insert(0,str(ROOT/'kits/XnuPrelink'))
-from native_prelink import macho,backed_offset,exports
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 def run(cmd,**kw):return subprocess.check_output([str(x) for x in cmd],timeout=90,**kw)
 def require(v,why):
     if not v:raise SystemExit(why)
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+# Replay the BSD kernel C record used by QcaBluetooth. The 27-only source
+# storage build normally supplies this command through BootDiagExport.
+soc = ROOT / 'kits/Sm8550Platform'
+gcc_source = soc / 'Sm8550Gcc.c'
+gcc_obj = OUT / 'Sm8550Gcc.o'
+gcc_sources = [gcc_source, soc / 'Sm8550GeniUart.h', soc / 'Sm8550QupDma.h']
+bsd = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json'
+record = json.loads(bsd.read_text().strip().rstrip(','))
+compile_command = runpy.run_path(str(ROOT / 'scripts/build-sheng-source-drivers.py'))['compile_command']
+bt = Path(os.environ.get('QCA_BLUETOOTH_DIR') or ROOT / 'drivers/QcaBluetooth')
+gcc_cmd = compile_command(record, gcc_source, gcc_obj, ['-I', str(ROOT / '.cache/xnu-work/osfmk')], [])
+gcc_cmd += ['-I' + str(d) for d in (bt / 'include', bt / 'src', bt / 'shim', bt / 'out/linux', soc, ROOT / 'kits/ArmSmmu4K')]
+run(gcc_cmd + ['-Wno-sign-compare'], cwd=record['directory'])
+if gcc_only:
+    archive = OUT / 'libSm8550Gcc.a'
+    archive.unlink(missing_ok=True)
+    run(['xcrun', 'ar', 'rcs', archive, gcc_obj])
+    (OUT / 'Sm8550Gcc.json').write_text(json.dumps(dict(
+        source_sha256={str(p.relative_to(ROOT)): sha(p) for p in gcc_sources},
+        archive_sha256=sha(archive)), indent=2) + '\n')
+    print('Built SM8550 GCC only (23F84 legacy display disabled)')
+    sys.exit(0)
+
+sys.path.insert(0,str(ROOT/'kits/XnuPrelink'))
+from native_prelink import macho,backed_offset,exports
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 print(run(['python3',ROOT/'scripts/audit-mobile-graphics-legacy.py'],text=True),end='')
 audit=json.loads((ROOT/'build/display-analysis/mobile-graphics-legacy-abi.json').read_text())
 pure=audit['abstract_slots'];methods=audit['methods']
@@ -259,7 +288,6 @@ wifi_cpp=ROOT/'kits/sheng/WifiProbe.cpp';wifi_obj=touch_dir/'WifiProbe.o'
 # The WiFi network side (interface, registry entries, Apple80211 requests): its classes are registered late, like the brightness service's.
 wifinet_cpp=ROOT/'kits/sheng/WifiNet.cpp';wifinet_obj=touch_dir/'WifiNet.o';wifinet_late=touch_dir/'WifiNet.late.o'
 # The WiFi module (Ath12kWifi): the board code includes its interface header, and its objects join the archive.
-import os
 nativewifi=Path(os.environ.get('ATH12K_WIFI_DIR') or os.environ.get('NATIVE_WIFI_DIR') or ROOT/'drivers/Ath12kWifi')
 require((nativewifi/'include/nw_abi.h').exists(),'Ath12kWifi module directory (set ATH12K_WIFI_DIR)')
 # The audio DSP bring-up (adsp): the driver and its protocol cores (firmware images, SMEM, SMP2P, GLINK, AOSS QMP, RPMh). The
@@ -324,9 +352,9 @@ run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func',
      keyevents/'NativeKeyStoreEvents.o',keyevents_late])
 require(code((keyevents/'NativeKeyStoreEvents.o').read_bytes(),macho((keyevents/'NativeKeyStoreEvents.o').read_bytes()))==
         code(keyevents_late.read_bytes(),macho(keyevents_late.read_bytes())),'Owned event-service instructions unchanged by late init staging')
-run(['xcrun','ar','rcs',archive,late,OUT/'original-bindings.o',OUT/'LegacyDisplayProbe.o',hid_obj,keystore_obj,process_obj,trace_obj,log_obj,reset_obj,
+run(['xcrun','ar','rcs',archive,late,OUT/'original-bindings.o',OUT/'LegacyDisplayProbe.o',hid_obj,keystore_obj,process_obj,trace_obj,log_obj,reset_obj,gcc_obj,
      hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o',keyevents_late,touch_cpp_obj,cpufreq_obj,gpupower_obj,wifi_obj,wifinet_late,adsp_obj,audio_obj,buttons_obj,backlight_obj,dpu_obj,backlight_class_late,battery_obj,battery_class_late,audio_class_late,*touch_objs,*wifi_module_objs])
-sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
+sources=[*gcc_sources,ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
          ROOT/'drivers/GopFramebuffer/NativeLegacyRequest.h',source,hid_source,keystore_source,process_source,trace_source,log_source,reset_source,ROOT/'kits/sheng/BootResetCore.h',ROOT/'kits/sheng/BootUiTraceCore.h',ROOT/'kits/sheng/BootUiTraceDetails.h',
          ROOT/'drivers/ShengHidInput/NativeHidInput.cpp',ROOT/'scripts/build-sheng-hid-input.py',
          ROOT/'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',touch_cpp,cpufreq_cpp,wifi_cpp,adsp_cpp,*adsp_c,audio_cpp,buttons_cpp,backlight_cpp,backlight_class_cpp,*backlight_c,ROOT/'kits/sheng/GeniI2c.h',battery_cpp,battery_class_cpp,ROOT/'kits/sheng/ShengAdsp.h',ROOT/'kits/sheng/ShengAdspQueue.h',ROOT/'kits/sheng/ShengChargeAuth.h',ROOT/'kits/sheng/QcomGlink.h',ROOT/'kits/sheng/ShengBatterySleep.h',ROOT/'kits/sheng/ShengChargeThermal.h',ROOT/'kits/sheng/ShengAdc5Gen3.h',ROOT/'kits/sheng/ShengBattmgr.h',audio_class_cpp,ROOT/'kits/sheng/TouchBoard.h',
