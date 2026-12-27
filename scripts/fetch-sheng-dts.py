@@ -9,7 +9,23 @@ import posixpath
 import re
 import subprocess
 import shutil
+import time
+import urllib.error
 import urllib.request
+
+
+def fetch_url(url, timeout=30, attempts=6):
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as response:
+                return response.read()
+        except urllib.error.HTTPError as error:
+            if error.code not in (429, 502, 503, 504) or attempt == attempts:
+                raise
+        except urllib.error.URLError:
+            if attempt == attempts:
+                raise
+        time.sleep(min(2 ** attempt, 20))
 
 COMMIT = '42f3b40c702abbc37c3a04c95af008cd283aeaf3'
 REPOSITORY = 'https://github.com/ianchb/sm8550-mainline'
@@ -22,7 +38,7 @@ INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])([^>"\n]+)[>"]', re.M)
 def fetch(name):
     destination = ROOT / name
     if not destination.exists() and not destination.is_symlink():
-        data = urllib.request.urlopen(BASE + name, timeout=30).read()
+        data = fetch_url(BASE + name, timeout=30)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
     data = (os.readlink(destination).encode() if destination.is_symlink()
@@ -48,7 +64,7 @@ def fetch(name):
 if __name__ == '__main__':
     pending = {BOARD}
     hashes = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
         while pending:
             results = list(executor.map(fetch, sorted(pending)))
             pending = set()
