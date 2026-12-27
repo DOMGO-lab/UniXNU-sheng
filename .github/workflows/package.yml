@@ -63,7 +63,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -210,12 +210,15 @@ jobs:
 
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup ipsw unifdef zstd openssl@3 glslang
           LLVM_PREFIX=$(brew --prefix llvm)
           LLD_PREFIX=$(brew --prefix lld)
           BISON_PREFIX=$(brew --prefix bison)
+          RUSTUP_PREFIX=$(brew --prefix rustup)
+          export PATH="$RUSTUP_PREFIX/bin:$HOME/.cargo/bin:$PATH"
           # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
+            echo "$RUSTUP_PREFIX/bin"
             echo "$HOME/.cargo/bin"
             echo "$BISON_PREFIX/bin"
           } >> "$GITHUB_PATH"
@@ -352,6 +355,32 @@ jobs:
           if [ "$USES_SEED" = true ] && [ "$INIT_DATA" = true ]; then
             args+=(--init-data)
           fi
+          mkdir -p "$RUNNER_TEMP/pyretry"
+          cat <<'PY' > "$RUNNER_TEMP/pyretry/sitecustomize.py"
+          import time
+          import urllib.error
+          import urllib.request
+
+          _orig_urlopen = urllib.request.urlopen
+
+          def _retry_urlopen(url, data=None, *args, **kwargs):
+              attempts = 6
+              for attempt in range(1, attempts + 1):
+                  try:
+                      return _orig_urlopen(url, data, *args, **kwargs)
+                  except urllib.error.HTTPError as error:
+                      if error.code not in (429, 502, 503, 504) or attempt == attempts or data is not None:
+                          raise
+                      if error.fp is not None:
+                          error.close()
+                  except urllib.error.URLError:
+                      if attempt == attempts or data is not None:
+                          raise
+                  time.sleep(min(2 ** attempt, 20))
+
+          urllib.request.urlopen = _retry_urlopen
+          PY
+          export PYTHONPATH="$RUNNER_TEMP/pyretry${PYTHONPATH:+:$PYTHONPATH}"
           scripts/package.sh "${args[@]}"
 
       - uses: actions/cache/save@v4
