@@ -1,5 +1,5 @@
 [[source]]
 kind = "soc"
 name = "sm8550"
-git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
-commit = "507be685956d29a7e0f256f44547b732618c5375"
+git = "https://github.com/zus12873/UniXNU-sm8550-common.git"
+commit = "e19e322af16b46167c29ea756c4f401edacb433c"
