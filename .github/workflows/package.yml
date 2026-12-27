@@ -357,6 +357,8 @@ jobs:
           fi
           mkdir -p "$RUNNER_TEMP/pyretry"
           cat <<'PY' > "$RUNNER_TEMP/pyretry/sitecustomize.py"
+          import random
+          import sys
           import time
           import urllib.error
           import urllib.request
@@ -364,19 +366,26 @@ jobs:
           _orig_urlopen = urllib.request.urlopen
 
           def _retry_urlopen(url, data=None, *args, **kwargs):
-              attempts = 6
+              attempts = 12
+              target = url.full_url if isinstance(url, urllib.request.Request) else str(url)
               for attempt in range(1, attempts + 1):
                   try:
                       return _orig_urlopen(url, data, *args, **kwargs)
                   except urllib.error.HTTPError as error:
                       if error.code not in (429, 502, 503, 504) or attempt == attempts or data is not None:
                           raise
+                      retry_after = error.headers.get('Retry-After') if error.headers else None
                       if error.fp is not None:
                           error.close()
-                  except urllib.error.URLError:
+                      delay = int(retry_after) if retry_after and retry_after.isdigit() else min(2 ** attempt, 30)
+                      delay = min(delay, 60) + random.uniform(0.5, 3.0)
+                      sys.stderr.write(f'[pyretry] HTTP {error.code} on {target} (attempt {attempt}/{attempts}), sleeping {delay:.1f}s\n')
+                  except urllib.error.URLError as error:
                       if attempt == attempts or data is not None:
                           raise
-                  time.sleep(min(2 ** attempt, 20))
+                      delay = min(2 ** attempt, 30) + random.uniform(0.5, 3.0)
+                      sys.stderr.write(f'[pyretry] URLError {error.reason} on {target} (attempt {attempt}/{attempts}), sleeping {delay:.1f}s\n')
+                  time.sleep(delay)
 
           urllib.request.urlopen = _retry_urlopen
           PY
