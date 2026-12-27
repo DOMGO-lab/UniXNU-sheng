@@ -348,6 +348,32 @@ jobs:
           echo "NativeMetal HEAD: $(git -C ../NativeMetal rev-parse HEAD)"
           echo "UniXNU     HEAD: $(git -C ../UniXNU rev-parse HEAD)"
           echo "uefi-sheng HEAD: $(git -C ../uefi-sheng rev-parse HEAD)"
+          mkdir -p "$RUNNER_TEMP/pyretry"
+          cat <<'PY' > "$RUNNER_TEMP/pyretry/sitecustomize.py"
+          import time
+          import urllib.error
+          import urllib.request
+
+          _orig_urlopen = urllib.request.urlopen
+
+          def _retry_urlopen(url, data=None, *args, **kwargs):
+              attempts = 6
+              for attempt in range(1, attempts + 1):
+                  try:
+                      return _orig_urlopen(url, data, *args, **kwargs)
+                  except urllib.error.HTTPError as error:
+                      if error.code not in (429, 502, 503, 504) or attempt == attempts or data is not None:
+                          raise
+                      if error.fp is not None:
+                          error.close()
+                  except urllib.error.URLError:
+                      if attempt == attempts or data is not None:
+                          raise
+                  time.sleep(min(2 ** attempt, 20))
+
+          urllib.request.urlopen = _retry_urlopen
+          PY
+          export PYTHONPATH="$RUNNER_TEMP/pyretry${PYTHONPATH:+:$PYTHONPATH}"
           scripts/package.sh "${args[@]}"
 
       - uses: actions/cache/save@v4
