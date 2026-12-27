@@ -646,11 +646,13 @@ lid_clamshell gClamshell = LID_CLAMSHELL_INIT;   // the keyboard thread's only
 #endif
 }  // namespace
 extern "C" void sheng_touch_lid_changed(void) __attribute__((weak_import));
+extern "C" void sheng_sleep_note_lid_state(bool closed) __attribute__((weak_import)); // ShengSleep.cpp
 extern "C" void sheng_backlight_lid(bool closed) __attribute__((weak_import));   // AppleARMBacklight.cpp
 namespace {
 
 void publishLid(bool closed, bool changed) {
     __atomic_store_n(&native_keyboard_lid_closed, closed ? 1u : 0u, __ATOMIC_RELEASE);
+    if (changed && sheng_sleep_note_lid_state) sheng_sleep_note_lid_state(closed);
     if (changed && sheng_touch_lid_changed) sheng_touch_lid_changed();
     if (changed) IOLog("sheng keyboard: lid %s\n", closed ? "closed" : "open");
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -660,10 +662,11 @@ void publishLid(bool closed, bool changed) {
     if (!root) return;
     const lid_clamshell_message message = lid_clamshell_step(&gClamshell, closed);
     if (message == LidClamshellNone) return;
-    // An open lid is sent with kIOPMSetValue (1 << 16, IOPMPrivate.h): the power manager then counts it as user input, which turns a dark
-    // wake from platform sleep into a full one and wakes the display, as a lid opening does on a Mac.
+    // Gate kIOPMSetValue on WakeOnClamshell policy so opening the lid with WakeOnClamshell=0 does not force-wake dark wake.
     constexpr uint32_t kSetValue = 1u << 16;
-    root->receivePowerNotification(message == LidClamshellClosed ? kIOPMClamshellClosed : kIOPMClamshellOpened | kSetValue);
+    const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
+    const uint32_t openMsg = wakeOnLid ? (kIOPMClamshellOpened | kSetValue) : kIOPMClamshellOpened;
+    root->receivePowerNotification(message == LidClamshellClosed ? kIOPMClamshellClosed : openMsg);
     IOLog("sheng keyboard: clamshell %s sent to the power manager\n", message == LidClamshellClosed ? "closed" : "open");
     // macOS leaves the built-in panel to the clamshell sleep, and the panel has no power switch: the backlight driver darkens it (LidClamshell.h).
     if (sheng_backlight_lid) sheng_backlight_lid(message == LidClamshellClosed);

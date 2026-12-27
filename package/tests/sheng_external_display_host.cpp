@@ -8,6 +8,8 @@
 #include "../ShengDpCore.h"
 #include "NativeLegacyRequest.h"
 
+using UInt32 = uint32_t;
+using AbsoluteTime = uint64_t;
 using IOByteCount = uint64_t;
 using addr64_t = uint64_t;
 using IOReturn = int;
@@ -72,7 +74,8 @@ void syncUbwcDiag() {}
 #include "external-helpers.inc"
 
 uint32_t native_ufs_dpu_state = 1u << 31;
-static bool unmapOk = true, stopOk = true, clockOk = true, sinkOn = true;
+static bool unmapOk = true, stopOk = true, clockOk = true, sinkOn = true, sinkPowerOk = true;
+static unsigned sinkPowerOnAttempts = 0;
 static unsigned maps, unmaps, blanks, submits;
 uint32_t native_ufs_dpu_map(unsigned k, const uint64_t *p, unsigned) {
     if (!p) {
@@ -125,21 +128,32 @@ unsigned sheng_dp_get_modes(ShengDpTiming *out, unsigned count) {
 }
 uint32_t sheng_dp_max_pclk_khz() { return 270000; }
 static ShengDpTiming resumeMode;
+static ShengDpTiming selectedMode;
 bool sheng_dp_get_resume_mode(ShengDpTiming *out) {
     if (!resumeMode.h_active) return false;
     *out = resumeMode;
+    return true;
+}
+bool sheng_dp_get_selected_mode(ShengDpTiming *out) {
+    if (!selectedMode.h_active) return false;
+    *out = selectedMode;
     return true;
 }
 bool sheng_dp_get_active_mode(ShengDpTiming *) { return false; }
 static ShengDpTiming lastStart;
 bool sheng_dp_commit_resume_mode(void *ctx, uint64_t token) {
     if (!active || !sheng_dp_hotplug_current(ctx, token)) return false;
+    selectedMode = {};
     resumeMode = lastStart;
     return true;
 }
 bool native_legacy_set_refresh_properties(void *);
+static uint64_t hostNowNs = 0;
+static bool useHostClock = false;
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
-uint64_t mach_absolute_time() { return frame; }
+uint64_t mach_absolute_time() { return useHostClock ? hostNowNs : frame; }
+uint64_t mach_continuous_time() { return useHostClock ? hostNowNs : frame; }
+void native_legacy_vsync_notify(void *, uint64_t, uint64_t, uint64_t) {}
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 bool sheng_dp_dpu_is_active() { return active; }
 bool sheng_dp_dpu_stop() { if (stopOk) active = pending = false; return stopOk; }
@@ -149,9 +163,15 @@ bool sheng_dp_dpu_start_checked(const ShengDpTiming *mode, uint32_t, uint32_t, b
     ++starts;
     lastStart = *mode;
     active = startOk;
+    if (stopOk && startOk) selectedMode = {};
     return stopOk && startOk;
 }
-bool sheng_dp_set_sink_power(bool on) { return sinkOn = on; }
+bool sheng_dp_set_sink_power(bool on) {
+    if (on) ++sinkPowerOnAttempts;
+    if (on && !sinkPowerOk) return false;
+    sinkOn = on;
+    return true;
+}
 bool sheng_dp_dpu_flush_pending() { return pending; }
 uint32_t sheng_dp_dpu_frame_count() {
     if (changeDuringSubmit) { entry.pixelPitch += 256; changeDuringSubmit = false; }
@@ -178,9 +198,34 @@ bool sheng_dp_dpu_flip(uint32_t, uint32_t, unsigned, unsigned, bool black) {
 }
 struct Timer {
     bool armed = false;
-    void setTimeoutMS(unsigned) { armed = true; }
-    void setTimeoutUS(unsigned) { armed = true; }
-    void cancelTimeout() { armed = false; }
+    uint64_t deadline = 0;
+    unsigned sets = 0;
+    uint64_t preemptNs = 0;
+    bool failNextWake = false;
+    void setTimeoutMS(unsigned ms) {
+        if (useHostClock && preemptNs) hostNowNs += preemptNs;
+        armed = true;
+        deadline = mach_absolute_time() + static_cast<uint64_t>(ms) * 1000000ull;
+        ++sets;
+    }
+    void setTimeoutUS(unsigned us) {
+        if (useHostClock && preemptNs) hostNowNs += preemptNs;
+        armed = true;
+        deadline = mach_absolute_time() + static_cast<uint64_t>(us) * 1000ull;
+        ++sets;
+    }
+    IOReturn wakeAtTime(AbsoluteTime abstime) {
+        if (useHostClock && preemptNs) hostNowNs += preemptNs;
+        if (failNextWake) {
+            failNextWake = false;
+            return kIOReturnNotReady;
+        }
+        armed = true;
+        deadline = abstime;
+        ++sets;
+        return kIOReturnSuccess;
+    }
+    void cancelTimeout() { armed = false; deadline = 0; }
 };
 using IOTimerEventSource = Timer;
 struct Gate {
@@ -268,7 +313,7 @@ struct External : IOMobileFramebufferLegacy {
     SwapInfo swapInfo[kSwapInfoRing]{};
     unsigned swapInfoRead = 0, swapInfoWrite = 0;
     const OriginalLegacySwapRequest *reportRequest = nullptr;
-    bool blankNeeded = false, pmOff = false, stopPending = false;
+    bool blankNeeded = false, pmOff = false, stopPending = false, sinkPowerOnNeeded = false;
     ShengDpTiming activeMode{}, modes[kExtMaxModes]{};
     unsigned modeCount = 2, activeModeIdx = 0, activeTimingID = kExtTimingBase, vsyncHz = 60;
     unsigned properties = 0, dimensions = 0, announcements = 0;
@@ -303,20 +348,27 @@ struct External : IOMobileFramebufferLegacy {
         ++announcements;
     }
     bool publishIoavProperties(unsigned selected) {
-        assert(selected == (resumeMode.h_active == 1920 ? 0u : 1u));
+        const uint32_t wantW = selectedMode.h_active ? selectedMode.h_active : resumeMode.h_active;
+        assert(selected == (wantW == 1920 ? 0u : 1u));
         if (invalidateAtEdid) ++generation;
         return edidOk;
     }
     Gate gate{this}, *hotplugGate = &gate;
-    Timer *vsyncFallbackTimer = nullptr;
+    Timer vsyncFallback, *vsyncFallbackTimer = &vsyncFallback;
+    bool vsyncWantedFlag = false;
+    bool vsyncWanted() const { return vsyncWantedFlag; }
+    uint64_t lastVsyncSent = 0;
     unsigned directRetries = 0;
     const OriginalLegacySwapRequest *directRetryFor = nullptr;
     uint64_t hwVblankAbs = 0, vsyncInterval = 16;
-    void armFallbackVsync() {}
     uint64_t pages[2]{}, *pageList = pages, directClock = 0;
     uint32_t activeWidth = 2, activeHeight = 2, scratchIova = 0x7000000, scratchStride = 8, scratchBytes = 32;
     IOMemoryMap scratch, *scratchBuf = &scratch;
-    Timer fence, latch, *fenceTimer = &fence, *latchTimer = &latch;
+    Timer fence, latch, sinkPower, *fenceTimer = &fence, *latchTimer = &latch, *sinkPowerTimer = &sinkPower;
+    bool fallbackTimerArmed = false;
+    uint64_t fallbackTimerDeadlineAbs = 0;
+    bool sinkPowerRetryStamped = false;
+    uint64_t lastSinkPowerRetryAbs = 0;
     int shownSlot = -1, pendingSlot = -1;
     bool latchArmed = false, logicalPM = true, connected = true, transferred = false, fenceCaptured = false;
     uint64_t connectedGeneration = generation;
@@ -331,10 +383,10 @@ struct External : IOMobileFramebufferLegacy {
         return true;
     }
     const OriginalLegacySwapRequest *pendingSwapRequest() { return head; }
-    bool dispClockReady() { return clockOk; }
+    bool dispClockReady(uint64_t = 0) const { return clockOk; }
     bool gpuWrote(const OriginalLegacySwapRequest *) { return true; }
     bool ensureScratch(unsigned, unsigned) { return true; }
-    void kickSwapQueue() { ++kicks; kickOnce(); }
+    void kickSwapQueue() { armFallbackVsync(); ++kicks; kickOnce(); }
     void confirm() { ++frame; pending = false; checkLatchComplete(); }
 };
 
@@ -386,6 +438,245 @@ static void failuresAndPower() {
     assert(s.wires && sinkOn);
     d.confirm();
     assert(!sinkOn && d.shownSlot == -1 && !d.latchArmed && !d.transferred && releases == before + 1);
+    // R8-M1: transient clock unavailability during setPowerOnGate(true) defers and retries D3->D0 power-on
+    // via dedicated sinkPowerTimer, surviving clear_up_swap_queue_gated(), cancelTransfers(), and live mode restart.
+    clockOk = false;
+    d.setPowerOnGate(true);
+    assert(!d.pmOff && !sinkOn && d.sinkPowerOnNeeded && d.sinkPower.armed && !d.latch.armed);
+    d.clear_up_swap_queue_gated();
+    assert(d.sinkPowerOnNeeded && d.sinkPower.armed);
+    d.cancelTransfers();
+    assert(d.sinkPowerOnNeeded && d.sinkPower.armed);
+    // Live mode restart while sink power-on is still failing keeps sinkPowerTimer armed.
+    clockOk = true;
+    sinkPowerOk = false;
+    d.modes[0].h_active = d.modes[0].v_active = 2;
+    d.modes[0].refresh_hz = 60;
+    d.activeMode = d.modes[0];
+    d.modes[1].h_active = 1280;
+    d.modes[1].v_active = 720;
+    d.modes[1].refresh_hz = 50;
+    d.modes[1].pixel_clock_khz = 74250;
+    assert(d.setDigitalOutMode(kExtColorID, kExtTimingBase + 1) == kIOReturnSuccess);
+    assert(!sinkOn && d.sinkPowerOnNeeded && d.sinkPower.armed);
+    sinkPowerOk = true;
+    d.sinkPowerTimerFired(&d, &d.sinkPower);
+    assert(sinkOn && !d.sinkPowerOnNeeded && !d.sinkPower.armed);
+    // Restore 2x2 mode for remaining checks.
+    assert(d.setDigitalOutMode(kExtColorID, kExtTimingBase) == kIOReturnSuccess);
+    // Fallback when sinkPowerTimer allocation failed: latchTimer carries D3->D0 retry and survives clear/cancel.
+    d.setPowerOnGate(false);
+    d.confirm();
+    assert(!sinkOn);
+    d.sinkPowerTimer = nullptr;
+    clockOk = false;
+    d.setPowerOnGate(true);
+    assert(!sinkOn && d.sinkPowerOnNeeded && d.latch.armed);
+    d.clear_up_swap_queue_gated();
+    assert(d.sinkPowerOnNeeded && d.latch.armed);
+    d.cancelTransfers();
+    assert(d.sinkPowerOnNeeded && d.latch.armed);
+    clockOk = true;
+    d.latchTimerFired(&d, &d.latch);
+    assert(sinkOn && !d.sinkPowerOnNeeded);
+    d.sinkPowerTimer = &d.sinkPower;
+    // R8-M1 (final vsyncFallbackTimer fallback with vsyncWanted()==false): when both sinkPowerTimer
+    // and latchTimer are unavailable and no vsync subscribers exist, D3->D0 and stopPipe() MUST still
+    // arm and rearm vsyncFallbackTimer until hardware recovers.
+    d.setPowerOnGate(false);
+    d.confirm();
+    assert(!sinkOn);
+    d.sinkPowerTimer = nullptr;
+    d.latchTimer = nullptr;
+    d.vsyncWantedFlag = false;
+    d.vsyncFallback.armed = false;
+    clockOk = false;
+    d.setPowerOnGate(true);
+    assert(!sinkOn && d.sinkPowerOnNeeded && d.vsyncFallback.armed);
+    d.vsyncFallback.armed = false;
+    d.fallbackVsyncFired(&d, &d.vsyncFallback);
+    assert(!sinkOn && d.sinkPowerOnNeeded && d.vsyncFallback.armed); // rearmed despite !vsyncWanted()
+    clockOk = true;
+    d.vsyncFallback.armed = false;
+    d.fallbackVsyncFired(&d, &d.vsyncFallback);
+    assert(sinkOn && !d.sinkPowerOnNeeded && !d.vsyncFallback.armed);
+    // Deferred stopPipe() polling via vsyncFallbackTimer when latchTimer is unavailable and !vsyncWanted().
+    stopOk = false;
+    assert(!d.stopPipe() && d.stopPending && d.vsyncFallback.armed);
+    d.vsyncFallback.armed = false;
+    d.fallbackVsyncFired(&d, &d.vsyncFallback);
+    assert(d.stopPending && d.vsyncFallback.armed); // rearmed while stop still pending
+    stopOk = true;
+    d.vsyncFallback.armed = false;
+    d.fallbackVsyncFired(&d, &d.vsyncFallback);
+    assert(!d.stopPending && !d.vsyncFallback.armed);
+    // Deferred stopPipe() polling via sinkPowerTimer when both latchTimer and vsyncFallbackTimer are unavailable.
+    d.vsyncFallbackTimer = nullptr;
+    d.sinkPowerTimer = &d.sinkPower;
+    d.sinkPower.armed = false;
+    stopOk = false;
+    assert(!d.stopPipe() && d.stopPending && d.sinkPower.armed);
+    d.setPowerOnGate(false); // must not cancel sinkPowerTimer while it polls stopPending
+    assert(d.stopPending && d.sinkPower.armed);
+    stopOk = true;
+    d.sinkPower.armed = false;
+    d.sinkPowerTimerFired(&d, &d.sinkPower);
+    assert(!d.stopPending && !d.sinkPower.armed);
+    d.latchTimer = &d.latch;
+    d.vsyncFallbackTimer = &d.vsyncFallback;
+    // R8-M1 (deadline-aware starvation test): only vsyncFallbackTimer is available (!sinkPowerTimer && !latchTimer),
+    // !vsyncWanted(), sink is in D3, and repeated swaps arrive every 16.7 ms via kickSwapQueue().
+    // Each kickSwapQueue() calls armFallbackVsync() and fails in kickOnce() before ensureSinkPowerOn(),
+    // yet the original 20 ms D0 deadline MUST NOT be pushed back and fires on time once AUX recovers.
+    {
+        External df;
+        useHostClock = true;
+        hostNowNs = 100000000ull; // t0 = 100 ms
+        df.setPowerOnGate(false);
+        df.confirm();
+        assert(!sinkOn);
+        df.sinkPowerTimer = nullptr;
+        df.latchTimer = nullptr;
+        df.vsyncWantedFlag = false;
+        df.cancelFallbackTimer();
+        sinkPowerOk = false;
+        df.setPowerOnGate(true);
+        const uint64_t wantDeadline = hostNowNs + 20000000ull; // 120 ms
+        assert(!sinkOn && df.sinkPowerOnNeeded && df.vsyncFallback.armed && df.vsyncFallback.deadline == wantDeadline);
+        const unsigned setsAtArm = df.vsyncFallback.sets;
+        // Repeated compositor swap kicks every 16.7 ms (at 116.7 ms, 118 ms, 119.5 ms) must NOT postpone deadline!
+        sinkPowerOk = true;
+        for (uint64_t dt : {16700000ull, 1300000ull, 1500000ull}) {
+            hostNowNs += dt;
+            assert(hostNowNs < wantDeadline);
+            assert(df.enqueue(&req));
+            df.kickSwapQueue();
+            assert(!df.head && !sinkOn && df.sinkPowerOnNeeded);
+            assert(df.vsyncFallback.armed && df.vsyncFallback.deadline == wantDeadline && df.vsyncFallback.sets == setsAtArm);
+        }
+        // Advance to deadline (120 ms) and fire the timer -> D0 recovers without starvation!
+        hostNowNs = wantDeadline;
+        df.vsyncFallback.armed = false;
+        df.fallbackVsyncFired(&df, &df.vsyncFallback);
+        assert(sinkOn && !df.sinkPowerOnNeeded && !df.vsyncFallback.armed && !df.fallbackTimerArmed);
+
+        // Verify a strictly sooner deadline CAN still advance an existing later deadline (e.g. 100 ms -> 20 ms),
+        // AND R12-m2: preemption between comparison and wakeAtTime() preserves exact wantDeadline (never pushed past 100 ms),
+        // and failed wakeAtTime() leaves cached armed state unchanged.
+        hostNowNs = 100000000ull; // t = 100 ms
+        df.scheduleFallbackTimerUS(100000u); // deadline = 200 ms
+        const uint64_t lateDeadline = hostNowNs + 100000000ull;
+        assert(df.vsyncFallback.armed && df.vsyncFallback.deadline == lateDeadline);
+        hostNowNs = 166000000ull; // t = 166 ms -> 33.333 ms nominal = 199.333 ms < 200 ms
+        df.vsyncFallback.preemptNs = 2000000ull; // 2 ms preemption right before wakeAtTime()
+        df.scheduleFallbackTimerUS(33333u);
+        df.vsyncFallback.preemptNs = 0;
+        assert(hostNowNs == 168000000ull);
+        assert(df.vsyncFallback.armed && df.vsyncFallback.deadline == 199333000ull &&
+               df.fallbackTimerDeadlineAbs == 199333000ull && df.vsyncFallback.deadline < lateDeadline);
+        // Failed wakeAtTime() must NOT overwrite cached deadline/armed state.
+        df.vsyncFallback.failNextWake = true;
+        df.scheduleFallbackTimerUS(10000u); // would be 178 ms, but wakeAtTime fails
+        assert(df.fallbackTimerArmed && df.fallbackTimerDeadlineAbs == 199333000ull &&
+               df.vsyncFallback.deadline == 199333000ull);
+        df.cancelFallbackTimer();
+        // Failed initial wakeAtTime() leaves fallbackTimerArmed == false.
+        df.vsyncFallback.failNextWake = true;
+        df.scheduleFallbackTimerUS(20000u);
+        assert(!df.fallbackTimerArmed && !df.vsyncFallback.armed && df.fallbackTimerDeadlineAbs == 0);
+        useHostClock = false;
+    }
+    // R12-m3: when sinkPowerTimer is unavailable and latchTimer is borrowed for D0 retries,
+    // a swap arriving while AUX fails MUST defer submission (keeping request queued, !latchArmed,
+    // latchTimer armed for D0 retry); once AUX recovers, latchTimerFired() turns sink D0 on and
+    // calls kickSwapQueue() which submits and completes the queued swap!
+    {
+        External db;
+        active = true;
+        db.sinkPowerTimer = nullptr;
+        db.setPowerOnGate(false);
+        db.confirm();
+        assert(!sinkOn);
+        sinkPowerOk = false;
+        db.setPowerOnGate(true);
+        assert(!sinkOn && db.sinkPowerOnNeeded && db.latch.armed && !db.latchArmed);
+        assert(db.enqueue(&req));
+        db.kickOnce();
+        assert(db.head == &req && !db.latchArmed && !pending && !sinkOn && db.sinkPowerOnNeeded && db.latch.armed);
+        assert(db.failed == 0 && db.finished == 0);
+        // AUX recovers -> borrowed latchTimer fires -> turns sink D0 on and kicks the queued swap!
+        const auto savedReleases = releases, savedNotifications = notifications;
+        sinkPowerOk = true;
+        db.latch.armed = false;
+        db.latchTimerFired(&db, &db.latch);
+        assert(sinkOn && !db.sinkPowerOnNeeded && db.latchArmed && db.latchRequest == &req && pending);
+        db.confirm();
+        assert(!db.latchArmed && db.finished == 1 && db.failed == 0 && releases == savedReleases + 1);
+        db.releaseDirectSlots();
+        releases = savedReleases;
+        notifications = savedNotifications;
+    }
+    // R13-m3: when latchTimer is the SOLE available retry timer (!sinkPowerTimer && !vsyncFallbackTimer)
+    // and is already armed for a stalled latch/blank (frame counter stalled / flush pending),
+    // PM power-on AUX failure MUST still be retried from checkLatchComplete() at ~20 ms cadence
+    // while preserving latchArmed and scanout-slot ownership.
+    {
+        External dl;
+        active = true;
+        useHostClock = true;
+        hostNowNs = 200000000ull; // t = 200 ms
+        dl.sinkPowerTimer = nullptr;
+        dl.vsyncFallbackTimer = nullptr;
+        assert(dl.enqueue(&req));
+        dl.kickOnce();
+        assert(dl.latchArmed && dl.latchRequest == &req && pending && dl.pendingSlot >= 0);
+        const int stalledSlot = dl.pendingSlot;
+        sinkOn = false;
+        sinkPowerOk = false;
+        sinkPowerOnAttempts = 0;
+        dl.setPowerOnGate(true);
+        assert(!sinkOn && dl.sinkPowerOnNeeded && dl.latchArmed && dl.pendingSlot == stalledSlot && sinkPowerOnAttempts == 1u);
+        // Polls before 20 ms elapse must NOT hammer AUX (cadence preserved).
+        sinkPowerOk = true;
+        hostNowNs += 5000000ull; // +5 ms
+        dl.checkLatchComplete();
+        assert(!sinkOn && dl.sinkPowerOnNeeded && dl.latchArmed && dl.pendingSlot == stalledSlot && sinkPowerOnAttempts == 1u);
+        hostNowNs += 10000000ull; // +15 ms total
+        dl.checkLatchComplete();
+        assert(!sinkOn && dl.sinkPowerOnNeeded && dl.latchArmed && dl.pendingSlot == stalledSlot && sinkPowerOnAttempts == 1u);
+        // At >= 20 ms, stalled latch poll services D0 recovery while preserving latchArmed & pendingSlot!
+        hostNowNs += 5000000ull; // +20 ms total
+        dl.checkLatchComplete();
+        assert(sinkOn && !dl.sinkPowerOnNeeded && dl.latchArmed && dl.pendingSlot == stalledSlot &&
+               dl.latchRequest == &req && dl.latch.armed && sinkPowerOnAttempts == 2u);
+        useHostClock = false;
+        const auto savedReleases = releases, savedNotifications = notifications;
+        dl.confirm();
+        assert(!dl.latchArmed && dl.shownSlot == stalledSlot && dl.finished == 1);
+        dl.releaseDirectSlots();
+        releases = savedReleases;
+        notifications = savedNotifications;
+    }
+    // R10-B1: disconnected setPowerOnGate() returns before touching sinkPowerTimer.
+    d.connected = false;
+    d.sinkPower.armed = true;
+    d.setPowerOnGate(false);
+    assert(!d.sinkPowerOnNeeded && d.sinkPower.armed); // untouched while disconnected
+    d.sinkPower.armed = false;
+    d.connected = true;
+    active = true;
+    // setPowerOnGate(true) arriving while stopPending=true still schedules D3->D0 once stopPipe() completes.
+    d.setPowerOnGate(false);
+    d.confirm();
+    assert(!sinkOn);
+    stopOk = false;
+    assert(!d.stopPipe() && d.stopPending);
+    d.setPowerOnGate(true);
+    assert(d.sinkPowerOnNeeded && !sinkOn);
+    stopOk = true;
+    d.checkLatchComplete();
+    assert(!d.stopPending && sinkOn && !d.sinkPowerOnNeeded);
+    active = true;
     d.setPowerOnGate(true);
     assert(sinkOn);
     assert(d.enqueue(&req));
@@ -750,6 +1041,34 @@ static void initialPlug() {
     d.kickOnce();
     assert(!d.head && d.failed == 1 && !d.finished && !d.latchArmed && !pending);
     assert(blanks == before && releases == reports);
+    d.dpHotplugCallback(false, &d, ++generation);
+
+    // R21-m1: one-shot explicit mode selection (control(1,7)) overrides EDID preferred mode (1280x720)
+    // and stale/cleared resumeMode, survives a transient start failure, and is consumed on activation.
+    resumeMode = {};
+    selectedMode = {148500, 1920, 280, 88, 44, 1080, 45, 4, 5, 60, 0, 0, 0};
+    startOk = false;
+    plug();
+    startOk = true;
+    assert(!d.connected && lastStart.h_active == 1920 && selectedMode.h_active == 1920);
+    plug();
+    assert(active && d.connected && lastStart.h_active == 1920 && lastStart.v_active == 1080);
+    assert(d.activeWidth == 1920 && d.activeHeight == 1080 && d.publicWidth == 1920 && d.publicHeight == 1080);
+    assert(selectedMode.h_active == 0);
+    checkMode(0, 60);
+    d.dpHotplugCallback(false, &d, ++generation);
+    // Subsequent plug without explicit selection reverts to EDID preferred 1280x720 when resumeMode is clear.
+    resumeMode = {};
+    plug();
+    assert(active && d.connected && d.activeWidth == 1280 && d.activeHeight == 720);
+    checkMode(1, 50);
+    // Explicit selection also overrides an active resumeMode (1280x720 -> 1920x1080).
+    d.dpHotplugCallback(false, &d, ++generation);
+    assert(resumeMode.h_active == 1280);
+    selectedMode = {148500, 1920, 280, 88, 44, 1080, 45, 4, 5, 60, 0, 0, 0};
+    plug();
+    assert(active && d.connected && d.activeWidth == 1920 && d.activeHeight == 1080 && selectedMode.h_active == 0);
+    checkMode(0, 60);
     d.dpHotplugCallback(false, &d, ++generation);
 }
 

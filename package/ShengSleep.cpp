@@ -53,7 +53,18 @@ extern "C" void sheng_keyboard_sleep_quiesce(void) __attribute__((weak_import));
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import));   // WifiAwdl.cpp
 extern "C" void sheng_wifi_sleep_radio(int sleeping) __attribute__((weak_import));          // WifiNet.cpp
 extern "C" void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));   // ShengDisplayStandby.cpp
+extern "C" void sheng_display_standby_sleep_quiesce_gen(uint32_t sleep_gen) __attribute__((weak_import)); // ShengDisplayStandby.cpp
+extern "C" bool sheng_display_standby_is_quiesced(void) __attribute__((weak_import));      // ShengDisplayStandby.cpp
+extern "C" bool sheng_display_standby_hw_busy(void) __attribute__((weak_import));          // ShengDisplayStandby.cpp
+extern "C" bool sheng_display_standby_unsafe(void) __attribute__((weak_import));           // ShengDisplayStandby.cpp
+extern "C" bool sheng_display_standby_active_requires_quiesce(void) __attribute__((weak_import)); // ShengDisplayStandby.cpp
+extern "C" bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));                 // ShengDp.cpp
+extern "C" bool sheng_dp_sleep_quiesce_failed(void) __attribute__((weak_import));          // ShengDp.cpp
+extern "C" bool sheng_dp_hw_owned(void) __attribute__((weak_import));                      // ShengDp.cpp
+extern "C" int sheng_display_standby_control(int set, int value) __attribute__((weak_import)); // ShengDisplayStandby.cpp
+extern "C" uint32_t sheng_display_standby_wake_gen(void) __attribute__((weak_import));    // ShengDisplayStandby.cpp
 extern "C" void sheng_display_standby_wake_async(void) __attribute__((weak_import));      // ShengDisplayStandby.cpp
+extern "C" void sheng_backlight_reconcile_wake(uint32_t wake_gen) __attribute__((weak_import)); // AppleARMBacklight.cpp
 extern "C" void sheng_battery_sleep_quiesce(void) __attribute__((weak_import));             // ShengBattery.cpp
 extern "C" void sheng_battery_sleep_wake(void) __attribute__((weak_import));                // ShengBattery.cpp
 extern "C" void sheng_dp_sleep_quiesce(void) __attribute__((weak_import));                // ShengDp.cpp
@@ -66,6 +77,7 @@ extern "C" int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__(
 extern "C" int sheng_panel_power_control(int set, int value);      // ShengPanelPower.cpp (same archive)
 extern "C" volatile uint32_t sheng_wifi_sleep_off_enabled;         // WifiNet.cpp (same archive)
 extern "C" void sheng_sleep_system_prepare(int lid_closed);      // ShengSleepSystem.cpp (same board archive)
+extern "C" void sheng_sleep_system_set_mm_allowed(int allowed);    // ShengSleepSystem.cpp
 extern "C" void sheng_sleep_system_restore(void);                // ShengSleepSystem.cpp
 extern "C" void sheng_sleep_system_note_pdc_wake(void);          // ShengSleepSystem.cpp
 extern "C" uint32_t sheng_sleep_system_wake_spi(void);           // ShengSleepSystem.cpp
@@ -81,6 +93,55 @@ volatile int32_t sheng_sleep_stats[8];
 volatile uint32_t sheng_system_sleeping;
 // 0 = awake, 1 = WillSleep preparing (userspace/touchpad can still abort), 2 = inside ArmCpu prepare()/restore() pre-halt.
 volatile uint32_t sheng_sleep_phase;
+}
+
+namespace {
+// Strictly PM-owned sleep generation counter (monotonic non-zero), active cycle gen (0 while awake),
+// and generation-scoped pending lid-open wake intent (reconciled on WillNotSleep / HasPoweredOn).
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+volatile uint32_t gSleepGenSeq;
+#endif
+volatile uint32_t gActiveSleepGen;
+volatile uint32_t gPendingWakeIntentGen;
+volatile uint32_t gLidLatestClosed;
+volatile uint32_t gDispStandbyActive;
+volatile uint32_t gDisplayQuiesceUnsafeGen;
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+uint32_t nextSleepGen() {
+    uint32_t prev = __atomic_load_n(&gSleepGenSeq, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint32_t next = sheng_sleep_gen_next(prev);
+        if (__atomic_compare_exchange_n(&gSleepGenSeq, &prev, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return next;
+        }
+    }
+}
+#endif
+}  // namespace
+
+extern "C" void sheng_sleep_note_lid_state(bool closed) {
+    // Record generation-scoped wake intent WITHOUT mutating sheng_system_sleeping or sheng_sleep_phase:
+    // phase == 1 is not a synchronization barrier against ArmCpu prepare()/restore().
+    __atomic_store_n(&gLidLatestClosed, closed ? 1u : 0u, __ATOMIC_RELEASE);
+    if (closed) {
+        __atomic_store_n(&gPendingWakeIntentGen, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    const uint32_t active = __atomic_load_n(&gActiveSleepGen, __ATOMIC_ACQUIRE);
+    const uint32_t cur = __atomic_load_n(&gPendingWakeIntentGen, __ATOMIC_ACQUIRE);
+    const uint32_t next = sheng_sleep_lid_intent_next(
+        active, cur, 0, sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL) ? 1 : 0);
+    if (next == active && active != 0u) {
+        __atomic_store_n(&gPendingWakeIntentGen, active, __ATOMIC_RELEASE);
+        // Re-check for a racing lid re-close or WillNotSleep/HasPoweredOn so stale intent is never kept.
+        if (__atomic_load_n(&gLidLatestClosed, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&gActiveSleepGen, __ATOMIC_ACQUIRE) != active) {
+            uint32_t expected = active;
+            (void)__atomic_compare_exchange_n(&gPendingWakeIntentGen, &expected, 0u, false,
+                                              __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        }
+    }
 }
 
 namespace {
@@ -103,25 +164,54 @@ volatile uint32_t *reg(uint32_t gpio, uint32_t offset) {
 void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
 int lidClosed() {return !sheng_sleep_lid_wakes(*reg(SHENG_SLEEP_LID_GPIO, kIo));}
 
+bool dpVetoActive() {
+    return (sheng_dp_dpu_is_active && sheng_dp_dpu_is_active()) ||
+           (sheng_dp_sleep_quiesce_failed && sheng_dp_sleep_quiesce_failed()) ||
+           (sheng_dp_hw_owned && sheng_dp_hw_owned());
+}
+
 void prepare() {
     gSource = ShengWakeNone;
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) gSaved[i] = sheng_sleep_pin_usable(i) ? *reg(i, kIntrCfg) : 0;
     sheng_sleep_tlmm_keep(gSaved, gAsleep);
     // Closed as the sleep began, or now: a sleep again from a dark wake gets no will-sleep notification.
     // Honor IOPMrootDomain WakeOnClamshell setting: when disabled, mask the lid pin interrupt while asleep.
-    const int closedAtSleep = gLidClosedAtSleep || lidClosed();
+    const uint32_t activeGen = __atomic_load_n(&gActiveSleepGen, __ATOMIC_ACQUIRE);
+    const uint32_t intentGen = __atomic_load_n(&gPendingWakeIntentGen, __ATOMIC_ACQUIRE);
+    const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
+    const int curLidClosed = lidClosed();
+    const bool pendingOpenWake = sheng_sleep_pending_open_wake(
+        activeGen, intentGen, curLidClosed, wakeOnLid ? 1 : 0) != 0;
+    const int closedAtSleep = gLidClosedAtSleep || curLidClosed || pendingOpenWake;
     const uint32_t lidArmedCfg = sheng_sleep_lid_cfg(gSaved[SHENG_SLEEP_LID_GPIO], closedAtSleep);
     gAsleep[SHENG_SLEEP_LID_GPIO] = sheng_power_lid_sleep_cfg(gSaved[SHENG_SLEEP_LID_GPIO], lidArmedCfg,
                                                               SHENG_SLEEP_INTR_ENABLE, sheng_power_read_settings());
     // The lid's PDC pin as the TLMM pin: level high (open) when the lid was closed and the user lets it wake the system.
-    const bool lidPdc = closedAtSleep && sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
+    const bool lidPdc = closedAtSleep && wakeOnLid;
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
         if (sheng_sleep_pin_usable(i) && gAsleep[i] != gSaved[i]) *reg(i, kIntrCfg) = gAsleep[i];
     }
-    // An edge latched before the wait, open or closed (ShengSleep.h sheng_sleep_clear_lid_status): cleared, so that only the lid
-    // moving while asleep raises the summary.
-    if (sheng_sleep_clear_lid_status(lidClosed())) *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
+    // Preserve pending lid-open status when a generation-bound wake intent arrived during WillSleep;
+    // otherwise clear latched edge status so only motion while asleep raises the summary.
+    if (!pendingOpenWake && sheng_sleep_clear_lid_status(curLidClosed)) *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
     barrier();
+    // Skip MMCX/MM1 sleep-set drops whenever display hardware is busy/unsafe, external DP DPU is active,
+    // this sleep generation recorded an unsafe quiesce, or active display standby did not confirm quiesce
+    // (zero waits in prepare). Combine generation snapshot with live lock-free active standby mode so a
+    // direct prepare() before WillSleep or after AUDIT -> mode 2/3 upgrade never drops rails unquiesced.
+    const bool dispStandbyOn = __atomic_load_n(&gDispStandbyActive, __ATOMIC_ACQUIRE) != 0u ||
+                               (sheng_display_standby_active_requires_quiesce &&
+                                sheng_display_standby_active_requires_quiesce());
+    const bool dispQuiesced = !sheng_display_standby_is_quiesced || sheng_display_standby_is_quiesced();
+    const bool dispBusy = sheng_display_standby_hw_busy && sheng_display_standby_hw_busy();
+    const bool dispUnsafeNow = sheng_display_standby_unsafe && sheng_display_standby_unsafe();
+    const bool dpActiveNow = dpVetoActive();
+    const uint32_t unsafeGen = __atomic_load_n(&gDisplayQuiesceUnsafeGen, __ATOMIC_ACQUIRE);
+    const bool dispUnsafeSticky = (activeGen != 0u && unsafeGen == activeGen);
+    const int mmAllowed = sheng_sleep_mm_allowed(
+        dispStandbyOn ? 1 : 0, dispQuiesced ? 1 : 0, dispBusy ? 1 : 0,
+        dispUnsafeNow ? 1 : 0, dpActiveNow ? 1 : 0, dispUnsafeSticky ? 1 : 0);
+    sheng_sleep_system_set_mm_allowed(mmAllowed);
     sheng_sleep_system_prepare(lidPdc ? 1 : 0);
     __atomic_store_n(&sheng_sleep_phase, 2u, __ATOMIC_RELEASE);
     sheng_sleep_stats[1] = sheng_sleep_stats[1] + 1;
@@ -193,8 +283,16 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     switch (message) {
     case kIOMessageSystemWillSleep: {
         const uint64_t t0 = mach_absolute_time();
+        const uint32_t sleepGen = nextSleepGen();
+        gLidClosedAtSleep = lidClosed();
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&sheng_sleep_phase, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPendingWakeIntentGen, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gActiveSleepGen, sleepGen, __ATOMIC_RELEASE);
+        const bool dispStandbyOn = (sheng_display_standby_control && sheng_display_standby_control(0, 0) >= 2) ||
+                                   (sheng_display_standby_active_requires_quiesce &&
+                                    sheng_display_standby_active_requires_quiesce());
+        __atomic_store_n(&gDispStandbyActive, dispStandbyOn ? 1u : 0u, __ATOMIC_RELEASE);
         if (sheng_keyboard_sleep_quiesce) sheng_keyboard_sleep_quiesce();
         const uint64_t tKb = nowMsAbs(t0);
         uint64_t tMark = mach_absolute_time();
@@ -212,31 +310,59 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint64_t tWifi = nowMsAbs(tMark); tMark = mach_absolute_time();
         if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
         const uint64_t tDp = nowMsAbs(tMark); tMark = mach_absolute_time();
-        if (sheng_display_standby_sleep_quiesce) sheng_display_standby_sleep_quiesce();
+        if (sheng_display_standby_sleep_quiesce_gen) sheng_display_standby_sleep_quiesce_gen(sleepGen);
+        else if (sheng_display_standby_sleep_quiesce) sheng_display_standby_sleep_quiesce();
         const uint64_t tDisp = nowMsAbs(tMark); tMark = mach_absolute_time();
         if (sheng_battery_sleep_quiesce) sheng_battery_sleep_quiesce();
         const uint64_t tBat = nowMsAbs(tMark); tMark = mach_absolute_time();
         sheng_sleep_system_will_sleep();
         const uint64_t tSys = nowMsAbs(tMark);
-        gLidClosedAtSleep = lidClosed();
+        const bool dispStandbyOnAfter = (sheng_display_standby_control && sheng_display_standby_control(0, 0) >= 2) ||
+                                        (sheng_display_standby_active_requires_quiesce &&
+                                         sheng_display_standby_active_requires_quiesce());
+        if (dispStandbyOnAfter) __atomic_store_n(&gDispStandbyActive, 1u, __ATOMIC_RELEASE);
+        const bool dispQuiesced = !sheng_display_standby_is_quiesced || sheng_display_standby_is_quiesced();
+        const bool dispBusy = sheng_display_standby_hw_busy && sheng_display_standby_hw_busy();
+        const bool dispUnsafeNow = sheng_display_standby_unsafe && sheng_display_standby_unsafe();
+        const bool dpActiveNow = dpVetoActive();
+        const bool dispUnsafe = dispBusy || dispUnsafeNow || dpActiveNow ||
+                                ((dispStandbyOn || dispStandbyOnAfter) && !dispQuiesced);
+        // Scope sticky unsafe result strictly to this sleep generation (refreshed on each new WillSleep).
+        __atomic_store_n(&gDisplayQuiesceUnsafeGen, dispUnsafe ? sleepGen : 0u, __ATOMIC_RELEASE);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
-        IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s (ms total=%llu kb=%llu aud=%llu bt=%llu gpu=%llu cpu=%llu awdl=%llu wifi=%llu dp=%llu disp=%llu bat=%llu sys=%llu)\n",
+        IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s, disp_q %s, disp_busy %s, disp_unsafe %s, dp_act %s (ms total=%llu kb=%llu aud=%llu bt=%llu gpu=%llu cpu=%llu awdl=%llu wifi=%llu dp=%llu disp=%llu bat=%llu sys=%llu)\n",
               gLidClosedAtSleep ? "closed" : "open",
               (lidArmed() && wakeOnLid) ? "yes" : "NO", powerArmed() ? "yes" : "NO",
+              dispQuiesced ? "yes" : "NO", dispBusy ? "YES" : "no", dispUnsafe ? "YES" : "no",
+              dpActiveNow ? "YES" : "no",
               nowMsAbs(t0), tKb, tAud, tBt, tGpu, tCpu, tAwdl, tWifi, tDp, tDisp, tBat, tSys);
         break;
     }
     case kIOMessageSystemWillNotSleep: {
         const uint64_t t0 = mach_absolute_time();
+        const uint32_t active = __atomic_exchange_n(&gActiveSleepGen, 0u, __ATOMIC_ACQ_REL);
+        const uint32_t intent = __atomic_exchange_n(&gPendingWakeIntentGen, 0u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&sheng_sleep_phase, 0u, __ATOMIC_RELEASE);
         sheng_sleep_system_did_wake();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
+        __atomic_store_n(&gDisplayQuiesceUnsafeGen, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDispStandbyActive, 0u, __ATOMIC_RELEASE);
+        const uint32_t wakeGen = sheng_display_standby_wake_gen ? sheng_display_standby_wake_gen() : 0u;
+        if (sheng_backlight_reconcile_wake) sheng_backlight_reconcile_wake(wakeGen);
         if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         if (sheng_battery_sleep_wake) sheng_battery_sleep_wake();
-        IOLog("sheng sleep: will-not-sleep (%llu ms)\n", nowMsAbs(t0));
+        // Resample live lid and WakeOnClamshell policy immediately before requesting user activity.
+        const bool lidNowClosed = gTlmm ? (lidClosed() != 0) : (__atomic_load_n(&gLidLatestClosed, __ATOMIC_ACQUIRE) != 0u);
+        const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
+        const int matchedIntent = sheng_sleep_reconcile_wake_intent(active, intent, lidNowClosed ? 1 : 0);
+        if (root && sheng_sleep_should_request_user_active(ShengWakeNone, matchedIntent, lidNowClosed ? 1 : 0, wakeOnLid ? 1 : 0)) {
+            root->requestUserActive(root, "sheng lid");
+        }
+        IOLog("sheng sleep: will-not-sleep (%llu ms, gen=%u intent=%d lid=%s)\n",
+              nowMsAbs(t0), wakeGen, matchedIntent, lidNowClosed ? "closed" : "open");
         break;
     }
     case kIOMessageSystemWillPowerOn:
@@ -245,32 +371,49 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         break;
     case kIOMessageSystemHasPoweredOn: {
         const uint64_t t0 = mach_absolute_time();
+        const uint32_t active = __atomic_exchange_n(&gActiveSleepGen, 0u, __ATOMIC_ACQ_REL);
+        const uint32_t intent = __atomic_exchange_n(&gPendingWakeIntentGen, 0u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&sheng_sleep_phase, 0u, __ATOMIC_RELEASE);
         sheng_sleep_system_did_wake();
         uint64_t tMark = mach_absolute_time();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
+        __atomic_store_n(&gDisplayQuiesceUnsafeGen, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDispStandbyActive, 0u, __ATOMIC_RELEASE);
+        const uint32_t wakeGen = sheng_display_standby_wake_gen ? sheng_display_standby_wake_gen() : 0u;
+        if (sheng_backlight_reconcile_wake) sheng_backlight_reconcile_wake(wakeGen);
         const uint64_t tDisp = nowMsAbs(tMark); tMark = mach_absolute_time();
         if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
         const uint64_t tDp = nowMsAbs(tMark); tMark = mach_absolute_time();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         if (sheng_battery_sleep_wake) sheng_battery_sleep_wake();
         const uint64_t tWifi = nowMsAbs(tMark);
+        // Resample live lid and WakeOnClamshell policy immediately before requesting user activity (zero logging between).
+        const bool lidNowClosed = gTlmm ? (lidClosed() != 0) : (__atomic_load_n(&gLidLatestClosed, __ATOMIC_ACQUIRE) != 0u);
+        const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
+        const int matchedIntent = sheng_sleep_reconcile_wake_intent(active, intent, lidNowClosed ? 1 : 0);
+        if (root && sheng_sleep_should_request_user_active(gSource, matchedIntent, lidNowClosed ? 1 : 0, wakeOnLid ? 1 : 0)) {
+            root->requestUserActive(root, gSource == ShengWakePower ? "sheng power" : "sheng lid");
+        }
         const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
         sheng_sleep_stats[7] = sheng_sleep_stats[7] + 1;
         // asleep_ticks are counter ticks (CNTFRQ), not the Mach timebase.
         IOLog("sheng sleep: woke by %s (intid %u) after %llu ms; sleeps %u, spurious %u, masked %u, ticks %u, unarmed %u, cpu_off failures "
-              "%u, phase %u (wake_ms total=%llu disp=%llu dp=%llu wifi=%llu)\n",
+              "%u, phase %u (wake_ms total=%llu disp=%llu dp=%llu wifi=%llu gen=%u intent=%d)\n",
               sheng_sleep_woke_by(st.last_reason, gSource), st.last_intid, counterMs(st.asleep_ticks), st.entries,
               st.spurious, st.masked, st.ticks, st.unarmed, st.cpu_off_failures, st.phase,
-              nowMsAbs(t0), tDisp, tDp, tWifi);
-        if (root && gSource != ShengWakeNone) root->requestUserActive(root, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
+              nowMsAbs(t0), tDisp, tDp, tWifi, wakeGen, matchedIntent);
         break;
     }
     default:
         break;
     }
-    return kIOReturnSuccess;   // the notification's returnValue stays 0: acknowledged at once
+    // IOPMrootDomain calls registerSleepWakeInterest() handlers on a threaded PM context and reads
+    // IOPowerStateChangeNotification::returnValue (0 = immediate ack; nonzero = microsecond deferral
+    // capped at 30 s, non-vetoable on kIOMessageSystemWillSleep). sheng_display_standby_sleep_quiesce_gen()
+    // runs synchronously above with worst-case bound 1,250 ms (500 ms replace + 500 ms quiesce + 250 ms drain);
+    // if a wedged worker still reports !is_quiesced(), prepare() keeps MMCX/MM1 sleep-set rails up without blocking.
+    return kIOReturnSuccess;
 }
 #endif
 

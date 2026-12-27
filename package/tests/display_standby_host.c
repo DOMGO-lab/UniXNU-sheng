@@ -186,7 +186,7 @@ static void test_standby_fsm_and_formatter(void)
     CHECK(sheng_disp_standby_format_row(&a, 3u, buf, sizeof buf) > 0u);
     CHECK(strstr(buf, "[disp dsi1] ver=0x20070000 ctrl=0x1f3") != NULL);
     CHECK(sheng_disp_standby_format_row(&a, 4u, buf, sizeof buf) > 0u);
-    CHECK(strstr(buf, "[disp pm] fsm=2 gated=1 slp=3 wk=2 dcs=10/0") != NULL);
+    CHECK(strstr(buf, "[disp pm] fsm=2 gated=1 part=0 slp=3 wk=2 dcs=10/0") != NULL);
     CHECK(strstr(buf, "dma=0xbab01000 cbcr=0x5ff") != NULL);
     CHECK(sheng_disp_standby_format_row(&a, 5u, buf, sizeof buf) > 0u);
     CHECK(strstr(buf, "[disp vblank]") != NULL);
@@ -503,6 +503,7 @@ static void test_recovery_targets(void)
 // Run the production wake, rollback, wait, control and diagnostic paths with
 // independent timing engines. A disable write need not clear ACTIVE.
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <thread>
 using IOLock = int;
@@ -531,15 +532,51 @@ static uint32_t timing[2], stuck, frame, initCalls, failDcs;
 static uint64_t now;
 static void IOLockLock(IOLock *) {}
 static void IOLockUnlock(IOLock *) {}
-static void thread_wakeup(event_t) {}
+static void *gWatchedWorkEvent;
+static unsigned gWorkEventWakeups;
+static void thread_wakeup(event_t ev) {
+    if (gWatchedWorkEvent && ev == gWatchedWorkEvent) ++gWorkEventWakeups;
+}
 static void assert_wait_deadline(event_t, int, uint64_t) {}
-static void thread_block(int) { now += 5000; }
+static std::function<void()> onBlock;
+static unsigned gBlocks;
+static void thread_block(int) {
+    ++gBlocks;
+    if (onBlock) { auto fn = onBlock; onBlock = nullptr; fn(); }
+    now += 5000;
+}
 enum { THREAD_UNINT, THREAD_CONTINUE_NULL, NSEC_PER_MSEC = 1 };
 static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *t) { *t = n; }
 static uint64_t mach_absolute_time() { return now; }
 static uint64_t mach_continuous_time() { return now + 17; }
 static uint64_t elapsedUs(uint64_t) { return 0; }
 static void IOLog(const char *, ...) {}
+static unsigned replaceCalls, replaceGenSeen, wakeRecoveryCalls, wakeRecoveryGenSeen, layoutInvalidations;
+static bool replaceResult, wakeRecoveryPreReplacedSeen, replaceSawSystemSleeping;
+static std::function<void()> onReplace;
+static std::function<void()> onInvalidateLayout;
+static std::function<void()> onWakeRecovery;
+extern "C" bool native_legacy_display_prepare_sleep_replace(uint32_t sleep_gen) __attribute__((weak_import));
+extern "C" void native_legacy_display_note_system_wake_recovery(uint32_t wake_gen, bool pre_sleep_replaced) __attribute__((weak_import));
+extern "C" void sheng_dpu9_invalidate_layout(void) __attribute__((weak_import));
+extern "C" bool native_legacy_display_prepare_sleep_replace(uint32_t sleep_gen) {
+    ++replaceCalls;
+    replaceGenSeen = sheng_display_standby_sleep_replace_gen();
+    replaceSawSystemSleeping = (sheng_system_sleeping != 0u);
+    CHECK(replaceGenSeen == sleep_gen && sleep_gen != 0u);
+    if (onReplace) { auto fn = onReplace; onReplace = nullptr; fn(); }
+    return replaceResult;
+}
+extern "C" void native_legacy_display_note_system_wake_recovery(uint32_t wake_gen, bool pre_sleep_replaced) {
+    ++wakeRecoveryCalls;
+    wakeRecoveryGenSeen = wake_gen;
+    wakeRecoveryPreReplacedSeen = pre_sleep_replaced;
+    if (onWakeRecovery) { auto fn = onWakeRecovery; onWakeRecovery = nullptr; fn(); }
+}
+extern "C" void sheng_dpu9_invalidate_layout(void) {
+    ++layoutInvalidations;
+    if (onInvalidateLayout) { auto fn = onInvalidateLayout; onInvalidateLayout = nullptr; fn(); }
+}
 static void IOSleep(unsigned ms) {
     if (captured) {
         if (holdingIrqLock) abort();
@@ -559,6 +596,10 @@ static int sheng_panel_power_off() {
     ++biasCuts;
     return 0;
 }
+static int sheng_panel_power_off_abortable(int (*aborted)(void *), void *ctx) {
+    if (aborted && aborted(ctx)) return -2;
+    return sheng_panel_power_off();
+}
 bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
 bool sheng_dp_dpu_is_active(void) { return false; }
 void sheng_touch_post_display_wake(void) {}
@@ -568,7 +609,7 @@ static constexpr uintptr_t kIrqMdss = 0x1000, kIrqMdp = 0x2000;
 static uint32_t irqStatus, irqEnable, irqIo, deliveries;
 static uint32_t rd32(uintptr_t base, uint32_t reg) {
     if (base == kIrqMdss || base == kIrqMdp) {
-        CHECK(holdingIrqLock && gState->irqRegsAccessible && !isClocksGated(gState));
+        CHECK(holdingIrqLock && gState->irqRegsAccessible && !isClocksOffOrPartial(gState));
         ++irqIo;
         if (base == kIrqMdss) return SHENG_DISP_MDSS_INTR_MDP;
         return reg == SHENG_DISP_MDP_INTR_STATUS ? irqStatus : irqEnable;
@@ -583,7 +624,7 @@ static uint32_t rd32(uintptr_t base, uint32_t reg) {
 }
 static void wr32(uintptr_t base, uint32_t reg, uint32_t val) {
     if (base == kIrqMdp) {
-        CHECK(holdingIrqLock && gState->irqRegsAccessible && !isClocksGated(gState));
+        CHECK(holdingIrqLock && gState->irqRegsAccessible && !isClocksOffOrPartial(gState));
         ++irqIo;
         if (reg == SHENG_DISP_MDP_INTR_CLEAR) irqStatus &= ~val;
         else if (reg == SHENG_DISP_MDP_INTR_EN) irqEnable = val;
@@ -592,7 +633,7 @@ static void wr32(uintptr_t base, uint32_t reg, uint32_t val) {
     }
     if (reg == SHENG_DISP_CC_PCLK0_CBCR) {
         CHECK(!holdingIrqLock && !timing[0] && !timing[1] && isPanelQuiesced(gState));
-        CHECK(isClocksGated(gState) && !sheng_display_standby_mmio_ready());
+        CHECK(isClocksOffOrPartial(gState) && !sheng_display_standby_mmio_ready());
         ++clockGates;
     }
     for (unsigned i = 0; i < 2; ++i) {
@@ -609,24 +650,47 @@ int armcpu_spi_attach(uint32_t id, bool edge, void (*handler)(void *), void *ctx
     return 0;
 }
 #include "standby-irqs.inc"
+static unsigned sampleAuditCalls;
 static void sampleAuditLocked(StandbyState *st) {
-    st->audit.mmio_ready = 1;
+    if (isHwOpActive(st)) return;
+    ++sampleAuditCalls;
+    setAuditMmioReady(st, true);
     auditIrqAccess(st, true);
 }
-static bool captureBaselineIfNeeded(StandbyState *) { return true; }
-static void restoreDsiVideoRegs(StandbyState *) {}
+static bool failCaptureBaseline;
+static bool captureBaselineIfNeeded(StandbyState *st) {
+    if (failCaptureBaseline) return false;
+    if (st) {
+        st->baselineSaved = true;
+        st->savedCbcrMask = 1u;
+    }
+    return true;
+}
+static void restoreDsiVideoRegs(StandbyState *, uint32_t) {}
 static void vblankSuspend(StandbyState *) { suspended = true; }
 static void vblankResume(StandbyState *) { suspended = false; }
-static bool ungateDispCcClocks(StandbyState *st) { setClocksGated(st, false); return true; }
-static void dsiSwReset(StandbyState *, unsigned) {}
-static void setupDsiLpCmd(StandbyState *) { CHECK(!timing[0] && !timing[1]); }
-static int sheng_panel_power_on(int, StandbyState *) {
+static bool ungateFail;
+static bool ungateDispCcClocks(StandbyState *st, uint32_t) {
+    if (ungateFail) {
+        setClocksGated(st, false);
+        setClocksGatePartial(st, true);
+        return false;
+    }
+    setClocksGated(st, false);
+    setClocksGatePartial(st, false);
+    return true;
+}
+static void dsiSwReset(StandbyState *, unsigned, uint32_t) {}
+static bool completePendingDsiResets(StandbyState *, uint32_t) { return true; }
+static void setupDsiLpCmd(StandbyState *, uint32_t) { CHECK(!timing[0] && !timing[1]); }
+static int sheng_panel_power_on_abortable(int, int (*aborted)(void *), StandbyState *st) {
+    if (aborted && aborted(st)) return -2;
     CHECK(!timing[0] && !timing[1]);
     ++initCalls;
     cold = failCold;
     return cold ? -1 : 0;
 }
-static bool sendDualDsiDcsShort(StandbyState *, unsigned cmd, bool) {
+static bool sendDualDsiDcsShort(StandbyState *, unsigned cmd, bool, uint32_t) {
     return !(failDcs & (1u << (cmd & 15u)));
 }
 #include "standby-runtime.inc"
@@ -655,12 +719,16 @@ static void test_deferred_spi_and_dp_clock(void) {
     sheng_ext_vblank_register(nullptr, &calls);
 
     // DP wins the race before publishing dpuActiveFlag. The gate cannot pass.
+    st.audit.mmio_ready = 1;
     gMmioReady = 1;
+    st.sleepEpoch = 1u;
+    st.baselineSaved = true;
+    st.savedCbcrMask = 1u;
     CHECK(sheng_display_standby_acquire_ext_clock());
-    CHECK(!gateDispCcClocks(&st) && !isClocksGated(&st) && st.irqRegsAccessible);
+    CHECK(!gateDispCcClocks(&st, ensureNonZeroEpochLocked(&st)) && !isClocksGated(&st) && st.irqRegsAccessible);
     CHECK(!sheng_display_standby_acquire_ext_clock());
     sheng_display_standby_release_ext_clock();
-    CHECK(gateDispCcClocks(&st) && isClocksGated(&st));
+    CHECK(gateDispCcClocks(&st, ensureNonZeroEpochLocked(&st)) && isClocksGated(&st));
     gMmioReady = 1;
     CHECK(!sheng_display_standby_acquire_ext_clock());
     setClocksGated(&st, false);
@@ -674,6 +742,8 @@ static void test_deferred_spi_and_dp_clock(void) {
 static void test_vblank_irq(void) {
     StandbyState st{};
     gState = &st;
+    st.sleepEpoch = 1u;
+    st.baselineSaved = true;
     st.mode = SHENG_DISP_MODE_CLKGATE;
     st.mdss.va = kIrqMdss;
     st.mdp.va = kIrqMdp;
@@ -690,7 +760,7 @@ static void test_vblank_irq(void) {
         CHECK(!holdingIrqLock && ctx == gState && !irqStatus && !irqEnable);
         CHECK(gState->intUnderruns[0] == 1 && gState->extUnderrunCount == 65);
         ++deliveries;
-        CHECK(gateDispCcClocks(gState)); // no IRQ MMIO may follow this callback
+        CHECK(gateDispCcClocks(gState, ensureNonZeroEpochLocked(gState))); // no IRQ MMIO may follow this callback
     }, &st) == 0);
     sheng_ext_vblank_register([](uint64_t abs, uint64_t cont, void *ctx) {
         CHECK(!holdingIrqLock && ctx == gState && deliveries == 1 && isClocksGated(gState));
@@ -739,6 +809,8 @@ static void test_external_irq_lifetime(void) {
     st.vblankLock = &irqLock;
     st.vblankEnabled = st.extIrqReady = st.irqRegsAccessible = true;
     st.panelQuiesced = 1;
+    st.baselineSaved = true;
+    st.savedCbcrMask = 1u;
     auto *display = new ShengExternalDisplay;
     sheng_ext_vblank_register(ShengExternalDisplay::extVblankIsr, display);
     sheng_ext_vblank_enable(true);
@@ -791,7 +863,7 @@ static void test_external_irq_lifetime(void) {
     captured = false;
     CHECK(stopped && !st.extVblankInFlight);
     irqStatus = kExtIrqBits;
-    CHECK(gateDispCcClocks(&st));
+    CHECK(gateDispCcClocks(&st, ensureNonZeroEpochLocked(&st)));
     CHECK(!irqStatus && !irqEnable && !st.irqRegsAccessible);
     const auto accesses = irqIo;
     sheng_ext_vblank_enable(true);
@@ -808,8 +880,10 @@ static void attempt_wake(StandbyState *st) {
     CHECK(d.next_state == SHENG_DISP_STATE_WAKING);
     st->state = d.next_state;
     bool confirmed = false;
-    const bool ok = executeExitStandby(st, st->audit.consec_timeouts + 1 >= SHENG_DISP_STANDBY_MAX_TIMEOUTS, &confirmed);
-    auto r = sheng_disp_standby_after_exit_r9(d.action, ok, cold, isClocksGated(st), confirmed, st->audit.consec_timeouts);
+    const uint32_t opEpoch = ensureNonZeroEpochLocked(st);
+    st->hwOpEpoch = opEpoch;
+    const bool ok = executeExitStandby(st, st->audit.consec_timeouts + 1 >= SHENG_DISP_STANDBY_MAX_TIMEOUTS, &confirmed, opEpoch);
+    auto r = sheng_disp_standby_after_exit_r9(d.action, ok, cold, isClocksOffOrPartial(st), confirmed, st->audit.consec_timeouts);
     st->restoreFailed = !ok;
     st->audit.consec_timeouts = r.next_consec_timeouts;
     st->state = r.next_state;
@@ -848,7 +922,10 @@ static void test_runtime_recovery(void) {
     st.lock = &lock;
     st.vblankLock = &irqLock;
     st.savedCbcrMask = 1;
+    st.baselineSaved = true;
     st.active = st.workerStarted = true;
+    st.sleepEpoch = 1u;
+    st.baselineSaved = true;
     st.mode = SHENG_DISP_MODE_CLKGATE;
     st.state = SHENG_DISP_STATE_ASLEEP;
     st.panelQuiesced = st.clocksGated = 1;
@@ -900,6 +977,8 @@ static void test_runtime_recovery(void) {
 
     // A stalled restart leaves one INTF running. Change the target to off
     // while the worker retries and exercise both power paths independently.
+    st.sleepEpoch = 1u;
+    st.baselineSaved = true;
     st.mode = SHENG_DISP_MODE_CLKGATE;
     st.state = SHENG_DISP_STATE_ASLEEP;
     timing[0] = timing[1] = st.scanoutActive = 0;
@@ -912,18 +991,19 @@ static void test_runtime_recovery(void) {
     auto d = sheng_disp_standby_plan(st.mode, st.state, st.wantOff, 0, st.audit.consec_timeouts);
     CHECK(d.action == SHENG_DISP_ACTION_ENTER_CLKGATE);
     sheng_display_standby_sleep_quiesce();
-    CHECK(!executeEnterStandby(&st, true, true, true) && st.scanoutActive && !biasCuts && !clockGates);
+    CHECK(!executeEnterStandby(&st, true, true, true, ensureNonZeroEpochLocked(&st)) && st.scanoutActive && !biasCuts && !clockGates);
     st.state = SHENG_DISP_STATE_ASLEEP;
     st.panelQuiesced = 1;
     sheng_display_standby_sleep_quiesce();
     CHECK(!biasCuts && !clockGates);
     stuck = 0;
     failDcs = 1u << 8;
-    CHECK(!executeEnterStandby(&st, true, true, true) && !st.scanoutActive && !st.panelQuiesced);
+    CHECK(!executeEnterStandby(&st, true, true, true, ensureNonZeroEpochLocked(&st)) && !st.scanoutActive && !st.panelQuiesced);
     sheng_display_standby_sleep_quiesce();
     CHECK(!biasCuts && !clockGates);
     failDcs = 0;
-    CHECK(executeEnterStandby(&st, true, true, true));
+    st.hwOpEpoch = ensureNonZeroEpochLocked(&st);
+    CHECK(executeEnterStandby(&st, true, true, true, st.hwOpEpoch));
     CHECK(biasCuts == 1 && clockGates == 1 && st.clocksGated);
 
     // Coherent wake snapshot transition tests (worker startup, wake, recovery, renewed sleep, fault, system sleep).
@@ -998,6 +1078,647 @@ static void test_runtime_recovery(void) {
         st.state = SHENG_DISP_STATE_AWAKE;
         st.wantOff = false;
         syncMmioReadyLocked(&st, true);
+    }
+
+    // P1: sleep_replace_gen only non-zero inside prepare_sleep_replace, revoked before DCS/clock-gate,
+    // sheng_system_sleeping stays 1; sleepEpoch abort & 500 ms timeout block bias-cut/clock-gate.
+    {
+        StandbyState p1{};
+        p1.active = true;
+        p1.workerStarted = true;
+        p1.lock = reinterpret_cast<IOLock *>(1);
+        p1.vblankLock = &irqLock;
+        p1.mode = SHENG_DISP_MODE_CLKGATE;
+        p1.state = SHENG_DISP_STATE_AWAKE;
+        p1.savedCbcrMask = 1u;
+        p1.baselineSaved = true;
+        p1.audit.mmio_ready = 1u;
+        p1.scanoutActive = 1u;
+        p1.panelQuiesced = 0u;
+        p1.dispCc.va = 1;
+        p1.mdp.va = 1;
+        gState = &p1;
+        biasCuts = 0; clockGates = 0;
+        replaceCalls = 0; replaceGenSeen = 0; wakeRecoveryCalls = 0; layoutInvalidations = 0;
+        replaceResult = true; replaceSawSystemSleeping = false;
+        sheng_system_sleeping = 1u;
+        // 1. Pre-sleep replace runs with sleep_gen==42 while sheng_system_sleeping==1, then revokes to 0.
+        //    Wait times out at 500 ms (state stays AWAKE) -> quiesceTimedOut=true, zero biasCut/clockGate.
+        CHECK(sheng_display_standby_sleep_replace_gen() == 0u);
+        sheng_display_standby_sleep_quiesce_gen(42u);
+        CHECK(replaceCalls == 1u && replaceGenSeen == 42u && replaceSawSystemSleeping);
+        CHECK(sheng_display_standby_sleep_replace_gen() == 0u);
+        CHECK(p1.preSleepReplaced && p1.quiesceTimedOut && p1.quiesceTimeoutEpoch == p1.sleepEpoch);
+        CHECK(!biasCuts && !clockGates && !sheng_display_standby_is_quiesced());
+        CHECK(sheng_display_standby_wake_gen() == 0u);
+        // 2. Wake after sleep delivers wake_gen != 0, pre_sleep_replaced == true, and invalidates layout.
+        sheng_system_sleeping = 0u;
+        sheng_display_standby_wake_async();
+        const uint32_t wk1 = sheng_display_standby_wake_gen();
+        CHECK(wk1 != 0u && !p1.quiesceTimedOut && !p1.preSleepReplaced);
+        CHECK(wakeRecoveryCalls == 1u && wakeRecoveryGenSeen == wk1 && wakeRecoveryPreReplacedSeen);
+        CHECK(layoutInvalidations == 1u);
+        // 3. sleep_quiesce_gen interrupted by wake_async mid-wait (sleepEpoch changed) -> zero biasCut/clockGate.
+        biasCuts = 0; clockGates = 0;
+        replaceResult = false;
+        sheng_system_sleeping = 1u;
+        onBlock = [&]() {
+            p1.state = SHENG_DISP_STATE_ASLEEP;
+            p1.scanoutActive = 0u;
+            p1.panelQuiesced = 1u;
+            sheng_system_sleeping = 0u;
+            sheng_display_standby_wake_async();
+        };
+        sheng_display_standby_sleep_quiesce_gen(43u);
+        CHECK(!onBlock && !biasCuts && !clockGates && !p1.inSystemSleep && !p1.quiesceTimedOut);
+        CHECK(sheng_display_standby_sleep_replace_gen() == 0u);
+        CHECK(wakeRecoveryCalls == 2u && wakeRecoveryGenSeen != wk1 && !wakeRecoveryPreReplacedSeen);
+        // 4. Clean confirmed quiesce sets is_quiesced()==true and gates clocks/bias.
+        p1.state = SHENG_DISP_STATE_ASLEEP;
+        p1.scanoutActive = 0u;
+        p1.panelQuiesced = 1u;
+        p1.clocksGated = 0u;
+        p1.audit.mmio_ready = 0u;
+        sheng_system_sleeping = 1u;
+        sheng_display_standby_sleep_quiesce_gen(44u);
+        CHECK(!p1.quiesceTimedOut && biasCuts == 1u && clockGates == 1u && p1.clocksGated);
+        CHECK(sheng_display_standby_is_quiesced());
+
+        // B1: In-flight worker (hwOpActive=1) blocks quiesce bias-cut/clock-gate and is marked cancelled on timeout.
+        // Real timeout test where onBlock does NOT clear hwOpActive: bounded 500 ms + 250 ms drain completes,
+        // keeps is_quiesced()==false and hw_busy()==true, and does not cut bias or gate clocks.
+        // Also verify epoch-0 (bzero default) is ALWAYS treated as aborted/invalid by hwOpAborted().
+        CHECK(hwOpAborted(&p1, 0u));
+        p1.sleepEpoch = 0u;
+        CHECK(ensureNonZeroEpochLocked(&p1) == 1u && p1.sleepEpoch == 1u);
+        biasCuts = 0; clockGates = 0;
+        p1.clocksGated = 0u;
+        p1.hwOpActive = true;
+        p1.hwOpEpoch = p1.sleepEpoch;
+        p1.hwOpCancelled = false;
+        p1.state = SHENG_DISP_STATE_SLEEPING;
+        p1.scanoutActive = 1u;
+        p1.panelQuiesced = 0u;
+        onBlock = nullptr;
+        gBlocks = 0;
+        sheng_display_standby_sleep_quiesce_gen(45u);
+        CHECK(gBlocks == 2u);
+        CHECK(p1.quiesceTimedOut && p1.hwOpCancelled && p1.hwOpActive && !biasCuts && !clockGates);
+        CHECK(!sheng_display_standby_is_quiesced() && sheng_display_standby_hw_busy());
+        // Aborted executeEnterStandby stops cleanly without calling biasCut or clockGate.
+        bool aborted = false;
+        CHECK(!executeEnterStandby(&p1, false, true, true, p1.hwOpEpoch, &aborted) && aborted);
+        CHECK(!biasCuts && !clockGates);
+        // Zero opEpoch also aborts executeEnterStandby immediately without biasCut/clockGate.
+        aborted = false;
+        CHECK(!executeEnterStandby(&p1, false, true, true, 0u, &aborted) && aborted);
+        CHECK(!biasCuts && !clockGates);
+        // Worker finishing during cancel-drain wakes quiesce and clears hwOpActive + hw_busy().
+        p1.hwOpActive = true;
+        p1.hwOpCancelled = false;
+        onBlock = [&]() { p1.hwOpActive = false; };
+        sheng_display_standby_sleep_quiesce_gen(450u);
+        CHECK(!onBlock && !p1.hwOpActive && !sheng_display_standby_hw_busy());
+        p1.hwOpActive = false;
+        p1.hwOpCancelled = false;
+
+        // B1-A: lowered mode (AUDIT) with clocksGatePartial=true and hwOpActive=false MUST publish unsafe=true!
+        p1.mode = SHENG_DISP_MODE_AUDIT;
+        p1.hwOpActive = false;
+        p1.hwOpCancelled = false;
+        p1.quiesceTimedOut = false;
+        p1.state = SHENG_DISP_STATE_RECOVERY_PENDING;
+        p1.clocksGated = 0u;
+        p1.clocksGatePartial = 1u;
+        publishDisplayQuiescedLocked(&p1);
+        CHECK(!sheng_display_standby_hw_busy() && sheng_display_standby_unsafe() && !sheng_display_standby_is_quiesced());
+        p1.clocksGatePartial = 0u;
+        // m2: failing partial ungate keeps clocksGated=0, clocksGatePartial=1, unsafe=true, !is_quiesced().
+        p1.mode = SHENG_DISP_MODE_CLKGATE;
+        p1.clocksGated = 1u;
+        p1.state = SHENG_DISP_STATE_ASLEEP;
+        ungateFail = true;
+        CHECK(!prepareRecovery(&p1, ensureNonZeroEpochLocked(&p1)));
+        ungateFail = false;
+        publishDisplayQuiescedLocked(&p1);
+        CHECK(!isClocksGated(&p1) && isClocksGatePartial(&p1) && sheng_display_standby_unsafe() && !sheng_display_standby_is_quiesced());
+        p1.clocksGatePartial = 0u;
+        // Genuinely idle AUDIT mode with state=AWAKE and no partial/timeout/busy reports unsafe=false.
+        p1.mode = SHENG_DISP_MODE_AUDIT;
+        p1.state = SHENG_DISP_STATE_AWAKE;
+        p1.restoreFailed = false;
+        publishDisplayQuiescedLocked(&p1);
+        CHECK(!sheng_display_standby_unsafe());
+        p1.mode = SHENG_DISP_MODE_CLKGATE;
+
+        // M1: recovery and clock gating refuse when baselineSaved==false or savedCbcrMask==0.
+        p1.baselineSaved = false;
+        p1.savedCbcrMask = 0u;
+        p1.panelQuiesced = 1u;
+        p1.scanoutActive = 0u;
+        CHECK(!executeEnterStandby(&p1, true, true, true, ensureNonZeroEpochLocked(&p1)));
+        CHECK(!gateDispCcClocks(&p1, ensureNonZeroEpochLocked(&p1)) && !isClocksGated(&p1));
+        p1.baselineSaved = true;
+        p1.savedCbcrMask = 1u;
+
+        // B1 early-exit path (mode lowered to AUDIT while hwOpActive=true): bounded drain must run and keep !quiesced.
+        p1.mode = SHENG_DISP_MODE_AUDIT;
+        p1.hwOpActive = true;
+        p1.hwOpEpoch = p1.sleepEpoch;
+        p1.hwOpCancelled = false;
+        onBlock = nullptr;
+        gBlocks = 0;
+        sheng_display_standby_sleep_quiesce_gen(451u);
+        CHECK(gBlocks == 1u && p1.hwOpCancelled && p1.hwOpActive && p1.quiesceTimedOut);
+        CHECK(!sheng_display_standby_is_quiesced() && sheng_display_standby_hw_busy());
+        // Lowered mode (AUDIT) must NOT mask hw_busy in the PM MMCX/MM1 rail decision.
+        CHECK(sheng_display_standby_hw_busy() && p1.mode < SHENG_DISP_MODE_SOFT);
+        // Early-exit drain succeeds promptly when worker clears hwOpActive.
+        onBlock = [&]() { p1.hwOpActive = false; };
+        sheng_display_standby_sleep_quiesce_gen(452u);
+        CHECK(!onBlock && !p1.hwOpActive && !p1.quiesceTimedOut && !sheng_display_standby_hw_busy());
+        p1.mode = SHENG_DISP_MODE_CLKGATE;
+
+        // B1 wake-race path: wake_async replaces epoch and launches a new-epoch op -> old quiesce must NOT cancel/wait on it.
+        p1.state = SHENG_DISP_STATE_AWAKE;
+        p1.audit.mmio_ready = 1u;
+        p1.clocksGated = 0u;
+        p1.hwOpActive = false;
+        p1.hwOpCancelled = false;
+        uint32_t newEpochOp = 0u;
+        onBlock = [&]() {
+            sheng_display_standby_wake_async();
+            newEpochOp = p1.sleepEpoch;
+            p1.hwOpActive = true;
+            p1.hwOpEpoch = newEpochOp;
+            p1.hwOpCancelled = false;
+        };
+        gBlocks = 0;
+        sheng_display_standby_sleep_quiesce_gen(453u);
+        CHECK(!onBlock && newEpochOp != 0u && p1.hwOpActive && p1.hwOpEpoch == newEpochOp && !p1.hwOpCancelled);
+        CHECK(gBlocks == 1u);
+        p1.hwOpActive = false;
+        p1.hwOpEpoch = 0u;
+
+        // M1: sleep_gen == 0 rejected cleanly; wake_async synchronously revokes gSleepReplaceGen
+        // AND revokes again under st->lock; second-entrant timeout revokes stale authorization.
+        replaceCalls = 0;
+        sheng_display_standby_sleep_quiesce_gen(0u);
+        CHECK(replaceCalls == 0u && sheng_display_standby_sleep_replace_gen() == 0u);
+        p1.state = SHENG_DISP_STATE_AWAKE;
+        p1.audit.mmio_ready = 1u;
+        p1.clocksGated = 0u;
+        p1.inSystemSleep = false;
+        onReplace = [&]() {
+            sheng_display_standby_wake_async();
+            CHECK(sheng_display_standby_sleep_replace_gen() == 0u);
+            // Simulate a successor entrant installing its own cookie before the old callback returns.
+            gSleepReplaceGen = 99u;
+        };
+        sheng_display_standby_sleep_quiesce_gen(46u);
+        // After epoch mismatch on return from prepare_sleep_replace(), M1 clears gSleepReplaceGen to 0 unconditionally.
+        CHECK(replaceCalls == 1u && sheng_display_standby_sleep_replace_gen() == 0u);
+        // Second entrant timing out on sleepReplaceInFlight revokes older cookie 99 -> 0 and drains active worker.
+        gSleepReplaceGen = 99u;
+        p1.sleepReplaceInFlight = true;
+        p1.sleepReplaceOwnerEpoch = 777u;
+        p1.hwOpActive = true;
+        p1.hwOpCancelled = false;
+        p1.inSystemSleep = false;
+        onBlock = nullptr;
+        gBlocks = 0;
+        sheng_display_standby_sleep_quiesce_gen(47u);
+        CHECK(gBlocks == 2u);
+        CHECK(sheng_display_standby_sleep_replace_gen() == 0u && p1.quiesceTimedOut && p1.hwOpCancelled);
+        CHECK(!sheng_display_standby_is_quiesced() && sheng_display_standby_hw_busy());
+        p1.sleepReplaceInFlight = false;
+        p1.sleepReplaceOwnerEpoch = 0u;
+        p1.hwOpActive = false;
+        p1.hwOpCancelled = false;
+        gSleepReplaceGen = 0u;
+
+        // m2: wake gen skips 0 on init and wrap (UINT32_MAX -> 1).
+        CHECK(nextWakeGen(0u) == 1u && nextWakeGen(UINT32_MAX) == 1u);
+        gWakeGen = UINT32_MAX;
+        gWakeState = SHENG_DISP_WAKE_READY;
+        publishWakeSnapshotLocked(SHENG_DISP_WAKE_ACTIVE);
+        CHECK(gWakeGen == 1u);
+
+        // M5: shared ext clock readiness/acquire works while wantOff=true and panel ASLEEP (never clears wantOff).
+        sheng_system_sleeping = 0u;
+        p1.inSystemSleep = false;
+        p1.state = SHENG_DISP_STATE_ASLEEP;
+        p1.wantOff = true;
+        p1.clocksGated = 0u;
+        p1.irqRegsAccessible = true;
+        p1.audit.mmio_ready = 1u;
+        syncMmioReadyLocked(&p1, true);
+        CHECK(!sheng_display_standby_mmio_ready());
+        CHECK(sheng_display_standby_ext_clock_ready());
+        CHECK(sheng_display_standby_acquire_ext_clock() && p1.wantOff);
+        sheng_display_standby_release_ext_clock();
+        CHECK(p1.wantOff);
+
+        // m3: request_ext_clock followed by cancel_ext_clock clears extClockWanted and arms extClockRegateWanted.
+        p1.mode = SHENG_DISP_MODE_CLKGATE;
+        p1.state = SHENG_DISP_STATE_ASLEEP;
+        p1.wantOff = true;
+        p1.clocksGated = 1u;
+        p1.clocksGatePartial = 0u;
+        p1.extClockWanted = false;
+        p1.extClockRegateWanted = false;
+        syncMmioReadyLocked(&p1, false);
+        CHECK(!sheng_display_standby_request_ext_clock());
+        CHECK(p1.extClockWanted && !p1.extClockRegateWanted);
+        sheng_display_standby_cancel_ext_clock();
+        CHECK(!p1.extClockWanted && p1.extClockRegateWanted);
+        p1.extClockRegateWanted = false;
+        p1.clocksGated = 0u;
+
+        // B1-A: failed ENTER recovery -> FAULTED with unrecoveredFault=true stays unsafe even across AUDIT downgrade.
+        p1.mode = SHENG_DISP_MODE_CLKGATE;
+        p1.state = SHENG_DISP_STATE_FAULTED;
+        p1.unrecoveredFault = true;
+        p1.restoreFailed = false;
+        p1.quiesceTimedOut = false;
+        p1.scanoutActive = 1u;
+        p1.clocksGated = 0u;
+        p1.clocksGatePartial = 0u;
+        cold = false;
+        publishDisplayQuiescedLocked(&p1);
+        CHECK(sheng_display_standby_unsafe());
+        CHECK(sheng_display_standby_control(1, SHENG_DISP_MODE_AUDIT) == 0);
+        CHECK(p1.state == SHENG_DISP_STATE_RECOVERY_PENDING && p1.unrecoveredFault && sheng_display_standby_unsafe());
+        p1.unrecoveredFault = false;
+        p1.state = SHENG_DISP_STATE_AWAKE;
+        publishDisplayQuiescedLocked(&p1);
+        CHECK(!sheng_display_standby_unsafe());
+        // B1-A: probe failure (kDispInitFailed) reports unsafe directly without waiting for sleep_quiesce_gen().
+        const uint32_t savedInit = gInitState;
+        gState = nullptr;
+        gInitState = kDispInitFailed;
+        gDisplayUnsafe = 0u;
+        CHECK(sheng_display_standby_unsafe());
+        gInitState = savedInit;
+        gState = &p1;
+
+        // N-M1: sleep_quiesce_gen() masks & drains display IRQs BEFORE releasing st->lock for prepare_sleep_replace(),
+        // and auditIrqAccess() drains IRQs before withdrawing irqRegsAccessible while clocks remain on.
+        p1.mode = SHENG_DISP_MODE_AUDIT;
+        p1.state = SHENG_DISP_STATE_AWAKE;
+        p1.inSystemSleep = false;
+        p1.mdss.va = kIrqMdss;
+        p1.mdp.va = kIrqMdp;
+        p1.extIrqReady = true;
+        p1.irqRegsAccessible = true;
+        p1.vblankWanted = 1;
+        p1.audit.mmio_ready = 1u;
+        irqEnable = SHENG_DISP_MDP_IRQ_INTF1_VSYNC;
+        irqStatus = SHENG_DISP_MDP_IRQ_INTF1_VSYNC;
+        bool sawIrqsDrainedBeforeAudit = false;
+        replaceCalls = 0u;
+        onReplace = [&]() {
+            sawIrqsDrainedBeforeAudit = (irqEnable == 0u && irqStatus == 0u && !p1.irqRegsAccessible);
+            sampleAuditLocked(&p1);
+            CHECK(irqEnable == 0u && irqStatus == 0u && !p1.irqRegsAccessible);
+        };
+        sheng_system_sleeping = 1u;
+        sheng_display_standby_sleep_quiesce_gen(48u);
+        CHECK(replaceCalls == 1u && sawIrqsDrainedBeforeAudit && irqEnable == 0u && irqStatus == 0u && !p1.irqRegsAccessible);
+        // Direct auditIrqAccess() drain path when inSystemSleep transitions while irqRegsAccessible is still true.
+        p1.irqRegsAccessible = true;
+        irqEnable = kDisplayIrqBits;
+        irqStatus = kDisplayIrqBits;
+        auditIrqAccess(&p1, true);
+        CHECK(irqEnable == 0u && irqStatus == 0u && !p1.irqRegsAccessible);
+        irqIo = 0u;
+        irqEnable = 0u;
+        irqStatus = 0u;
+
+        // R7-B1: lock-free sheng_display_standby_active_requires_quiesce() tracks live mode across runtime transitions.
+        sheng_system_sleeping = 0u;
+        p1.inSystemSleep = false;
+        p1.quiesceTimedOut = false;
+        p1.unrecoveredFault = false;
+        p1.restoreFailed = false;
+        p1.hwOpActive = false;
+        p1.state = SHENG_DISP_STATE_AWAKE;
+        p1.mode = SHENG_DISP_MODE_AUDIT;
+        p1.mdss.va = 0; p1.mdp.va = 1;
+        publishDisplayQuiescedLocked(&p1);
+        CHECK(!sheng_display_standby_active_requires_quiesce());
+        CHECK(sheng_display_standby_control(1, SHENG_DISP_MODE_CLKGATE) == 0);
+        CHECK(sheng_display_standby_active_requires_quiesce());
+        CHECK(sheng_display_standby_control(1, SHENG_DISP_MODE_AUDIT) == 0);
+        CHECK(!sheng_display_standby_active_requires_quiesce());
+
+        // R7-M1: fault reset after 3 initial baseline-capture failures must NOT stop live scanout before validating baseline;
+        // once hardware recovers, fresh baseline capture succeeds on the untouched pipeline without stopping timing.
+        p1.dispCc.va = 1;
+        p1.baselineSaved = false;
+        p1.savedCbcrMask = 0u;
+        p1.state = SHENG_DISP_STATE_FAULTED;
+        p1.unrecoveredFault = true;
+        p1.restoreFailed = false;
+        p1.scanoutActive = 1u;
+        p1.panelQuiesced = 0u;
+        p1.clocksGated = 0u;
+        p1.clocksGatePartial = 0u;
+        p1.dmaCancelledPending = 0u;
+        p1.dsiResetPendingMask = 0u;
+        cold = false;
+        timing[0] = timing[1] = 1u;
+        suspended = false;
+        CHECK(sheng_display_standby_control(1, SHENG_DISP_MODE_AUDIT) == 0);
+        CHECK(p1.state == SHENG_DISP_STATE_RECOVERY_PENDING && p1.unrecoveredFault && sheng_display_standby_unsafe());
+        bool rbConfirmed = true;
+        failCaptureBaseline = true;
+        CHECK(!executeExitStandby(&p1, false, &rbConfirmed, ensureNonZeroEpochLocked(&p1)));
+        CHECK(p1.audit.last_err == -26 && !rbConfirmed && timing[0] == 1u && timing[1] == 1u &&
+              isScanoutActive(&p1) && !suspended && p1.unrecoveredFault && sheng_display_standby_unsafe());
+        failCaptureBaseline = false;
+        CHECK(executeExitStandby(&p1, false, &rbConfirmed, ensureNonZeroEpochLocked(&p1)));
+        CHECK(p1.baselineSaved && p1.savedCbcrMask == 1u && timing[0] == 1u && timing[1] == 1u && !suspended);
+        timing[0] = timing[1] = 0u;
+        p1.unrecoveredFault = false;
+
+        // R7-M2: live diagnostics and ext-clock acquisition/request do NOT read live MMIO or overwrite cachedRow while hwOpActive.
+        p1.state = SHENG_DISP_STATE_ASLEEP;
+        p1.mode = SHENG_DISP_MODE_CLKGATE;
+        p1.wantOff = true;
+        p1.clocksGated = 0u;
+        p1.clocksGatePartial = 0u;
+        p1.irqRegsAccessible = true;
+        p1.audit.mmio_ready = 1u;
+        p1.cachedRow = {};
+        p1.cachedRow.fsm_state = SHENG_DISP_STATE_ASLEEP;
+        p1.audit.fsm_state = SHENG_DISP_STATE_FAULTED;
+        p1.hwOpActive = true;
+        const unsigned auditsBefore = sampleAuditCalls;
+        char diagBuf[256] = {};
+        CHECK(sheng_display_standby_diag_row(0u, diagBuf, sizeof(diagBuf)) > 0u);
+        CHECK(sampleAuditCalls == auditsBefore && p1.cachedRow.fsm_state == SHENG_DISP_STATE_ASLEEP);
+        CHECK(!sheng_display_standby_acquire_ext_clock());
+        p1.extClockGen = 0u;
+        p1.extClockWanted = false;
+        p1.extClockRegateWanted = true;
+        CHECK(!sheng_display_standby_request_ext_clock_gen(10u));
+        CHECK(sampleAuditCalls == auditsBefore && p1.extClockWanted && !p1.extClockRegateWanted);
+        p1.hwOpActive = false;
+
+        // m3: generation-ordered ext-clock request/cancel rejects stale generations and accepts current/newer ones.
+        p1.extClockGen = 0u;
+        p1.clocksGated = 1u;
+        p1.extClockWanted = false;
+        p1.extClockRegateWanted = false;
+        sheng_display_standby_cancel_ext_clock_gen(5u);
+        CHECK(p1.extClockGen == 5u && !p1.extClockWanted && p1.extClockRegateWanted);
+        CHECK(!sheng_display_standby_request_ext_clock_gen(4u)); // stale request ignored
+        CHECK(!p1.extClockWanted && p1.extClockRegateWanted && p1.extClockGen == 5u);
+        CHECK(!sheng_display_standby_request_ext_clock_gen(6u)); // newer request accepted
+        CHECK(p1.extClockWanted && !p1.extClockRegateWanted && p1.extClockGen == 6u);
+        sheng_display_standby_cancel_ext_clock_gen(5u); // stale cancel ignored
+        CHECK(p1.extClockWanted && !p1.extClockRegateWanted && p1.extClockGen == 6u);
+        sheng_display_standby_cancel_ext_clock_gen(6u); // matching cancel accepted
+        CHECK(!p1.extClockWanted && p1.extClockRegateWanted && p1.extClockGen == 6u);
+        p1.extClockRegateWanted = false;
+        p1.clocksGated = 0u;
+
+        // R7-M3: timed-out SLEEP_IN DMA reports needsRecovery=true so worker enters RECOVERY_PENDING + unrecoveredFault,
+        // never publishing false AWAKE on AUDIT downgrade.
+        p1.state = SHENG_DISP_STATE_SLEEPING;
+        p1.scanoutActive = 1u;
+        p1.panelQuiesced = 0u;
+        p1.dmaCancelledPending = 1u;
+        failDcs = 1u << (SHENG_MIPI_DCS_ENTER_SLEEP_MODE & 15u);
+        bool enterAborted = false, enterNeedsRecovery = false;
+        CHECK(!executeEnterStandby(&p1, false, true, false, ensureNonZeroEpochLocked(&p1), &enterAborted, &enterNeedsRecovery));
+        CHECK(!enterAborted && enterNeedsRecovery);
+        failDcs = 0u;
+        p1.dmaCancelledPending = 0u;
+
+        // R7-M4: wake_async() in AUDIT (AWAKE) runs sheng_dpu9_invalidate_layout() strictly BEFORE publishing gMmioReady=1.
+        p1.mode = SHENG_DISP_MODE_AUDIT;
+        p1.state = SHENG_DISP_STATE_AWAKE;
+        p1.wantOff = false;
+        p1.inSystemSleep = true;
+        p1.hwOpActive = false;
+        p1.clocksGated = 0u;
+        p1.clocksGatePartial = 0u;
+        p1.audit.mmio_ready = 1u;
+        p1.authorizedWakeGen = 0u;
+        gMmioReady = 0u;
+        sheng_system_sleeping = 0u;
+        bool sawHiddenReadyDuringInvalidate = false;
+        onInvalidateLayout = [&]() {
+            sawHiddenReadyDuringInvalidate = (!sheng_display_standby_mmio_ready() && gMmioReady == 0u &&
+                                              p1.wakeLayoutInvalidatePending);
+        };
+        const unsigned invBefore = layoutInvalidations;
+        sheng_display_standby_wake_async();
+        CHECK(layoutInvalidations == invBefore + 1u && sawHiddenReadyDuringInvalidate);
+        CHECK(!p1.wakeLayoutInvalidatePending && p1.wakeLayoutInvalidateOwnerGen == 0u &&
+              sheng_display_standby_mmio_ready() && gMmioReady == 1u);
+
+        // R7-M4 (overlapping wake): nested wake_async() while Wake 1 is mid-invalidation MUST NOT clear
+        // wakeLayoutInvalidatePending or reopen gMmioReady before Wake 1 finishes invalidation.
+        p1.inSystemSleep = true;
+        p1.authorizedWakeGen = 0u;
+        gMmioReady = 0u;
+        bool nestedSawStillHidden = false;
+        onInvalidateLayout = [&]() {
+            sheng_display_standby_wake_async(); // overlapping Wake 2
+            nestedSawStillHidden = (p1.wakeLayoutInvalidatePending && p1.wakeLayoutInvalidateOwnerGen != 0u &&
+                                    !sheng_display_standby_mmio_ready() && gMmioReady == 0u);
+        };
+        const unsigned invOverlapBefore = layoutInvalidations;
+        sheng_display_standby_wake_async();
+        CHECK(layoutInvalidations == invOverlapBefore + 1u && nestedSawStillHidden);
+        CHECK(!p1.wakeLayoutInvalidatePending && p1.wakeLayoutInvalidateOwnerGen == 0u &&
+              sheng_display_standby_mmio_ready() && gMmioReady == 1u);
+
+        // R7-M4 (null-state OFF): disp-standby=0 dpu-vblank=0 dp<3 (gState==nullptr, kDispInitNotRequested)
+        // withdraws readiness on quiesce, invalidates DPU9 layout on wake BEFORE reopening readiness,
+        // coalesces overlapping wakes without stranding readiness at 0, and serializes against racing sleep_quiesce.
+        {
+            const uint32_t savedInitState = gInitState;
+            gState = nullptr;
+            gInitState = kDispInitNotRequested;
+            gNullStateSleeping = 0u;
+            gNullStateWakeInvalidating = 0u;
+            gNullStateLock = 0u;
+            gMmioReady = 1u;
+            gStandbyWaitNeeded = 0u;
+            gDisplayUnsafe = 0u;
+            gActiveStandbyRequiresQuiesce = 0u;
+            sheng_system_sleeping = 0u;
+            CHECK(sheng_display_standby_mmio_ready() && sheng_display_standby_wait_awake());
+            sheng_display_standby_sleep_quiesce_gen(90u);
+            CHECK(!sheng_display_standby_mmio_ready() && !sheng_display_standby_wait_awake() &&
+                  !sheng_display_standby_unsafe() && !sheng_display_standby_active_requires_quiesce());
+            bool nullSawHiddenDuringInv = false;
+            onInvalidateLayout = [&]() {
+                // Overlapping null-state Wake 2 while Wake 1 is mid-invalidation MUST coalesce cleanly
+                // without clobbering Wake 1's invalidation token or stranding gMmioReady at 0.
+                sheng_display_standby_wake_async();
+                nullSawHiddenDuringInv = (!sheng_display_standby_mmio_ready() && !sheng_display_standby_wait_awake() &&
+                                          gNullStateWakeInvalidating != 0u);
+            };
+            const unsigned nullInvBefore = layoutInvalidations;
+            sheng_display_standby_wake_async();
+            CHECK(layoutInvalidations == nullInvBefore + 1u && nullSawHiddenDuringInv);
+            CHECK(gNullStateWakeInvalidating == 0u && sheng_display_standby_mmio_ready() &&
+                  sheng_display_standby_wait_awake());
+
+            // Null-state sleep_quiesce_gen() arriving during Wake 1's unlocked layout invalidation
+            // prevents Wake 1 from reopening gMmioReady when it finishes.
+            sheng_display_standby_sleep_quiesce_gen(91u);
+            onInvalidateLayout = [&]() {
+                sheng_display_standby_sleep_quiesce_gen(92u);
+            };
+            sheng_display_standby_wake_async();
+            CHECK(gNullStateSleeping == 1u && gNullStateWakeInvalidating == 0u &&
+                  !sheng_display_standby_mmio_ready() && !sheng_display_standby_wait_awake());
+
+            // Multi-threaded null-state race under ASan/UBSan + TSan: concurrent wake_async + sleep_quiesce_gen.
+            std::atomic<bool> stopNullRace{false};
+            std::thread nullSleeper([&]() {
+                uint32_t gen = 100u;
+                while (!stopNullRace.load(std::memory_order_relaxed)) {
+                    sheng_display_standby_sleep_quiesce_gen(++gen);
+                    std::this_thread::yield();
+                }
+            });
+            for (unsigned i = 0; i < 64u; ++i) {
+                sheng_display_standby_wake_async();
+            }
+            stopNullRace.store(true, std::memory_order_relaxed);
+            nullSleeper.join();
+            // Final clean wake restores readiness deterministically.
+            sheng_display_standby_wake_async();
+            CHECK(gNullStateSleeping == 0u && gNullStateWakeInvalidating == 0u &&
+                  sheng_display_standby_mmio_ready() && sheng_display_standby_wait_awake());
+            gInitState = savedInitState;
+            gState = &p1;
+        }
+
+        // R7-M4 (initialized EXIT worker vs Wake 1): while Wake 1 holds wakeLayoutInvalidateOwnerGen unlocked,
+        // a concurrent worker EXIT completing AWAKE leaves wakeLayoutInvalidateOwnerGen intact and keeps gMmioReady=0,
+        // so Wake 1 still revalidates ownership, reopens readiness, and delivers system_wake_recovery().
+        {
+            p1.mode = SHENG_DISP_MODE_CLKGATE;
+            p1.state = SHENG_DISP_STATE_ASLEEP;
+            p1.wantOff = false;
+            p1.inSystemSleep = true;
+            p1.hwOpActive = false;
+            p1.clocksGated = 0u;
+            p1.clocksGatePartial = 0u;
+            p1.audit.mmio_ready = 1u;
+            p1.authorizedWakeGen = 0u;
+            p1.preSleepReplaced = true;
+            gMmioReady = 0u;
+            sheng_system_sleeping = 0u;
+            const unsigned recBefore = wakeRecoveryCalls;
+            bool exitKeptOwnerIntact = false;
+            onInvalidateLayout = [&]() {
+                // Simulate worker EXIT finishing AWAKE while Wake 1 is mid-invalidation:
+                // worker must preserve wakeLayoutInvalidateOwnerGen & wakeLayoutInvalidatePending.
+                p1.state = SHENG_DISP_STATE_AWAKE;
+                if (p1.wakeLayoutInvalidateOwnerGen == 0u) p1.wakeLayoutInvalidatePending = false;
+                syncMmioReadyLocked(&p1, true);
+                exitKeptOwnerIntact = (p1.wakeLayoutInvalidatePending && p1.wakeLayoutInvalidateOwnerGen != 0u &&
+                                       gMmioReady == 0u && !sheng_display_standby_mmio_ready());
+            };
+            sheng_display_standby_wake_async();
+            CHECK(exitKeptOwnerIntact);
+            CHECK(!p1.wakeLayoutInvalidatePending && p1.wakeLayoutInvalidateOwnerGen == 0u &&
+                  sheng_display_standby_mmio_ready() && gMmioReady == 1u);
+            CHECK(wakeRecoveryCalls == recBefore + 1u && wakeRecoveryPreReplacedSeen);
+        }
+
+        // R8-M1: already-reserved healthy external DP stream retains extClockReady across ordinary internal ENTER
+        // (hwOpActive=true, !inSystemSleep) without running live audit or allowing a second acquisition,
+        // while system sleep still revokes readiness.
+        p1.mode = SHENG_DISP_MODE_CLKGATE;
+        p1.state = SHENG_DISP_STATE_AWAKE;
+        p1.inSystemSleep = false;
+        p1.hwOpActive = false;
+        p1.clocksGated = 0u;
+        p1.clocksGatePartial = 0u;
+        p1.irqRegsAccessible = true;
+        p1.audit.mmio_ready = 1u;
+        p1.extClockReserved = false;
+        p1.extClockGen = 0u;
+        CHECK(sheng_display_standby_acquire_ext_clock());
+        p1.hwOpActive = true;
+        publishExtClockReady(&p1);
+        const unsigned r8Audits = sampleAuditCalls;
+        CHECK(sheng_display_standby_ext_clock_ready());
+        CHECK(sheng_display_standby_request_ext_clock_gen(20u));
+        CHECK(sampleAuditCalls == r8Audits && !sheng_display_standby_acquire_ext_clock());
+        p1.inSystemSleep = true;
+        publishExtClockReady(&p1);
+        CHECK(!sheng_display_standby_ext_clock_ready());
+        sheng_display_standby_release_ext_clock();
+        p1.inSystemSleep = false;
+        p1.hwOpActive = false;
+
+        // m3: cancel_ext_clock_gen() during SLEEPING ENTER latches extClockRegateWanted so worker re-gates on ASLEEP commit.
+        p1.mode = SHENG_DISP_MODE_CLKGATE;
+        p1.state = SHENG_DISP_STATE_SLEEPING;
+        p1.wantOff = true;
+        p1.inSystemSleep = false;
+        p1.clocksGated = 0u;
+        p1.extClockGen = 20u;
+        p1.extClockWanted = true;
+        p1.extClockRegateWanted = false;
+        sheng_display_standby_cancel_ext_clock_gen(21u);
+        CHECK(!p1.extClockWanted && p1.extClockRegateWanted && p1.extClockGen == 21u);
+        p1.extClockRegateWanted = false;
+
+        // R10-M1: wake_async() MUST signal workEvent BEFORE invoking native_legacy_display_note_system_wake_recovery()
+        // so a started worker parked on wakeLayoutInvalidatePending wakes to exit ASLEEP even if the recovery callback
+        // blocks waiting for a framebuffer work-loop gate held by a first flip waiting on awakeEvent.
+        {
+            p1.mode = SHENG_DISP_MODE_CLKGATE;
+            p1.state = SHENG_DISP_STATE_ASLEEP;
+            p1.wantOff = false;
+            p1.inSystemSleep = true;
+            p1.hwOpActive = false;
+            p1.clocksGated = 0u;
+            p1.clocksGatePartial = 0u;
+            p1.audit.mmio_ready = 1u;
+            p1.authorizedWakeGen = 0u;
+            p1.workerStarted = true;
+            gMmioReady = 0u;
+            sheng_system_sleeping = 0u;
+            gWatchedWorkEvent = &p1.workEvent;
+            gWorkEventWakeups = 0u;
+            unsigned wakeupsBeforeRecovery = 0u;
+            onWakeRecovery = [&]() {
+                wakeupsBeforeRecovery = gWorkEventWakeups;
+            };
+            sheng_display_standby_wake_async();
+            gWatchedWorkEvent = nullptr;
+            CHECK(wakeupsBeforeRecovery >= 1u && gWorkEventWakeups == wakeupsBeforeRecovery);
+        }
+
+        // R8-m1: timed-out pre-mutation ENTER returning AWAKE with wantOff=true MUST wake worker on wake_async().
+        p1.mode = SHENG_DISP_MODE_CLKGATE;
+        p1.state = SHENG_DISP_STATE_AWAKE;
+        p1.wantOff = true;
+        p1.inSystemSleep = true;
+        p1.quiesceTimedOut = true;
+        p1.quiesceTimeoutEpoch = p1.sleepEpoch;
+        p1.workerStarted = true;
+        gWatchedWorkEvent = &p1.workEvent;
+        gWorkEventWakeups = 0u;
+        sheng_display_standby_wake_async();
+        gWatchedWorkEvent = nullptr;
+        CHECK(!p1.inSystemSleep && !p1.quiesceTimedOut && gWorkEventWakeups >= 1u);
+
+        sheng_system_sleeping = 0u;
+        gState = nullptr;
     }
     gState = nullptr;
 }

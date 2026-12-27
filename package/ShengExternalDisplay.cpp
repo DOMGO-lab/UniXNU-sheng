@@ -77,7 +77,8 @@ bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, IOMemoryDescriptor **o
 typedef void (*ShengExtVblankCb)(uint64_t absTime, uint64_t contTime, void *ctx);
 void sheng_ext_vblank_register(ShengExtVblankCb cb, void *ctx) __attribute__((weak_import));
 void sheng_ext_vblank_enable(bool on) __attribute__((weak_import));
-bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+bool sheng_display_standby_ext_clock_ready(void) __attribute__((weak_import));
+bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active;
 
@@ -234,6 +235,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     bool stopPending;
     bool pmOff;
     bool blankNeeded;
+    bool sinkPowerOnNeeded;
     uint64_t connectedGeneration;
     IOCommandGate *hotplugGate;
     const OriginalLegacySwapRequest *reportRequest;
@@ -258,6 +260,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     IOTimerEventSource *vsyncFallbackTimer;
     IOTimerEventSource *fenceTimer;
     IOTimerEventSource *latchTimer;
+    IOTimerEventSource *sinkPowerTimer;
+    bool fallbackTimerArmed;
+    uint64_t fallbackTimerDeadlineAbs;
+    bool sinkPowerRetryStamped;
+    uint64_t lastSinkPowerRetryAbs;
     volatile uint64_t hwVblankAbs;
     volatile uint64_t hwVblankCont;
     volatile uint32_t hwVblankSeq;
@@ -683,6 +690,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         for (unsigned i = 0; i < modeCount; ++i) {
             if (modes[i].preferred) { selected = i; break; }
         }
+        ShengDpTiming chosen = {};
+        if (sheng_dp_get_selected_mode(&chosen)) {
+            const int at = sheng_dp_find_mode(modes, modeCount, &chosen);
+            if (at >= 0) return static_cast<unsigned>(at);
+        }
         ShengDpTiming resume = {};
         if (sheng_dp_get_resume_mode(&resume)) {
             const int at = sheng_dp_find_mode(modes, modeCount, &resume);
@@ -914,24 +926,78 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         checkLatchComplete();
     }
 
+    bool fallbackRetryNeeded() const {
+        if (!connected) return stopPending && !latchTimer;
+        const bool needSinkRetry = sinkPowerOnNeeded && !pmOff && !stopPending &&
+                                   !sinkPowerTimer && (!latchTimer || latchArmed);
+        const bool needStopRetry = stopPending && !latchTimer;
+        return needSinkRetry || needStopRetry;
+    }
+
+    void cancelFallbackTimer() {
+        if (vsyncFallbackTimer) vsyncFallbackTimer->cancelTimeout();
+        fallbackTimerArmed = false;
+        fallbackTimerDeadlineAbs = 0;
+    }
+
+    void scheduleFallbackTimerUS(UInt32 us) {
+        if (!vsyncFallbackTimer) return;
+        uint64_t deltaAbs = 0;
+        nanoseconds_to_absolutetime(static_cast<uint64_t>(us) * 1000ull, &deltaAbs);
+        const uint64_t now = mach_absolute_time();
+        const uint64_t wantDeadline = now + deltaAbs;
+        // R8-M1 / R12-m2: preserve an existing earlier-or-equal deadline and program the exact
+        // absolute deadline via wakeAtTime() so preemption before programming cannot push expiry
+        // past wantDeadline; commit cached armed state only on successful scheduling.
+        if (fallbackTimerArmed && fallbackTimerDeadlineAbs <= wantDeadline) {
+            return;
+        }
+        if (vsyncFallbackTimer->wakeAtTime(static_cast<AbsoluteTime>(wantDeadline)) == kIOReturnSuccess) {
+            fallbackTimerArmed = true;
+            fallbackTimerDeadlineAbs = wantDeadline;
+        }
+    }
+
     static void fallbackVsyncFired(OSObject *owner, IOTimerEventSource *) {
         static_cast<ShengExternalDisplay *>(owner)->fallbackVsyncTick();
     }
 
     void fallbackVsyncTick() {
-        if (!connected || !vsyncWanted()) return;
+        fallbackTimerArmed = false;
+        fallbackTimerDeadlineAbs = 0;
+        if (stopPending) {
+            if (stopPipe() && sinkPowerOnNeeded && connected && !pmOff) {
+                if (ensureSinkPowerOn()) kickSwapQueue();
+                else armSinkPowerRetry();
+            }
+            if (connected && vsyncWanted()) armFallbackVsync();
+            return;
+        }
+        if (!connected) return;
+        if (sinkPowerOnNeeded && !pmOff) {
+            if (ensureSinkPowerOn()) {
+                kickSwapQueue();
+            } else if (!sinkPowerTimer && (!latchTimer || latchArmed)) {
+                armSinkPowerRetry();
+            }
+        }
+        if (!vsyncWanted()) return;
         const uint64_t now = mach_absolute_time();
         if (!lastVsyncSent || now - lastVsyncSent >= 2 * vsyncInterval) {
             lastVsyncSent = now;
             native_legacy_vsync_notify(this, now, mach_continuous_time(), vsyncInterval);
             __atomic_fetch_add(&gExtStats[10], 1u, __ATOMIC_RELAXED);
         }
-        if (vsyncFallbackTimer) vsyncFallbackTimer->setTimeoutUS(static_cast<UInt32>(2000000u / (vsyncHz ? vsyncHz : 60u)));
+        scheduleFallbackTimerUS(static_cast<UInt32>(2000000u / (vsyncHz ? vsyncHz : 60u)));
     }
 
     void armFallbackVsync() {
-        if (vsyncFallbackTimer && connected && vsyncWanted()) {
-            vsyncFallbackTimer->setTimeoutUS(static_cast<UInt32>(2000000u / (vsyncHz ? vsyncHz : 60u)));
+        if (!vsyncFallbackTimer) return;
+        if (fallbackRetryNeeded()) {
+            scheduleFallbackTimerUS(stopPending ? 100000u : 20000u);
+        }
+        if (connected && vsyncWanted()) {
+            scheduleFallbackTimerUS(static_cast<UInt32>(2000000u / (vsyncHz ? vsyncHz : 60u)));
         }
     }
 
@@ -971,6 +1037,42 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
     static void latchTimerFired(OSObject *owner, IOTimerEventSource *) {
         static_cast<ShengExternalDisplay *>(owner)->checkLatchComplete();
+    }
+
+    static void sinkPowerTimerFired(OSObject *owner, IOTimerEventSource *) {
+        static_cast<ShengExternalDisplay *>(owner)->retrySinkPowerOn();
+    }
+
+    void armSinkPowerRetry() {
+        if (!sinkPowerOnNeeded || !connected || pmOff || stopPending) return;
+        if (sinkPowerTimer) {
+            sinkPowerTimer->setTimeoutMS(20);
+        } else if (latchTimer && !latchArmed) {
+            latchTimer->setTimeoutMS(20);
+        } else if (vsyncFallbackTimer) {
+            scheduleFallbackTimerUS(20000u);
+        }
+    }
+
+    void retrySinkPowerOn() {
+        if (stopPending) {
+            if (stopPipe() && sinkPowerOnNeeded && connected && !pmOff) {
+                if (ensureSinkPowerOn()) kickSwapQueue();
+                else armSinkPowerRetry();
+            }
+            return;
+        }
+        if (!sinkPowerOnNeeded) return;
+        if (!connected || pmOff) {
+            sinkPowerOnNeeded = false;
+            if (sinkPowerTimer) sinkPowerTimer->cancelTimeout();
+            return;
+        }
+        if (ensureSinkPowerOn()) {
+            kickSwapQueue();
+        } else {
+            armSinkPowerRetry();
+        }
     }
 
     void armLatch(const OriginalLegacySwapRequest *request, int slot, uint32_t frame) {
@@ -1025,7 +1127,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
     void cancelTransfers() {
         if (fenceTimer) fenceTimer->cancelTimeout();
-        if (latchTimer) latchTimer->cancelTimeout();
+        if (latchTimer && !stopPending && (sinkPowerTimer || !sinkPowerOnNeeded)) latchTimer->cancelTimeout();
         fenceFor = nullptr;
         directRetryFor = nullptr;
         fenceCaptured = false;
@@ -1043,6 +1145,8 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         stopPending = !sheng_dp_dpu_stop();
         if (stopPending) {
             if (latchTimer) latchTimer->setTimeoutMS(100);
+            else if (vsyncFallbackTimer) scheduleFallbackTimerUS(100000u);
+            else if (sinkPowerTimer) sinkPowerTimer->setTimeoutMS(100);
             return false;
         }
         releaseDirectSlots();
@@ -1057,7 +1161,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                                        generation ? this : nullptr, generation)) return true;
         // SEND_VIDEO may have failed after enabling INTF_0.
         stopPending = sheng_dp_dpu_is_active();
-        if (stopPending && latchTimer) latchTimer->setTimeoutMS(100);
+        if (stopPending) {
+            if (latchTimer) latchTimer->setTimeoutMS(100);
+            else if (vsyncFallbackTimer) scheduleFallbackTimerUS(100000u);
+            else if (sinkPowerTimer) sinkPowerTimer->setTimeoutMS(100);
+        }
         return false;
     }
 
@@ -1080,33 +1188,109 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         (void)sheng_dp_set_sink_power(false);
     }
 
+    bool ensureSinkPowerOn() {
+        if (!sinkPowerOnNeeded) return true;
+        if (!connected || pmOff) {
+            sinkPowerOnNeeded = false;
+            sinkPowerRetryStamped = false;
+            lastSinkPowerRetryAbs = 0;
+            if (sinkPowerTimer && !stopPending) sinkPowerTimer->cancelTimeout();
+            return false;
+        }
+        if (stopPending) return false;
+        if (!dispClockReady()) return false;
+        if (!sheng_dp_set_sink_power(true)) return false;
+        sinkPowerOnNeeded = false;
+        sinkPowerRetryStamped = false;
+        lastSinkPowerRetryAbs = 0;
+        if (sinkPowerTimer) sinkPowerTimer->cancelTimeout();
+        return true;
+    }
+
     void setPowerOnGate(bool on) {
         pmOff = !on;
         blankNeeded = !on && connected;
-        if (!connected || stopPending) return;
-        if (!on) {
-            submitPowerBlank();
-        } else {
-            if (dispClockReady()) (void)sheng_dp_set_sink_power(true);
-            armFallbackVsync();
-            kickSwapQueue();
+        // R10-B1: check disconnected state before touching any timer member.
+        if (!connected) {
+            sinkPowerOnNeeded = false;
+            sinkPowerRetryStamped = false;
+            lastSinkPowerRetryAbs = 0;
+            return;
         }
+        if (!on) {
+            sinkPowerOnNeeded = false;
+            sinkPowerRetryStamped = false;
+            lastSinkPowerRetryAbs = 0;
+            if (sinkPowerTimer && !stopPending) sinkPowerTimer->cancelTimeout();
+            if (stopPending) return;
+            submitPowerBlank();
+            return;
+        }
+        if (stopPending) {
+            sinkPowerOnNeeded = true;
+            sinkPowerRetryStamped = true;
+            lastSinkPowerRetryAbs = mach_absolute_time();
+            return;
+        }
+        // R8-M1: defer & retry sink D3->D0 via dedicated sinkPowerTimer (with latch/fallback backup)
+        // if clocks are transiently unavailable instead of dropping power-on.
+        if (dispClockReady()) {
+            sinkPowerOnNeeded = !sheng_dp_set_sink_power(true);
+        } else {
+            sinkPowerOnNeeded = true;
+        }
+        if (sinkPowerOnNeeded) {
+            sinkPowerRetryStamped = true;
+            lastSinkPowerRetryAbs = mach_absolute_time();
+            armSinkPowerRetry();
+        } else {
+            sinkPowerRetryStamped = false;
+            lastSinkPowerRetryAbs = 0;
+            if (sinkPowerTimer) sinkPowerTimer->cancelTimeout();
+        }
+        armFallbackVsync();
+        kickSwapQueue();
     }
 
     void checkLatchComplete() {
         if (stopPending) {
-            (void)stopPipe();
+            if (stopPipe() && sinkPowerOnNeeded && connected && !pmOff) {
+                if (ensureSinkPowerOn()) kickSwapQueue();
+                else armSinkPowerRetry();
+            }
             return;
         }
         if (!connected) return;
         if (!latchArmed) {
-            if (blankNeeded) submitPowerBlank();
+            if (blankNeeded) {
+                submitPowerBlank();
+                return;
+            }
+            if (sinkPowerOnNeeded) {
+                if (ensureSinkPowerOn()) kickSwapQueue();
+                else if (!pmOff) armSinkPowerRetry();
+            }
             return;
         }
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - latchStart, &ns);
         const uint32_t curFc = sheng_dp_dpu_frame_count();
         if (curFc == latchFrameCount || sheng_dp_dpu_flush_pending() || !sheng_dp_dpu_is_active()) {
+            // R13-m3: when latchTimer is the sole available retry timer (!sinkPowerTimer && !vsyncFallbackTimer)
+            // and is already armed for a stalled latch/blank, service D0 recovery at ~20 ms cadence before
+            // returning early while preserving latchArmed and scanout-slot ownership.
+            if (sinkPowerOnNeeded && !pmOff && !sinkPowerTimer && !vsyncFallbackTimer) {
+                const uint64_t now = mach_absolute_time();
+                uint64_t sinceLastNs = 0;
+                if (sinkPowerRetryStamped && now >= lastSinkPowerRetryAbs) {
+                    absolutetime_to_nanoseconds(now - lastSinkPowerRetryAbs, &sinceLastNs);
+                }
+                if (!sinkPowerRetryStamped || sinceLastNs >= 20000000ull) {
+                    sinkPowerRetryStamped = true;
+                    lastSinkPowerRetryAbs = now;
+                    (void)ensureSinkPowerOn();
+                }
+            }
             if (latchTimer) latchTimer->setTimeoutUS(ns >= 50000000ull ? 8000 : 1000);
             return;
         }
@@ -1120,17 +1304,35 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         transferred = false;
         if (blankNeeded) submitPowerBlank();
         else if (pmOff) (void)sheng_dp_set_sink_power(false);
-        else kickSwapQueue();
+        else {
+            if (sinkPowerOnNeeded && !ensureSinkPowerOn()) {
+                armSinkPowerRetry();
+            }
+            kickSwapQueue();
+        }
     }
 
-    static bool dispClockReady() {
+    bool dispClockReady(uint64_t generation) const {
         if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u) {
             return false;
         }
-        if (&sheng_display_standby_wait_awake) {
-            return sheng_display_standby_wait_awake();
+        // R11-m2: fast read-only check when shared clocks are already ready; when requesting an
+        // ungate, always validate the hotplug/active generation under DP lock and publish a
+        // strictly monotonic demand generation (never generation 0) via sheng_dp_request_ext_clock().
+        if (&sheng_display_standby_ext_clock_ready && sheng_display_standby_ext_clock_ready()) {
+            return true;
+        }
+        if (&sheng_dp_request_ext_clock) {
+            return sheng_dp_request_ext_clock(const_cast<ShengExternalDisplay *>(this), generation);
+        }
+        if (&sheng_display_standby_mmio_ready) {
+            return sheng_display_standby_mmio_ready();
         }
         return true;
+    }
+
+    bool dispClockReady() const {
+        return dispClockReady(connected ? connectedGeneration : 0u);
     }
 
     void kickOnce() {
@@ -1149,6 +1351,13 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         if (!latchTimer || !dispClockReady() || !sheng_dp_dpu_is_active()) {
             failTransfer(request);
             return;
+        }
+        if (sinkPowerOnNeeded && !ensureSinkPowerOn()) {
+            armSinkPowerRetry();
+            // R12-m3: when borrowing latchTimer for D0 retries (!sinkPowerTimer), defer submission
+            // and keep the validated request queued so armLatch() cannot overwrite the borrowed D0
+            // retry timer under a concurrent latch stall; D0 recovery already calls kickSwapQueue().
+            if (!sinkPowerTimer) return;
         }
 
         if (sheng_dp_dpu_flush_pending()) {
@@ -1314,7 +1523,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         __atomic_fetch_add(&gExtStats[11], 1u, __ATOMIC_RELAXED);
         if (plug) {
             if (connected || (stopPending && !stopPipe())) return;
-            if (!dispClockReady()) {
+            if (!dispClockReady(generation)) {
                 IOLog("sheng ext: skip plug while display clocks sleeping\n");
                 return;
             }
@@ -1359,8 +1568,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         connected = false;
         __atomic_store_n(&native_external_display_active, 0u, __ATOMIC_RELEASE);
         gExtStats[0] = 0;
-        if (vsyncFallbackTimer) vsyncFallbackTimer->cancelTimeout();
+        cancelFallbackTimer();
+        if (sinkPowerTimer) sinkPowerTimer->cancelTimeout();
         blankNeeded = false;
+        sinkPowerOnNeeded = false;
+        sinkPowerRetryStamped = false;
+        lastSinkPowerRetryAbs = 0;
         cancelTransfers();
         (void)stopPipe();
         // The worker can deliver an unplug after a mode change has already
@@ -1402,26 +1615,50 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
     void shutdownDisplay() {
         if (!pageList) return;
-        // Invalidate and drain before entering the gate or releasing event sources.
+        // R10-B1 / R11-m1: drain external callbacks and PM callbacks outside the work-loop gate first,
+        // then clear logicalPM/connected and detach/null every timer member under the work-loop gate
+        // before removing and releasing saved local references outside the gate.
         sheng_dp_set_hotplug_cb(nullptr, this);
         if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, this);
+        if (logicalPM) PMstop();
         if (IOWorkLoop *loop = getWorkLoop()) {
-            loop->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            struct DetachedTimers {
+                IOTimerEventSource *vblank;
+                IOTimerEventSource *vsyncFallback;
+                IOTimerEventSource *fence;
+                IOTimerEventSource *latch;
+                IOTimerEventSource *sinkPower;
+            } detached = {};
+            loop->runAction([](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
                 auto *self = static_cast<ShengExternalDisplay *>(owner);
+                auto *d = static_cast<DetachedTimers *>(arg);
+                self->logicalPM = false;
                 self->connected = false;
                 self->blankNeeded = false;
+                self->sinkPowerOnNeeded = false;
+                self->fallbackTimerArmed = false;
+                self->fallbackTimerDeadlineAbs = 0;
+                self->sinkPowerRetryStamped = false;
+                self->lastSinkPowerRetryAbs = 0;
                 self->cancelTransfers();
+                if (self->vblankTimer) { self->vblankTimer->cancelTimeout(); d->vblank = self->vblankTimer; self->vblankTimer = nullptr; }
+                if (self->vsyncFallbackTimer) { self->vsyncFallbackTimer->cancelTimeout(); d->vsyncFallback = self->vsyncFallbackTimer; self->vsyncFallbackTimer = nullptr; }
+                if (self->fenceTimer) { self->fenceTimer->cancelTimeout(); d->fence = self->fenceTimer; self->fenceTimer = nullptr; }
+                if (self->latchTimer) { self->latchTimer->cancelTimeout(); d->latch = self->latchTimer; self->latchTimer = nullptr; }
+                if (self->sinkPowerTimer) { self->sinkPowerTimer->cancelTimeout(); d->sinkPower = self->sinkPowerTimer; self->sinkPowerTimer = nullptr; }
                 return kIOReturnSuccess;
-            }, this);
+            }, this, &detached);
             if (hotplugGate) { loop->removeEventSource(hotplugGate); OSSafeReleaseNULL(hotplugGate); }
-            if (vblankTimer) { vblankTimer->cancelTimeout(); loop->removeEventSource(vblankTimer); OSSafeReleaseNULL(vblankTimer); }
-            if (vsyncFallbackTimer) { vsyncFallbackTimer->cancelTimeout(); loop->removeEventSource(vsyncFallbackTimer); OSSafeReleaseNULL(vsyncFallbackTimer); }
-            if (fenceTimer) { fenceTimer->cancelTimeout(); loop->removeEventSource(fenceTimer); OSSafeReleaseNULL(fenceTimer); }
-            if (latchTimer) { latchTimer->cancelTimeout(); loop->removeEventSource(latchTimer); OSSafeReleaseNULL(latchTimer); }
+            if (detached.vblank) { loop->removeEventSource(detached.vblank); OSSafeReleaseNULL(detached.vblank); }
+            if (detached.vsyncFallback) { loop->removeEventSource(detached.vsyncFallback); OSSafeReleaseNULL(detached.vsyncFallback); }
+            if (detached.fence) { loop->removeEventSource(detached.fence); OSSafeReleaseNULL(detached.fence); }
+            if (detached.latch) { loop->removeEventSource(detached.latch); OSSafeReleaseNULL(detached.latch); }
+            if (detached.sinkPower) { loop->removeEventSource(detached.sinkPower); OSSafeReleaseNULL(detached.sinkPower); }
+        } else {
+            logicalPM = false;
         }
         __atomic_store_n(&native_external_display_active, 0u, __ATOMIC_RELEASE);
         gExtStats[0] = 0;
-        if (logicalPM) { PMstop(); logicalPM = false; }
         retireMappings();
     }
 
@@ -1448,7 +1685,11 @@ public:
     bool startHardware() override {
         // Real Apple Silicon Macs report 0 (no color remap) so mirroring uses Metal GPU cloning.
         colorRemapMode = 0;
-        stopPending = pmOff = blankNeeded = transferred = false;
+        stopPending = pmOff = blankNeeded = sinkPowerOnNeeded = transferred = false;
+        fallbackTimerArmed = false;
+        fallbackTimerDeadlineAbs = 0;
+        sinkPowerRetryStamped = false;
+        lastSinkPowerRetryAbs = 0;
         directRetryFor = nullptr;
         reportRequest = nullptr;
         validationSequence = 0;
@@ -1501,6 +1742,25 @@ public:
             return false;
         }
 
+        // R10-B1 / R8-M1: register timers via local pointers before exposing PM/vblank/hotplug
+        // callbacks so no callback can see an unregistered timer, and require at least one usable
+        // retry timer (sinkPowerTimer, latchTimer, or vsyncFallbackTimer) before accepting startup.
+        auto addTimer = [&](IOTimerEventSource::Action action) -> IOTimerEventSource * {
+            IOTimerEventSource *t = IOTimerEventSource::timerEventSource(this, action);
+            if (t && workLoop->addEventSource(t) != kIOReturnSuccess) OSSafeReleaseNULL(t);
+            return t;
+        };
+        vblankTimer = addTimer(&ShengExternalDisplay::vblankTimerFired);
+        vsyncFallbackTimer = addTimer(&ShengExternalDisplay::fallbackVsyncFired);
+        fenceTimer = addTimer(&ShengExternalDisplay::fenceTimerFired);
+        latchTimer = addTimer(&ShengExternalDisplay::latchTimerFired);
+        sinkPowerTimer = addTimer(&ShengExternalDisplay::sinkPowerTimerFired);
+        if (!sinkPowerTimer && !latchTimer && !vsyncFallbackTimer) {
+            shutdownDisplay();
+            IOMobileFramebufferLegacy::stop(provider);
+            return false;
+        }
+
         announcePowered(true);
 
         bzero(pmStates, sizeof(pmStates));
@@ -1513,17 +1773,6 @@ public:
             if (registerPowerDriver(this, pmStates, 2) == kIOReturnSuccess) {
                 changePowerStateToPriv(1);
             }
-        }
-
-        if (IOWorkLoop *loop = getWorkLoop()) {
-            vblankTimer = IOTimerEventSource::timerEventSource(this, &ShengExternalDisplay::vblankTimerFired);
-            vsyncFallbackTimer = IOTimerEventSource::timerEventSource(this, &ShengExternalDisplay::fallbackVsyncFired);
-            fenceTimer = IOTimerEventSource::timerEventSource(this, &ShengExternalDisplay::fenceTimerFired);
-            latchTimer = IOTimerEventSource::timerEventSource(this, &ShengExternalDisplay::latchTimerFired);
-            if (vblankTimer && loop->addEventSource(vblankTimer) != kIOReturnSuccess) OSSafeReleaseNULL(vblankTimer);
-            if (vsyncFallbackTimer && loop->addEventSource(vsyncFallbackTimer) != kIOReturnSuccess) OSSafeReleaseNULL(vsyncFallbackTimer);
-            if (fenceTimer && loop->addEventSource(fenceTimer) != kIOReturnSuccess) OSSafeReleaseNULL(fenceTimer);
-            if (latchTimer && loop->addEventSource(latchTimer) != kIOReturnSuccess) OSSafeReleaseNULL(latchTimer);
         }
 
         if (&sheng_ext_vblank_register) {
@@ -1599,7 +1848,7 @@ public:
 
         const bool restart = timingChanged || !sheng_dp_dpu_is_active();
         if (restart) {
-            if (!dispClockReady()) return kIOReturnNotReady;
+            if (!dispClockReady(generation)) return kIOReturnNotReady;
             cancelTransfers();
             if (!stopPipe() || !startPipe(m)) return kIOReturnNotReady;
         }
@@ -1608,6 +1857,7 @@ public:
             return kIOReturnNotReady;
         }
         if (restart) {
+            if (sinkPowerOnNeeded && !ensureSinkPowerOn()) armSinkPowerRetry();
             armFallbackVsync();
             IOLog("sheng ext: mode %ux%u@%u tid=%u\n", activeWidth, activeHeight, vsyncHz, activeTimingID);
         }
@@ -1783,7 +2033,7 @@ public:
         if (fenceTimer) fenceTimer->cancelTimeout();
         // Cancel the family request only. CTL_1 still owns both slots until
         // the armed flip latches or the pipe stops, even across repeated clears.
-        if (latchTimer && !latchArmed && !blankNeeded && !stopPending) latchTimer->cancelTimeout();
+        if (latchTimer && !latchArmed && !blankNeeded && !stopPending && !sinkPowerOnNeeded) latchTimer->cancelTimeout();
         fenceFor = nullptr;
         directRetryFor = nullptr;
         fenceTarget = 0;

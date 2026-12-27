@@ -125,6 +125,62 @@ static void without_frame_counts(void)
     CHECK(lid_backlight_wake_ready(false, 0, 0, LID_BACKLIGHT_WAKE_BLIND_MS));
 }
 
+static void backlight_generation_wake_policy(void)
+{
+    // display(true) arms only when dark/waiting with lid open and neither PM-asleep nor sleeping.
+    CHECK(lid_backlight_should_arm_on_display(true, false, false, false));
+    CHECK(!lid_backlight_should_arm_on_display(false, false, false, false));
+    CHECK(!lid_backlight_should_arm_on_display(true, true, false, false));
+    CHECK(!lid_backlight_should_arm_on_display(true, false, true, false));
+    CHECK(!lid_backlight_should_arm_on_display(true, false, false, true));
+    CHECK(!lid_backlight_should_arm_on_display(true, true, true, true));
+
+    // M15: revalidation rejects stale armSeq, mismatched wakeGen, or racing sleep/display-off/lid-close/!mmio_ready.
+    CHECK(lid_backlight_can_commit_wake(5u, 5u, 2u, 2u, false, true, false, false, true));
+    CHECK(!lid_backlight_can_commit_wake(5u, 6u, 2u, 2u, false, true, false, false, true));
+    CHECK(!lid_backlight_can_commit_wake(5u, 5u, 2u, 3u, false, true, false, false, true));
+    CHECK(!lid_backlight_can_commit_wake(5u, 5u, 2u, 2u, true, true, false, false, true));
+    CHECK(!lid_backlight_can_commit_wake(5u, 5u, 2u, 2u, false, false, false, false, true));
+    CHECK(!lid_backlight_can_commit_wake(5u, 5u, 2u, 2u, false, true, true, false, true));
+    CHECK(!lid_backlight_can_commit_wake(5u, 5u, 2u, 2u, false, true, false, true, true));
+    CHECK(!lid_backlight_can_commit_wake(5u, 5u, 2u, 2u, false, true, false, false, false));
+
+    // Stale timer generation cancels immediately.
+    CHECK(lid_backlight_wake_step(false, false, true, false, true, true, true, 0u, 5u, 2000u) == LidBacklightWakeCancel);
+
+    // 1500 ms timeout with 0 latches MUST keep waiting while sleeping, !mmio_ready, lid closed, or display off.
+    CHECK(lid_backlight_wake_step(true, false, true, true, true, false, true, 10u, 10u, 1500u) == LidBacklightWakeWait);
+    CHECK(lid_backlight_wake_step(true, false, true, false, false, false, true, 10u, 10u, 1500u) == LidBacklightWakeWait);
+    CHECK(lid_backlight_wake_step(true, true, true, false, true, true, true, 10u, 12u, 1500u) == LidBacklightWakeWait);
+    CHECK(lid_backlight_wake_step(true, false, false, false, true, true, true, 10u, 12u, 1500u) == LidBacklightWakeWait);
+
+    // Confirmed latch delta >= 1 lights immediately once all 4 checks pass; 0 latches waits until 1500 ms idle fallback.
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, false, true, 10u, 10u, 20u) == LidBacklightWakeWait);
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, false, true, 10u, 10u, LID_BACKLIGHT_WAKE_TIMEOUT_MS - 1u) == LidBacklightWakeWait);
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, false, true, 10u, 11u, 20u) == LidBacklightWakeLight);
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, false, true, 10u, 10u, LID_BACKLIGHT_WAKE_TIMEOUT_MS) == LidBacklightWakeLight);
+    // Explicit confirmed wake frame lights immediately even with unchanged latch counter.
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, true, true, 10u, 10u, 0u) == LidBacklightWakeLight);
+    // Latch wrap-around.
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, false, true, 0xffffffffu, 0u, 10u) == LidBacklightWakeLight);
+    // M14/M15/M16: concurrent PM reconcile vs display(true), display-off before setLevel, and cycle-aware latch suppression.
+    CHECK(lid_backlight_can_commit_wake(9u, 9u, 4u, 4u, false, true, false, false, true));
+    CHECK(!lid_backlight_can_commit_wake(9u, 9u, 4u, 4u, false, false, false, false, true)); // display off right before commit
+    CHECK(!lid_backlight_can_commit_wake(9u, 10u, 4u, 4u, false, true, false, false, true)); // newer armSeq wins
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, false, true, 10u, 10u, 20u) == LidBacklightWakeWait);
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, false, true, 10u, 10u, LID_BACKLIGHT_WAKE_TIMEOUT_MS) == LidBacklightWakeLight);
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, true, true, 10u, 10u, 20u) == LidBacklightWakeLight);
+    // R4 M16: when native_legacy_display_has_confirmed_cycle_frame is linked, use cycle mode even at liveGen==0
+    // with zero raw swapstat[10] bypass.
+    CHECK(lid_backlight_select_cycle_mode(true, true, 0u));
+    CHECK(lid_backlight_select_cycle_mode(true, false, 0u));
+    CHECK(lid_backlight_select_cycle_mode(true, true, 3u));
+    CHECK(!lid_backlight_select_cycle_mode(false, true, 0u));
+    CHECK(lid_backlight_select_cycle_mode(false, true, 3u));
+    CHECK(!lid_backlight_select_cycle_mode(false, false, 0u));
+    CHECK(!lid_backlight_select_cycle_mode(false, false, 3u));
+}
+
 int main(void)
 {
     open_at_start_is_not_told();
@@ -140,6 +196,7 @@ int main(void)
     woken_panel_times_out();
     frame_count_wraps();
     without_frame_counts();
+    backlight_generation_wake_policy();
     printf("checks %u\n", checks);
     return 0;
 }

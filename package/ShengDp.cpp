@@ -84,13 +84,36 @@ struct ShengDpState {
     bool modeRestartFailed;
     bool reprobeReq;
     bool reprobeRetry; // Automatic forced-probe retry bound to attachGen.
+    bool reprobeInFlight; // Explicit reprobeReq captured across unlocked window.
+    bool reprobeRetryInFlight; // Attachment-scoped reprobeRetry captured across unlocked window.
+    uint64_t reprobeInFlightGen;
+    bool forcedPlugActive; // Current plug came from an HPD-low forced probe; preserve across plug retry.
     bool diagProbeReq;
     bool teardownReq;
+    uint64_t teardownReqGen;
+    bool teardownRetrying; // Retrying a previously captured explicit off; preserve newer revival controls.
+    bool teardownInFlight;
+    uint64_t teardownInFlightGen;
     bool tpgOnReq;
+    bool tpgOnInFlight;
+    uint64_t tpgCtrlSeq; // Monotonic sequence bumped by explicit TPG/off controls (3/4/5).
+    uint64_t tpgOnInFlightSeq;
+    uint64_t explicitOffSeq; // Monotonic sequence bumped by fresh control(1,3) explicit off.
     bool tpgOffReq;
     bool tpgOffAccepted; // Discovery clears the TPG snapshot before a retry.
+    enum TpgReviveKind : uint8_t { TpgReviveNone = 0u, TpgReviveExhausted = 1u, TpgReviveExplicitOff = 2u };
+    TpgReviveKind tpgReviveKind;
+    uint64_t tpgReviveGen;
     bool toggleLaneMapReq;
     bool cycleModeReq;
+    bool cycleModeDeferred; // Unapplied control(1,7) awaiting next eligible discovery on attachGen.
+    uint64_t cycleModeDeferredGen;
+    bool explicitModePending; // One-shot control(1,7) mode selection awaiting frontend plug activation.
+    uint64_t explicitModeGen;
+    ShengDpTiming explicitMode;
+    bool liveDisplayWithdrawn; // Live display was disconnected for a pending TPG-on not yet committed.
+    uint64_t liveDisplayWithdrawnGen;
+    uint64_t liveDisplayGen; // attachGen that established the currently live display.
 
     enum RcgUpdate : uint8_t { RcgIdle, RcgPending, RcgReparentPending };
     RcgUpdate auxRcgUpdatePending;
@@ -103,7 +126,11 @@ struct ShengDpState {
     bool linkClksReady; // LINK register access requires both enable acknowledgments.
     bool pixelClkOn;
     bool pixelClkOffPending; // P0 access is unsafe until shutdown completes and the clock is enabled again.
+    bool clkSetupInProgress; // True while initial AUX/pixel clock setup is actively polling/writing hardware.
     bool phyAuxReady;
+    bool phyAuxRoutingValid;
+    bool phyAuxFourLane;
+    bool phyAuxReverse;
     bool phyPowered;
     bool dpuActive;
     bool dpuStopping; // detach submitted, ownership retained until the last poll succeeds
@@ -116,6 +143,19 @@ struct ShengDpState {
     volatile uint32_t dpActiveFlag;
     bool systemSleeping;
     bool wakePending;
+    uint64_t wakePendingSeq;
+    uint64_t pmEpoch;
+    bool extClockDemanded;
+    bool usbMuxTeardownPending;
+    bool auxTeardownPending;
+    bool pmTeardownPending;
+    bool pmTeardownUsbOnly;
+    bool pmTeardownReverse;
+    uint64_t pmTeardownGen;
+    bool routingExhausted;
+    uint64_t routingExhaustedGen;
+    bool explicitOff;
+    uint64_t explicitOffGen;
     bool appliedActive;
     bool appliedFourLane;
     bool appliedReverse;
@@ -136,6 +176,7 @@ struct ShengDpState {
     bool keepValid;          // keepMode was shown by the display of keepEdid, and the cable has been attached since
     bool keepResumed;        // it was brought back after a lost link
     bool resumeTaken;
+    bool keepResetBlocked;   // PAN link reset broke attachment continuity until fresh discovery completes
     uint64_t keepSince;      // when it was started
     ShengDpTiming keepMode;
     uint8_t keepEdid[128];
@@ -150,6 +191,7 @@ struct ShengDpState {
     unsigned startRetries;
     uint64_t hotplugGeneration;
     uint64_t attachGen;
+    uint64_t extClockDemandGen;
     unsigned hotplugInFlight;
 
     ShengDpAltmodeEvent alt;
@@ -161,6 +203,8 @@ struct ShengDpState {
 // Keep static __DATA minimal; ShengDpState is allocated with IOMallocData when dp>=1.
 static ShengDpState *volatile gDp = nullptr;
 static volatile uint32_t gDpLevel = 0u;
+static volatile uint32_t gDpSleepQuiesceFailed = 0u;
+static volatile uint32_t gDpHwOwned = 0u;
 static volatile uint32_t gPanEnSent = 0u;
 static volatile uint32_t gPanEnAcked = 0u;
 static volatile uint32_t gPanEnRetries = 0u;
@@ -277,9 +321,46 @@ bool dispccUpdateRcg(uintptr_t cc, uint32_t cmdOff, uint32_t cfg, ShengDpState::
     return true;
 }
 
+bool dpHwPoweredLocked(const ShengDpState *st) {
+    return st->quiescePending || st->clkSetupInProgress || st->dpuActive || st->dpuStopping ||
+           st->pixelClkOn || st->pixelClkOffPending ||
+           st->pixelRcgUpdatePending != ShengDpState::RcgIdle ||
+           st->linkClkOn || st->linkRcgUpdatePending != ShengDpState::RcgIdle ||
+           st->auxClkOn || st->auxRcgUpdatePending != ShengDpState::RcgIdle ||
+           st->phyPowered || st->phyAuxReady;
+}
+
+void syncDpHwOwnedLocked(const ShengDpState *st) {
+    const bool owned = st && dpHwPoweredLocked(st);
+    __atomic_store_n(&gDpHwOwned, owned ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!owned) {
+        __atomic_store_n(&gDpSleepQuiesceFailed, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+bool dispccDisableAuxClk(ShengDpState *st) {
+    if (!st->auxClkOn) return true;
+    if (!st->dispCc.va) return false;
+    const uintptr_t cc = st->dispCc.va;
+    dispccBranch(cc, SHENG_DISPCC_DPTX0_AUX_CBCR, false);
+    const bool off = waitMask(cc, SHENG_DISPCC_DPTX0_AUX_CBCR, 1u << 31, 1u << 31, 200, 5);
+    st->snap.disp_aux_cbcr = rd32(cc, SHENG_DISPCC_DPTX0_AUX_CBCR);
+    if (!off) {
+        syncDpHwOwnedLocked(st);
+        return false;
+    }
+    st->auxClkOn = false;
+    syncDpHwOwnedLocked(st);
+    return true;
+}
+
 bool dispccEnableAuxClk(ShengDpState *st) {
     if (!mapWin(st->dispCc, SHENG_DISPCC_BASE, SHENG_DISPCC_SIZE)) return false;
     const uintptr_t cc = st->dispCc.va;
+    // B1-B: publish DP hardware ownership BEFORE the first GDSC/RCG write or UPDATE poll so
+    // a direct prepare() observing a stalled initial AUX setup never drops MMCX/MM1 under it.
+    st->clkSetupInProgress = true;
+    syncDpHwOwnedLocked(st);
     // Internal DSI owns MDSS_GDSC; verify it is on and never turn it off.
     uint32_t gdsc = rd32(cc, SHENG_DISPCC_MDSS_GDSC);
     if (!(gdsc & (1u << 31))) {
@@ -288,11 +369,22 @@ bool dispccEnableAuxClk(ShengDpState *st) {
         gdsc = rd32(cc, SHENG_DISPCC_MDSS_GDSC);
     }
     st->snap.disp_gdsc = gdsc;
-    if (!(gdsc & (1u << 31))) return false;
-    if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_AUX_RCG, 0u, st->auxRcgUpdatePending)) return false;
+    if (!(gdsc & (1u << 31))) {
+        st->clkSetupInProgress = false;
+        syncDpHwOwnedLocked(st);
+        return false;
+    }
+    if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_AUX_RCG, 0u, st->auxRcgUpdatePending)) {
+        st->clkSetupInProgress = false;
+        syncDpHwOwnedLocked(st);
+        return false;
+    }
+    // Track AUX branch ownership from the first enable write until verified CLK_OFF on disable.
+    st->auxClkOn = true;
+    st->clkSetupInProgress = false;
+    syncDpHwOwnedLocked(st);
     const bool ok = dispccBranch(cc, SHENG_DISPCC_DPTX0_AUX_CBCR, true);
     st->snap.disp_aux_cbcr = rd32(cc, SHENG_DISPCC_DPTX0_AUX_CBCR);
-    st->auxClkOn = ok;
     return ok;
 }
 
@@ -301,6 +393,7 @@ bool dispccEnableLinkClks(ShengDpState *st) {
     const uintptr_t cc = st->dispCc.va;
     // Each write may take effect even if its acknowledgment times out.
     st->linkClkOn = true;
+    syncDpHwOwnedLocked(st);
     // disp_cc_parent_map_7: src=1 = P_DP0_PHY_PLL_LINK_CLK
     if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_LINK_RCG, 1u << 8, st->linkRcgUpdatePending)) return false;
     st->linkBranchOwned = true;
@@ -315,12 +408,14 @@ bool dispccDisablePixelClk(ShengDpState *st) {
     // An enable write may have landed even when CLK_OFF never cleared.
     // Keep the PLL pinned through both acknowledgments, including on rollback.
     st->pixelClkOffPending = true;
+    syncDpHwOwnedLocked(st);
     if (!st->dispCc.va) return false;
     const uintptr_t cc = st->dispCc.va;
     dispccBranch(cc, SHENG_DISPCC_DPTX0_PIXEL0_CBCR, false);
     if (!waitMask(cc, SHENG_DISPCC_DPTX0_PIXEL0_CBCR, 1u << 31, 1u << 31, 200, 5)) return false;
     if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG, 0u, st->pixelRcgUpdatePending)) return false;
     st->pixelClkOn = st->pixelClkOffPending = false;
+    syncDpHwOwnedLocked(st);
     return true;
 }
 
@@ -340,14 +435,8 @@ bool dispccDisableLinkClks(ShengDpState *st) {
     if (st->intfBranchOwned || st->linkBranchOwned) return false;
     if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_LINK_RCG, 0u, st->linkRcgUpdatePending)) return false;
     st->linkClkOn = false;
+    syncDpHwOwnedLocked(st);
     return true;
-}
-
-void dispccDisableAuxClk(ShengDpState *st) {
-    if (!st->auxClkOn || !st->dispCc.va) return;
-    dispccBranch(st->dispCc.va, SHENG_DISPCC_DPTX0_AUX_CBCR, false);
-    st->snap.disp_aux_cbcr = rd32(st->dispCc.va, SHENG_DISPCC_DPTX0_AUX_CBCR);
-    st->auxClkOn = false;
 }
 
 bool dispccEnablePixelClk(ShengDpState *st, uint32_t pclkHalfKhz, uint32_t linkRateKhz) {
@@ -360,6 +449,8 @@ bool dispccEnablePixelClk(ShengDpState *st, uint32_t pclkHalfKhz, uint32_t linkR
     if (m > n) m = n;
 
     uint32_t cfg = (2u << 8) | 0u; // src=2, hid_div=0 (/1)
+    st->clkSetupInProgress = true;
+    syncDpHwOwnedLocked(st);
     if (m != n) {
         cfg |= (2u << 12); // DUAL_EDGE MND mode
         wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 0x08u, m);
@@ -373,11 +464,15 @@ bool dispccEnablePixelClk(ShengDpState *st, uint32_t pclkHalfKhz, uint32_t linkR
     if (!dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG, cfg, st->pixelRcgUpdatePending) ||
         !dispccBranch(cc, SHENG_DISPCC_DPTX0_PIXEL0_CBCR, true)) {
         dispccDisablePixelClk(st);
+        st->clkSetupInProgress = false;
+        syncDpHwOwnedLocked(st);
         return false;
     }
     st->snap.pixel_m = m;
     st->snap.pixel_n = n;
     st->pixelClkOn = true;
+    st->clkSetupInProgress = false;
+    syncDpHwOwnedLocked(st);
     return true;
 }
 
@@ -390,6 +485,9 @@ void phyWriteTbl(uintptr_t base, const ShengQmpDpRegPair *tbl, size_t n) {
 bool dpQuiesceLinkLocked(ShengDpState *st, bool keepAux);
 
 bool phyAuxInit(ShengDpState *st, bool fourLane, bool reverse) {
+    // R14-M1: invalidate cached routing before any QMP/PHY programming so a midway failure
+    // can never leave stale cached lane/orientation accepted by a subsequent HPD-low shortcut.
+    st->phyAuxRoutingValid = false;
     if (!mapWin(st->gcc39, SHENG_GCC_USB3_COM_AUX_PA, 0x1000u) ||
         !mapWin(st->qmpPhy, SHENG_QMP_PHY_BASE, SHENG_QMP_PHY_SIZE) ||
         !mapWin(st->dpMmio, SHENG_DP_MMIO_BASE, SHENG_DP_MMIO_SIZE)) {
@@ -421,6 +519,17 @@ bool phyAuxInit(ShengDpState *st, bool fourLane, bool reverse) {
     for (unsigned i = 0; i < 10u; ++i) wr32(dpPhy, kQmpV4AuxCfg[i].off, kQmpV4AuxCfg[i].val);
     wr32(dpPhy, SHENG_QMP_DP_PHY_AUX_INT_MASK, 0x1fu);
     st->phyAuxReady = true;
+    st->phyAuxRoutingValid = true;
+    st->phyAuxFourLane = fourLane;
+    st->phyAuxReverse = reverse;
+    // R13-M1 / R14-M1 / R17-m2 / R20-M1: fresh QMP/mux/AUX initialization supersedes any earlier
+    // interrupted teardown, exhausted routing, or explicit-off state.
+    st->usbMuxTeardownPending = false;
+    st->auxTeardownPending = false;
+    st->pmTeardownPending = false;
+    st->routingExhausted = false;
+    st->explicitOff = false;
+    syncDpHwOwnedLocked(st);
     return true;
 }
 
@@ -517,6 +626,7 @@ bool phyPllEnable(ShengDpState *st, uint32_t linkRateKhz, uint8_t lanes, bool re
     if (!phy0 || !phy1) return false;
 
     st->phyPowered = true;
+    syncDpHwOwnedLocked(st);
     return true;
 }
 
@@ -571,8 +681,12 @@ void phyPowerOff(ShengDpState *st, bool keepAux) {
     wr32(dpPhy, SHENG_QMP_DP_PHY_CFG, 0x00u);
     IODelay(100);
     wr32(dpPhy, SHENG_QMP_DP_PHY_PD_CTL, keepAux ? 0x67u : 0x02u);
-    if (!keepAux) st->phyAuxReady = false;
+    if (!keepAux) {
+        st->phyAuxReady = false;
+        st->phyAuxRoutingValid = false;
+    }
     st->phyPowered = false;
+    syncDpHwOwnedLocked(st);
 }
 
 // ---- SM8550 DPTX0 Polled AUX Controller (IRQ masks stay 0 -> zero MDSS SPI 83 conflict) ----
@@ -1208,6 +1322,9 @@ bool dpDpuStopLocked(ShengDpState *st) {
     st->snap.dpu_active = 0u;
     st->snap.dpu_dual = 0u;
     st->snap.dpu_ubwc_active = 0u;
+    // B1-B: publish remaining DP HW ownership (clocks/PHY/AUX/quiescePending) BEFORE clearing dpuActiveFlag
+    // so direct prepare() never sees an unowned gap during worker teardown.
+    syncDpHwOwnedLocked(st);
     __atomic_store_n(&st->dpuActiveFlag, 0u, __ATOMIC_RELEASE);
     sheng_display_standby_release_ext_clock();
     return true;
@@ -1215,6 +1332,7 @@ bool dpDpuStopLocked(ShengDpState *st) {
 
 bool dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {
     st->quiescePending = true;
+    syncDpHwOwnedLocked(st);
     st->linkReady = false;
     st->snap.trained = st->snap.active_mode_valid = 0u;
     if (st->dpuActive && !dpDpuStopLocked(st)) return false;
@@ -1238,7 +1356,9 @@ bool dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {
     if (st->phyPowered || !keepAux) {
         phyPowerOff(st, keepAux);
     }
+    if ((!keepAux || !st->phyAuxReady) && !dispccDisableAuxClk(st)) return false;
     st->quiescePending = false;
+    syncDpHwOwnedLocked(st);
     return true;
 }
 
@@ -1419,6 +1539,7 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
     st->snap.mainlink_ready_raw = rd32(lnk, SHENG_DP_MAINLINK_READY);
 
     st->dpuActive = true;
+    syncDpHwOwnedLocked(st);
     st->snap.dpu_active = 1u;
     st->snap.dpu_dual = plan.dual_lm;
     st->dpuDual = dual;
@@ -1514,16 +1635,26 @@ bool dpDpuFlipLocked(ShengDpState *st, uint32_t iova, uint32_t stride,
 // activation or a new external event replenishes it. The worker polls at 100 ms.
 bool retryStreamLocked(ShengDpState *st) {
     st->quiescePending = true;
+    syncDpHwOwnedLocked(st);
     if (st->startRetries >= ShengDpState::kMaxStartRetries) return false;
     ++st->startRetries;
     st->dirty = true;
     return true;
 }
 
+uint64_t armWakePendingLocked(ShengDpState *st);
+bool dpNeedsExtClockLocked(const ShengDpState *st);
+
 void failedPlugLocked(ShengDpState *st) {
-    st->linkReady = st->plugPending = st->hotplugReported = false;
+    const bool keepForced = st->forcedPlugActive;
+    st->linkReady = st->plugPending = st->hotplugReported = st->forcedPlugActive = false;
     ++st->hotplugGeneration;
-    retryStreamLocked(st);
+    if (retryStreamLocked(st) && keepForced) {
+        st->reprobeRetry = true;
+        if (!st->systemSleeping && dpNeedsExtClockLocked(st)) {
+            armWakePendingLocked(st);
+        }
+    }
 }
 
 bool trainAndStartLocked(ShengDpState *st, bool fourLane, bool reverse, bool enableTpg, bool sendVideo) {
@@ -1642,12 +1773,26 @@ void notifyHotplugUnlocked(ShengDpState *st, bool connected) {
 }
 
 bool teardownDpLocked(ShengDpState *st, bool usbOnly, bool reverse, bool sendSinkD3) {
-    if (!dpQuiesceLinkLocked(st, true)) return false;
-    if (sendSinkD3 && st->phyAuxReady && st->snap.dpcd_ok) {
-        (void)dpcdWriteByte(st, 0x00600u, 0x02u); // Sink D3 while cable still attached (sleep)
+    // R13-M1 / R14-m1: invalidate prior resume-mode cache immediately when real disconnect/teardown
+    // begins so an interrupted teardown cannot carry stale keepValid across a physical attachment change.
+    st->keepValid = false;
+    st->resumeTaken = false;
+    const bool needAuxForD3 = sendSinkD3 && st->phyAuxReady && st->phyAuxRoutingValid && st->snap.dpcd_ok;
+    if (!dpQuiesceLinkLocked(st, needAuxForD3)) {
+        st->usbMuxTeardownPending = true;
+        syncDpHwOwnedLocked(st);
+        return false;
     }
-    phyPowerOff(st, false);
-    dispccDisableAuxClk(st);
+    if (needAuxForD3) {
+        (void)dpcdWriteByte(st, 0x00600u, 0x02u); // Sink D3 while cable still attached (sleep)
+        phyPowerOff(st, false);
+        if (!dispccDisableAuxClk(st)) {
+            st->quiescePending = true;
+            st->usbMuxTeardownPending = true;
+            syncDpHwOwnedLocked(st);
+            return false;
+        }
+    }
     (void)fsaConfigure(st, false, reverse);
     if (&qcom_ps5169_set_mode) {
         uint16_t id = 0u;
@@ -1657,12 +1802,20 @@ bool teardownDpLocked(ShengDpState *st, bool usbOnly, bool reverse, bool sendSin
     }
     if (&qcom_qmp_set_dp_mode) (void)qcom_qmp_set_dp_mode(false, false, reverse);
     clearSinkInfo(st);
+    st->usbMuxTeardownPending = false;
+    st->auxTeardownPending = false;
+    st->pmTeardownPending = false;
+    st->forcedPlugActive = false;
+    st->cycleModeDeferred = false;
+    st->explicitModePending = false;
+    st->liveDisplayWithdrawn = false;
     st->appliedActive = false;
     st->irqWaitedMs = 0u;
     st->dpuRestarting = false;
     st->keepValid = false;
     st->snap.dp_active = 0u;
     __atomic_store_n(&st->dpActiveFlag, 0u, __ATOMIC_RELEASE);
+    syncDpHwOwnedLocked(st);
     st->snap.stage = 1u;
     return true;
 }
@@ -1731,7 +1884,13 @@ void probeHardwareReadOnly(ShengDpState *st) {
     }
 }
 
-bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool hpdHigh, bool forceProbe) {
+bool dpConfigureMuxLocked(ShengDpState *st, bool fourLane, bool reverse) {
+    // R14-M1 / R15-m1 / R15-m2: invalidate cached routing & stale sink info and mark mux
+    // cleanup pending BEFORE touching FSA4480 or PS5169 so any partial mux/QMP/AUX failure
+    // can never leave stale routing, stale DPCD, or an unrestored retimer/SBU switch.
+    st->phyAuxRoutingValid = false;
+    st->usbMuxTeardownPending = true;
+    clearSinkInfo(st);
     const bool fsaOk = fsaConfigure(st, true, reverse);
     bool psOk = false;
     uint16_t psId = 0u;
@@ -1746,6 +1905,13 @@ bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool hp
         return false;
     }
     st->snap.stage = 3u;
+    return true;
+}
+
+bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool hpdHigh, bool forceProbe) {
+    if (!dpConfigureMuxLocked(st, fourLane, reverse)) {
+        return false;
+    }
 
     if (!dispccEnableAuxClk(st) || !phyAuxInit(st, fourLane, reverse)) {
         IOLog("sheng dp: aux init failed gdsc=%x cbcr=%x com=%x\n",
@@ -1792,11 +1958,182 @@ bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool hp
     return st->snap.dpcd_ok != 0u;
 }
 
+// m3: strictly monotonic demand generation bumped under st->lock on every ext-clock request
+// or zero-demand cleanup cancel so a delayed request captured before teardown finishes can never
+// reuse the cancel generation and undo extClockRegateWanted in ShengDisplayStandby.
+uint64_t nextExtClockDemandGenLocked(ShengDpState *st) {
+    return ++st->extClockDemandGen;
+}
+
+// R12-M1 / R12-m1: distinguish active DPU/link/pixel/PHY-PLL hardware (which requires shared
+// standby display clocks) from steady-state HPD-low AUX retention and AUX-only USB teardown
+// (ShengDisplayStandby never gates DISP_CC_AHB or DPTX0_AUX; dpHwPoweredLocked() still tracks AUX
+// for PM sleep-rail protection).
+bool dpHasActivePipeOrLinkLocked(const ShengDpState *st) {
+    return st->dpuActive || st->dpuStopping || st->clkSetupInProgress ||
+           st->linkClkOn || st->linkRcgUpdatePending != ShengDpState::RcgIdle ||
+           st->pixelClkOn || st->pixelClkOffPending ||
+           st->pixelRcgUpdatePending != ShengDpState::RcgIdle ||
+           st->phyPowered;
+}
+
+bool dpRoutingExhaustedLocked(const ShengDpState *st) {
+    return st->routingExhausted && st->routingExhaustedGen == st->attachGen;
+}
+
+bool dpExplicitOffLocked(const ShengDpState *st) {
+    return st->explicitOff && st->explicitOffGen == st->attachGen;
+}
+
+bool dpPendingExplicitOffLocked(const ShengDpState *st) {
+    return (st->teardownReq && st->teardownReqGen == st->attachGen) ||
+           (st->teardownInFlight && st->teardownInFlightGen == st->attachGen);
+}
+
+uint64_t armWakePendingLocked(ShengDpState *st) {
+    st->wakePending = true;
+    return ++st->wakePendingSeq;
+}
+
+bool dpTpgOnInFlightCurrentLocked(const ShengDpState *st) {
+    return st->tpgOnInFlight && st->tpgOnInFlightSeq == st->tpgCtrlSeq;
+}
+
+bool dpTentativeTpgReviveLocked(const ShengDpState *st) {
+    return (st->tpgOnReq || dpTpgOnInFlightCurrentLocked(st)) &&
+           st->tpgReviveKind != ShengDpState::TpgReviveNone &&
+           st->tpgReviveGen == st->attachGen;
+}
+
+// R22-M1: distinguish queued work that can genuinely restore a display withdrawn by TPG-on.
+// On HPD-low, lane-map or mode-cycle alone enters AUX retention without forcing discovery,
+// so only explicit reprobeReq or reprobeRetry owns recovery.
+bool dpHasRecoveryForWithdrawnLocked(const ShengDpState *st, bool hpdHigh) {
+    if (hpdHigh) {
+        return st->dirty || st->modeRestartFailed || st->reprobeReq || st->reprobeRetry ||
+               st->toggleLaneMapReq || st->cycleModeReq;
+    }
+    return st->reprobeReq || st->reprobeRetry;
+}
+
+// R23-m2: keep modeIdx synchronized with the actually activated raw EDID timing so a later
+// control(1,7) advances from the displayed mode rather than repeating it.
+void syncModeIdxLocked(ShengDpState *st, const ShengDpTiming &mode) {
+    if (!st->snap.edid.valid || st->snap.edid.mode_count == 0u) return;
+    const int at = sheng_dp_find_mode(st->snap.edid.modes, st->snap.edid.mode_count, &mode);
+    if (at >= 0) st->modeIdx = static_cast<unsigned>(at);
+}
+
+bool dpPendingForcedTrainLocked(const ShengDpState *st) {
+    if (sheng_dp_altmode_is_dp_active(&st->alt, nullptr, nullptr) == 0 ||
+        dpRoutingExhaustedLocked(st) || dpExplicitOffLocked(st) || dpPendingExplicitOffLocked(st)) {
+        return false;
+    }
+    const bool forcedReprobe = (st->reprobeReq || st->reprobeRetry || st->reprobeInFlight ||
+                                (st->reprobeRetryInFlight && st->reprobeInFlightGen == st->attachGen)) &&
+                               st->dpLevel >= 2u;
+    const bool forcedTpg = (st->tpgOnReq || dpTpgOnInFlightCurrentLocked(st)) && !st->tpgOffReq;
+    return forcedReprobe || forcedTpg;
+}
+
+// m3 / R12-m1 / R14-M1 / R17-m2 / R17-m3: require a currently active, non-exhausted, non-explicit-off
+// DP alt mode with HPD asserted, a pending forced stream activation, or active DPU/link/pixel/PHY-PLL
+// cleanup before requesting shared standby display clocks — never ungate for stale alt_valid, ordinary
+// HPD-low AUX retention, exhausted routing, or pending/completed explicit off.
+bool dpNeedsExtClockLocked(const ShengDpState *st) {
+    const bool activeDpAlt = sheng_dp_altmode_is_dp_active(&st->alt, nullptr, nullptr) != 0 &&
+                             st->alt.hpd_state != 0u &&
+                             !dpRoutingExhaustedLocked(st) &&
+                             !dpExplicitOffLocked(st) &&
+                             !dpPendingExplicitOffLocked(st);
+    return activeDpAlt || dpPendingForcedTrainLocked(st) || dpHasActivePipeOrLinkLocked(st);
+}
+
+bool dpRequestExtClockGen(uint64_t gen) {
+    if (&sheng_display_standby_request_ext_clock_gen) {
+        return sheng_display_standby_request_ext_clock_gen(gen);
+    }
+    return &sheng_display_standby_request_ext_clock && sheng_display_standby_request_ext_clock();
+}
+
+void dpCancelExtClockGen(uint64_t gen) {
+    if (&sheng_display_standby_cancel_ext_clock_gen) {
+        sheng_display_standby_cancel_ext_clock_gen(gen);
+    } else if (&sheng_display_standby_cancel_ext_clock) {
+        sheng_display_standby_cancel_ext_clock();
+    }
+}
+
+// R13-m1 / R14-M1 / R19-M1 / R20-M1: service any pending full teardown (interrupted PM
+// teardown, routing-exhaustion cleanup, or interrupted ordinary USB/explicit-off AUX teardown
+// after rollover/wakePending), preserving queued recovery work and always publishing a strictly
+// newer cancel gen after clean shutdown before recovery re-requests shared standby clocks.
+// Refreshes cleanup routing from the CURRENT st->alt snapshot whenever attachGen rolled over.
+bool dpTryPendingTeardownUnlocked(ShengDpState *st, bool requireNoActivePipe) {
+    IOLockLock(st->lock);
+    const bool needOrdinaryAuxCleanup = st->auxTeardownPending && st->wakePending;
+    if (st->systemSleeping || (!st->pmTeardownPending && !needOrdinaryAuxCleanup) ||
+        dpPendingExplicitOffLocked(st) ||
+        (requireNoActivePipe && dpHasActivePipeOrLinkLocked(st))) {
+        IOLockUnlock(st->lock);
+        return false;
+    }
+    if (!st->pmTeardownPending || st->pmTeardownGen != st->attachGen) {
+        st->pmTeardownUsbOnly = (st->alt.mux_ctrl == SHENG_DP_MUX_USB3_DP ||
+                                 st->alt.mux_ctrl == SHENG_DP_MUX_USB3_ONLY);
+        st->pmTeardownReverse = (st->alt.orientation == SHENG_DP_ORI_REVERSE);
+        st->pmTeardownGen = st->attachGen;
+    }
+    const bool tdUsbOnly = st->pmTeardownUsbOnly;
+    const bool tdReverse = st->pmTeardownReverse;
+    const uint64_t tdGen = st->pmTeardownGen;
+    const uint32_t tdAltCount = st->snap.alt_count;
+    IOLockUnlock(st->lock);
+
+    notifyHotplugUnlocked(st, false);
+
+    bool cancelExt = false;
+    uint64_t cancelGen = 0u;
+    IOLockLock(st->lock);
+    const bool stillPending = st->pmTeardownPending ||
+                              (st->auxTeardownPending && st->wakePending);
+    if (!st->systemSleeping && stillPending &&
+        st->attachGen == tdGen && st->snap.alt_count == tdAltCount &&
+        !dpPendingExplicitOffLocked(st) && (!requireNoActivePipe || !dpHasActivePipeOrLinkLocked(st))) {
+        if (teardownDpLocked(st, tdUsbOnly, tdReverse, false)) {
+            if (st->teardownReq && st->teardownReqGen != st->attachGen) {
+                st->teardownReq = false;
+                st->teardownRetrying = false;
+            }
+            st->extClockDemanded = false;
+            st->wakePending = false;
+            cancelExt = true;
+            cancelGen = nextExtClockDemandGenLocked(st);
+            const bool hasRecoveryWork = st->dirty || st->modeRestartFailed || st->reprobeReq ||
+                                         st->reprobeRetry || st->tpgOnReq ||
+                                         st->toggleLaneMapReq || st->cycleModeReq;
+            if (hasRecoveryWork && dpNeedsExtClockLocked(st)) {
+                armWakePendingLocked(st);
+            }
+        }
+    }
+    IOLockUnlock(st->lock);
+    if (cancelExt) dpCancelExtClockGen(cancelGen);
+    return true;
+}
+
 void dpWorker(void *param, wait_result_t) {
     auto *st = static_cast<ShengDpState *>(param);
     thread_set_thread_name(current_thread(), "sheng-dp");
 
     for (;;) {
+        // R14-M1: finish current-gen AUX-only pending full teardown BEFORE the shared-clock
+        // wakePending 50 ms retry loop so queued reprobe/PM-wake recovery with unavailable
+        // standby clocks can never strand unfinished AUX shutdown or USB mux restoration.
+        if (dpTryPendingTeardownUnlocked(st, true)) {
+            IOSleep(100);
+            continue;
+        }
         IOLockLock(st->lock);
         if (st->systemSleeping) {
             IOLockUnlock(st->lock);
@@ -1808,20 +2145,75 @@ void dpWorker(void *param, wait_result_t) {
         IOLockUnlock(st->lock);
 
         if (wakePending) {
-            if (&sheng_display_standby_wait_awake && !sheng_display_standby_wait_awake()) {
-                IOLockLock(st->lock);
-                if (!st->systemSleeping) st->wakePending = true;
-                IOLockUnlock(st->lock);
-                IOSleep(50);
-                continue;
-            }
-            IOSleep(150);
             IOLockLock(st->lock);
-            const bool stillSleeping = st->systemSleeping;
+            const bool needExtClock = dpNeedsExtClockLocked(st);
+            const uint64_t startAttachGen = st->attachGen;
+            const uint64_t demandGen = nextExtClockDemandGenLocked(st);
+            st->extClockDemanded = needExtClock;
             IOLockUnlock(st->lock);
-            if (stillSleeping) continue;
+            if (!needExtClock) {
+                // R12-M1: publish cancellation and fall through immediately so an AUX-only dirty
+                // detach or teardownReq runs in this pass without waiting on shared standby clocks.
+                dpCancelExtClockGen(demandGen);
+            } else {
+                // Shared-clock readiness/request only: never call wait_awake() from DP wakePending,
+                // because wait_awake() clears wantOff and wakes the internal panel even with lid closed.
+                // Always publish demandGen through dpRequestExtClockGen() (including when already ready)
+                // so delayed cancellations from older generations cannot re-gate clocks under this attachment.
+                const bool requested = dpRequestExtClockGen(demandGen);
+                {
+                    IOLockLock(st->lock);
+                    const bool stillSleeping = st->systemSleeping;
+                    const bool sameAttach = st->attachGen == startAttachGen;
+                    const bool stillNeed = dpNeedsExtClockLocked(st);
+                    uint64_t cancelGen = 0u;
+                    if (!stillSleeping && !stillNeed) {
+                        st->extClockDemanded = false;
+                        cancelGen = nextExtClockDemandGenLocked(st);
+                    } else if (!stillSleeping && stillNeed && (!requested || !sameAttach)) {
+                        armWakePendingLocked(st);
+                    }
+                    IOLockUnlock(st->lock);
+                    if (stillSleeping) continue;
+                    if (!stillNeed) {
+                        dpCancelExtClockGen(cancelGen);
+                        continue;
+                    }
+                    if (!sameAttach) continue;
+                    if (!requested) {
+                        IOSleep(50);
+                        continue;
+                    }
+                }
+                IOSleep(150);
+                IOLockLock(st->lock);
+                const bool stillSleeping = st->systemSleeping;
+                const bool sameAttachPost = st->attachGen == startAttachGen;
+                const bool stillNeedPost = dpNeedsExtClockLocked(st);
+                const bool dropAfterSleep = !stillSleeping && !stillNeedPost;
+                const bool restartForNewGen = !stillSleeping && !sameAttachPost && stillNeedPost;
+                uint64_t cancelGenPost = 0u;
+                if (dropAfterSleep) {
+                    st->extClockDemanded = false;
+                    cancelGenPost = nextExtClockDemandGenLocked(st);
+                } else if (restartForNewGen) {
+                    armWakePendingLocked(st);
+                }
+                IOLockUnlock(st->lock);
+                if (dropAfterSleep) {
+                    dpCancelExtClockGen(cancelGenPost);
+                    continue;
+                }
+                if (stillSleeping || restartForNewGen) continue;
+            }
         }
 
+        // R13-m1 / R14-M1: finish any remaining current-gen pending full teardown that needed
+        // shared clocks for active pipe/link shutdown before entering the keepAux=true quiesce poll.
+        if (dpTryPendingTeardownUnlocked(st, false)) {
+            IOSleep(100);
+            continue;
+        }
         IOLockLock(st->lock);
         if (st->systemSleeping) {
             IOLockUnlock(st->lock);
@@ -1831,25 +2223,85 @@ void dpWorker(void *param, wait_result_t) {
         // Poll a delayed detach or clock shutdown without granting a start.
         // Leave the next event queued until the last PLL user is gone.
         if (st->quiescePending && !dpQuiesceLinkLocked(st, true)) {
+            syncDpHwOwnedLocked(st);
             IOLockUnlock(st->lock);
             IOSleep(100);
             continue;
         }
+        syncDpHwOwnedLocked(st);
         if (st->pixelClkOffPending && !st->modeRestartFailed) (void)dispccDisablePixelClk(st);
+        if (st->extClockDemanded && !dpNeedsExtClockLocked(st)) {
+            const uint64_t cancelGen = nextExtClockDemandGenLocked(st);
+            st->extClockDemanded = false;
+            IOLockUnlock(st->lock);
+            dpCancelExtClockGen(cancelGen);
+            IOLockLock(st->lock);
+            if (st->systemSleeping) {
+                IOLockUnlock(st->lock);
+                IOSleep(100);
+                continue;
+            }
+        }
+        // R17-m3: recheck wakePending (and shared-clock readiness when forced stream activation is
+        // pending) under lock immediately before consuming activation work so a late revival control
+        // or freshly gated standby clocks cannot bypass shared-clock readiness.
+        if ((st->wakePending ||
+             (dpPendingForcedTrainLocked(st) && &sheng_display_standby_ext_clock_ready &&
+              !sheng_display_standby_ext_clock_ready())) &&
+            !dpPendingExplicitOffLocked(st)) {
+            if (!st->wakePending) armWakePendingLocked(st);
+            IOLockUnlock(st->lock);
+            continue;
+        }
         const bool dirty = st->dirty || st->modeRestartFailed;
         const bool reprobeExplicit = st->reprobeReq;
         const bool reprobe = reprobeExplicit || st->reprobeRetry;
         const auto attachGen = st->attachGen;
+        const uint64_t capPmEpoch = st->pmEpoch;
+        const uint64_t capTpgCtrlSeq = st->tpgCtrlSeq;
+        const uint64_t capExplicitOffSeq = st->explicitOffSeq;
         const bool diagReq = st->diagProbeReq;
         const bool tearReq = st->teardownReq;
+        const uint64_t tearReqGen = st->teardownReqGen;
+        const bool runTearReq = tearReq && (tearReqGen == attachGen);
+        const bool tearRetrying = runTearReq && st->teardownRetrying;
         const bool tpgOn = st->tpgOnReq;
         // Discard only the redundant control, never a coalesced HPD or probe.
         const bool tpgOff = st->tpgOffReq && (st->tpgOffAccepted || st->snap.tpg_enabled);
         const bool toggleMap = st->toggleLaneMapReq;
         const bool cycleMode = st->cycleModeReq;
-        st->dirty = st->reprobeReq = st->reprobeRetry = st->diagProbeReq = st->teardownReq = false;
-        st->tpgOnReq = st->tpgOffReq = st->toggleLaneMapReq = st->cycleModeReq = false;
-        st->tpgOffAccepted = false;
+        st->diagProbeReq = st->teardownReq = st->teardownRetrying = false;
+        if (tearRetrying) {
+            // R20-m1: retrying a previously captured explicit off consumes only teardownReq,
+            // preserving any newer activation controls that arrived after the off was captured.
+            st->teardownInFlight = true;
+            st->teardownInFlightGen = tearReqGen;
+        } else {
+            st->dirty = st->reprobeReq = st->reprobeRetry = false;
+            st->tpgOnReq = st->tpgOffReq = st->toggleLaneMapReq = st->cycleModeReq = false;
+            st->tpgOffAccepted = false;
+            if (runTearReq) {
+                st->tpgReviveKind = ShengDpState::TpgReviveNone;
+                st->teardownInFlight = true;
+                st->teardownInFlightGen = tearReqGen;
+            } else {
+                st->reprobeInFlight = reprobeExplicit;
+                st->reprobeRetryInFlight = reprobe && !reprobeExplicit;
+                st->reprobeInFlightGen = attachGen;
+                if (tpgOn) {
+                    // R19-m1 / R21-m2 / R21-m3: keep tpgReviveKind intact across unlocked capture
+                    // ONLY when TPG-on is the sole captured activation; independent activation work
+                    // retires tentative restoration immediately, and capTpgCtrlSeq binds in-flight TPG.
+                    if (dirty || reprobe || toggleMap || cycleMode) {
+                        st->tpgReviveKind = ShengDpState::TpgReviveNone;
+                    }
+                    st->tpgOnInFlight = true;
+                    st->tpgOnInFlightSeq = capTpgCtrlSeq;
+                } else if (dirty || reprobe || toggleMap || cycleMode) {
+                    st->tpgReviveKind = ShengDpState::TpgReviveNone;
+                }
+            }
+        }
         const ShengDpAltmodeEvent ev = st->alt;
         const auto altCount = st->snap.alt_count;
         IOLockUnlock(st->lock);
@@ -1860,11 +2312,63 @@ void dpWorker(void *param, wait_result_t) {
             probeHardwareReadOnly(st);
             IOLockUnlock(st->lock);
         }
-        if (tearReq) {
+        // R14-m2 / R17-m2: honor explicit teardown ONLY if it still belongs to the current
+        // attachment generation; discard superseded retries so newer dirty work is never consumed,
+        // while preserving in-flight explicit off across same-attachment duplicate alt_count ticks.
+        if (runTearReq) {
             notifyHotplugUnlocked(st, false);
+            bool cancelExt = false;
+            uint64_t cancelGen = 0u;
             IOLockLock(st->lock);
-            if (!teardownDpLocked(st, false, false, false)) st->teardownReq = true;
+            st->teardownInFlight = false;
+            if (st->attachGen != tearReqGen) {
+                // R13-m2 / R14-m2: a newer cable/orientation/HPD event arrived while unlocked;
+                // discard stale SAFE teardown and re-evaluate the newer attachment next pass.
+                st->dirty = true;
+            } else if (st->teardownReq) {
+                // A newer explicit teardown request was queued while unlocked; let the next pass handle it.
+            } else if (st->systemSleeping) {
+                st->teardownReq = true;
+                st->teardownReqGen = tearReqGen;
+                st->teardownRetrying = true;
+            } else if (!teardownDpLocked(st, false, false, false)) {
+                st->teardownReq = true;
+                st->teardownReqGen = tearReqGen;
+                st->teardownRetrying = true;
+                // R20-M1: record the ordinary full-teardown obligation on ANY failure (including
+                // link-clock stalls) so once preliminary quiesce drains the link, pre-clock cleanup
+                // finishes AUX/mux shutdown before any wakePending rollover loop.
+                st->auxTeardownPending = true;
+            } else {
+                // R17-m2 / R17-m3 / R18-m1: retire HPD-derived shared-clock demand on successful
+                // current-gen explicit off unless newer activation work arrived while unlocked.
+                // Re-arm wakePending if newer work arrived while teardownInFlight suppressed clock
+                // demand; if TPG-on is the sole newer activation, record TpgReviveExplicitOff so
+                // a superseding control(1,5) restores explicitOff and retires clock demand.
+                const bool otherNewerWork = st->dirty || st->modeRestartFailed || st->reprobeReq ||
+                                            st->reprobeRetry || st->toggleLaneMapReq || st->cycleModeReq;
+                const bool newerWork = otherNewerWork || st->tpgOnReq;
+                if (!newerWork) {
+                    st->explicitOff = true;
+                    st->explicitOffGen = tearReqGen;
+                    st->wakePending = false;
+                } else {
+                    if (st->tpgOnReq && !otherNewerWork && st->tpgReviveKind == ShengDpState::TpgReviveNone) {
+                        st->tpgReviveKind = ShengDpState::TpgReviveExplicitOff;
+                        st->tpgReviveGen = tearReqGen;
+                    }
+                    if (!st->systemSleeping && dpNeedsExtClockLocked(st)) {
+                        armWakePendingLocked(st);
+                    }
+                }
+                if (!dpNeedsExtClockLocked(st)) {
+                    st->extClockDemanded = false;
+                    cancelExt = true;
+                    cancelGen = nextExtClockDemandGenLocked(st);
+                }
+            }
             IOLockUnlock(st->lock);
+            if (cancelExt) dpCancelExtClockGen(cancelGen);
         } else if (dirty || reprobe || tpgOn || tpgOff || toggleMap || cycleMode) {
             int fourLane = 0, reverse = 0;
             const bool active = sheng_dp_altmode_is_dp_active(&ev, &fourLane, &reverse) != 0;
@@ -1874,6 +2378,9 @@ void dpWorker(void *param, wait_result_t) {
             // (e.g. redundant PD power-role/contract notify while charging through a C2DP hub),
             // do NOT disturb the running QMP DP PHY PLL or DPU INTF_0 pipeline.
             IOLockLock(st->lock);
+            st->tpgOnInFlight = false;
+            st->reprobeInFlight = false;
+            st->reprobeRetryInFlight = false;
             if (active && ev.hpd_state != 0u && !reprobe && !tpgOn && !tpgOff && !toggleMap && !cycleMode &&
                 dpKeepRunningLocked(st, ev, fourLane != 0, reverse != 0)) {
                 IOLockUnlock(st->lock);
@@ -1883,30 +2390,99 @@ void dpWorker(void *param, wait_result_t) {
 
             // Never reset DP PHY PLL or disable DISPCC link/pixel0 clocks while DPU INTF_0 is scanning out:
             // detach ShengExternalDisplay and stop INTF_0 first before any re-discovery or retrain.
+            // R21-m4: accepted HPD-low TPG-off must also quiesce P0/link/pixel/PHY (including dp<3)
+            // before entering HPD-low AUX retention and cancelling shared-clock demand.
+            const bool tpgCurrentPre = (st->tpgCtrlSeq == capTpgCtrlSeq);
+            const bool curTpgOnPre = tpgOn && tpgCurrentPre;
+            const bool capForcedReprobePre = reprobe && st->dpLevel >= 2u;
+            const bool capNeedsExtClockPre = active && (st->explicitOffSeq == capExplicitOffSeq) &&
+                !dpRoutingExhaustedLocked(st) && !dpExplicitOffLocked(st) && !dpPendingExplicitOffLocked(st) &&
+                (ev.hpd_state != 0u || capForcedReprobePre || curTpgOnPre || dpHasActivePipeOrLinkLocked(st));
+            const bool clocksReadyPre = !(&sheng_display_standby_ext_clock_ready) ||
+                                        sheng_display_standby_ext_clock_ready();
             const bool needHardwareReconfig = active &&
-                (dirty || reprobe || tpgOn || (tpgOff && st->dpLevel >= 3u) || toggleMap || cycleMode);
-            if (needHardwareReconfig) disconnectHotplugLocked(st);
+                (dirty || reprobe || curTpgOnPre ||
+                 (tpgOff && tpgCurrentPre && (st->dpLevel >= 3u || !ev.hpd_state)) ||
+                 toggleMap || cycleMode);
+            const bool hadLiveDisplay = (st->hotplugReported || st->plugPending || st->dpuActive || st->linkReady) &&
+                                        st->liveDisplayGen == attachGen;
+            const bool willDisconnect = needHardwareReconfig && (clocksReadyPre || !capNeedsExtClockPre);
+            const bool skippedDisconnectForClocks = needHardwareReconfig && !willDisconnect;
+            // R23-m1: track live-display withdrawal strictly for an actual pending/captured TPG-on
+            // transaction whose live display belonged to THIS attachGen (never an older generation).
+            const bool tpgWithdrewLiveDisplay = willDisconnect && hadLiveDisplay && curTpgOnPre;
+            if (tpgWithdrewLiveDisplay && !st->snap.tpg_enabled) {
+                st->liveDisplayWithdrawn = true;
+                st->liveDisplayWithdrawnGen = attachGen;
+            }
+            if (willDisconnect) disconnectHotplugLocked(st);
+
+            // R21-m2 / R17-m3 / R22-m3: recompute TPG/off currency and shared-clock readiness
+            // after the last unlock (including any disconnect callback) before committing hardware work.
+            const bool tpgCurrent = (st->tpgCtrlSeq == capTpgCtrlSeq);
+            const bool curTpgOn = tpgOn && tpgCurrent;
+            const bool curTpgOff = tpgOff && tpgCurrent;
+            const bool tpgSuperseded = (tpgOn || tpgOff) && !tpgCurrent;
+            const bool supersededByOff = (st->explicitOffSeq != capExplicitOffSeq);
+            const bool capForcedReprobe = reprobe && st->dpLevel >= 2u;
+            const bool capNeedsExtClock = active && !supersededByOff &&
+                !dpRoutingExhaustedLocked(st) && !dpExplicitOffLocked(st) && !dpPendingExplicitOffLocked(st) &&
+                (ev.hpd_state != 0u || capForcedReprobe || curTpgOn || dpHasActivePipeOrLinkLocked(st));
+            const bool clocksNotReady = capNeedsExtClock &&
+                &sheng_display_standby_ext_clock_ready && !sheng_display_standby_ext_clock_ready();
 
             // A newer TPG request supersedes this one. Preserve other pending
             // controls across both a stale snapshot and a delayed shutdown.
             const auto requeueTpg = [&] {
                 if (!st->tpgOnReq && !st->tpgOffReq) {
-                    st->tpgOnReq = tpgOn;
-                    st->tpgOffReq = tpgOff;
+                    st->tpgOnReq = curTpgOn;
+                    st->tpgOffReq = curTpgOff;
                 }
                 st->tpgOffAccepted = tpgOff && st->tpgOffReq;
             };
             const auto requeue = [&] {
-                st->dirty |= dirty;
-                st->reprobeReq |= reprobeExplicit;
-                // Drop an automatic forced-probe retry if the attachment changed.
-                if (reprobe && !reprobeExplicit && attachGen == st->attachGen) st->reprobeRetry = true;
-                st->toggleLaneMapReq |= toggleMap;
-                st->cycleModeReq |= cycleMode;
-                requeueTpg();
+                if (!supersededByOff) {
+                    st->dirty |= dirty;
+                    st->reprobeReq |= reprobeExplicit;
+                    // Drop an automatic forced-probe retry if the attachment changed.
+                    if (reprobe && !reprobeExplicit && attachGen == st->attachGen) st->reprobeRetry = true;
+                    st->toggleLaneMapReq |= toggleMap;
+                    st->cycleModeReq |= cycleMode;
+                    requeueTpg();
+                }
             };
-            if (st->systemSleeping || altCount != st->snap.alt_count || st->teardownReq) {
-                requeue();
+            // R19-m1 / R20-m2 / R21-m2 / R17-m3 / R22-M1: revalidate sleep state, alt_count,
+            // explicit off, wakePending, PM epoch, TPG/off sequences, clock readiness (including
+            // any skipped pre-check disconnect), and restored inactive state before committing.
+            const bool inactiveRestored = dpExplicitOffLocked(st) || dpRoutingExhaustedLocked(st);
+            if (st->systemSleeping || altCount != st->snap.alt_count || st->teardownReq ||
+                st->wakePending || st->pmEpoch != capPmEpoch || inactiveRestored ||
+                tpgSuperseded || supersededByOff || clocksNotReady || skippedDisconnectForClocks) {
+                if (!inactiveRestored) {
+                    requeue();
+                    // R22-M1 / R23-m1: if TPG-on withdrew a live display (on this pass or an earlier
+                    // deferred pass of the same attachGen) and was superseded without a genuine
+                    // recovery owner for the current HPD state, schedule recovery on this attachment.
+                    const bool hadWithdrawnObligation = tpgWithdrewLiveDisplay ||
+                        (st->liveDisplayWithdrawn && st->liveDisplayWithdrawnGen == attachGen);
+                    if (hadWithdrawnObligation && active && st->attachGen == attachGen &&
+                        !dpPendingExplicitOffLocked(st) && !supersededByOff) {
+                        const bool hasRecovery = dpHasRecoveryForWithdrawnLocked(st, ev.hpd_state != 0u);
+                        if (!hasRecovery && !st->tpgOnReq) {
+                            st->dirty = true;
+                            if (!ev.hpd_state) st->reprobeRetry = true;
+                            st->liveDisplayWithdrawn = false;
+                        } else if (hasRecovery) {
+                            st->liveDisplayWithdrawn = false;
+                        }
+                    }
+                    if (!st->systemSleeping && !dpPendingExplicitOffLocked(st) &&
+                        dpNeedsExtClockLocked(st) &&
+                        (st->pmEpoch != capPmEpoch || !st->extClockDemanded || clocksNotReady ||
+                         skippedDisconnectForClocks)) {
+                        armWakePendingLocked(st);
+                    }
+                }
                 IOLockUnlock(st->lock);
                 IOSleep(100);
                 continue;
@@ -1923,13 +2499,19 @@ void dpWorker(void *param, wait_result_t) {
                     continue;
                 }
             }
+            // R22-M1 / R24-m2: retain liveDisplayWithdrawn and tentative tpgReviveKind across
+            // pre-training discovery/deferrals while TPG-on has not yet trained; clear immediately
+            // only for non-TPG activation commits.
+            if (!curTpgOn || dirty || reprobe || toggleMap || cycleMode) {
+                st->tpgReviveKind = ShengDpState::TpgReviveNone;
+            }
+            if (!curTpgOn && !st->tpgOnReq) {
+                st->liveDisplayWithdrawn = false;
+            }
             if (toggleMap) {
                 st->laneMap = (st->laneMap == SHENG_DP_LANE_MAP_STRAIGHT)
                     ? SHENG_DP_LANE_MAP_REVERSED : SHENG_DP_LANE_MAP_STRAIGHT;
                 st->snap.lane_map = st->laneMap;
-            }
-            if (cycleMode && st->snap.edid.mode_count > 0u) {
-                st->modeIdx = (st->modeIdx + 1u) % st->snap.edid.mode_count;
             }
             if (active) {
                 st->snap.dp_active = 1u;
@@ -1939,37 +2521,134 @@ void dpWorker(void *param, wait_result_t) {
             st->snap.reverse = reverse ? 1u : 0u;
 
             if (active) {
-                const bool forceProbe = reprobe || tpgOn;
-                if (!ev.hpd_state && !forceProbe && st->phyAuxReady) {
-                    // HPD dropped (e.g. cable unplugging or monitor turned off): link is already
-                    // safely quiesced above; keep AUX armed without resetting DP PHY PLL.
+                const bool forceProbe = reprobe || curTpgOn;
+                // R13-M1: allow the HPD-low AUX retention shortcut ONLY when no teardown is pending
+                // and the already-programmed QMP/mux lane mode & orientation match this attachment.
+                const bool routingMatches = st->phyAuxReady && st->phyAuxRoutingValid &&
+                                            !st->usbMuxTeardownPending && !st->pmTeardownPending &&
+                                            st->phyAuxFourLane == (fourLane != 0) &&
+                                            st->phyAuxReverse == (reverse != 0);
+                if (!ev.hpd_state && !forceProbe && routingMatches) {
+                    // HPD dropped on the same DP attachment (or accepted HPD-low TPG-off):
+                    // link is already safely quiesced above; keep AUX armed without resetting DP PHY PLL.
+                    if (cycleMode) {
+                        st->cycleModeDeferred = true;
+                        st->cycleModeDeferredGen = st->attachGen;
+                    }
                     clearSinkInfo(st);
                     st->appliedActive = false;
                     st->snap.stage = 4u;
                     wantHotplugOff = true;
                 } else {
-                    const bool discovered = (!dirty && !reprobe && st->snap.dpcd_ok) ||
+                    const bool reuseCachedDiscovery = !dirty && !reprobe && routingMatches && st->snap.dpcd_ok;
+                    const bool freshDiscovered = !reuseCachedDiscovery &&
                         runDpDiscoveryLocked(st, fourLane != 0, reverse != 0, ev.hpd_state != 0u, forceProbe);
+                    const bool discovered = reuseCachedDiscovery || freshDiscovered;
+                    const bool auxInitOk = st->phyAuxReady && st->phyAuxRoutingValid &&
+                                           !st->usbMuxTeardownPending && !st->pmTeardownPending &&
+                                           st->phyAuxFourLane == (fourLane != 0) &&
+                                           st->phyAuxReverse == (reverse != 0);
+                    const bool routingFailed = !auxInitOk;
+                    // R14-m1: clear PAN-reset continuity barrier ONLY when runDpDiscoveryLocked()
+                    // actually ran and succeeded — never from cached discovery reuse (e.g. ctrl 6/7).
+                    if (freshDiscovered && auxInitOk) st->keepResetBlocked = false;
+                    // R21-m1 / R22-m1 / R23-m3: advance modeIdx AFTER discovery populates real
+                    // (non-synthetic-fallback) sink modes, and carry one-shot explicitModePending
+                    // into frontend plug selection.
+                    const bool wantCycleMode = cycleMode ||
+                        (st->cycleModeDeferred && st->cycleModeDeferredGen == st->attachGen);
+                    const bool hasRealEdidModes = st->snap.edid.valid && !st->snap.edid.synthetic_fallback &&
+                                                  st->snap.edid.mode_count > 0u;
+                    bool cycleModeApplied = false;
+                    bool explicitModeMatchedReal = false;
+                    if (wantCycleMode && discovered && auxInitOk && hasRealEdidModes) {
+                        st->modeIdx = (st->modeIdx + 1u) % st->snap.edid.mode_count;
+                        cycleModeApplied = true;
+                        st->cycleModeDeferred = false;
+                        if (st->dpLevel >= 3u) {
+                            st->explicitModePending = true;
+                            st->explicitModeGen = st->attachGen;
+                            st->explicitMode = st->snap.edid.modes[st->modeIdx];
+                        }
+                    } else if (!cycleModeApplied && discovered && auxInitOk &&
+                               st->explicitModePending && st->explicitModeGen == st->attachGen &&
+                               hasRealEdidModes) {
+                        // R21-m1: resolve an already-pending explicit timing against a newly
+                        // discovered (possibly reordered) real mode list before training picks modeIdx.
+                        const int at = sheng_dp_find_mode(st->snap.edid.modes, st->snap.edid.mode_count,
+                                                          &st->explicitMode);
+                        if (at >= 0) {
+                            st->modeIdx = static_cast<unsigned>(at);
+                            explicitModeMatchedReal = true;
+                        } else {
+                            st->explicitModePending = false;
+                        }
+                    }
                     const bool sinkReady = discovered && sheng_dp_sink_ready_for_display(
                         st->dpLevel, st->snap.dpcd_ok, st->snap.dpcd.downstream_present,
                         st->snap.sink_count, st->snap.edid.valid, st->snap.edid.mode_count,
                         forceProbe ? 1 : 0) != 0;
-                    const bool wantTpg = tpgOn || (!tpgOff && st->dpLevel == 2u);
-                    const bool wantTrain = sinkReady && (wantTpg || toggleMap || cycleMode || st->dpLevel >= 2u);
-                    bool retry = st->auxRcgUpdatePending;
-                    if (tpgOff && !needHardwareReconfig && st->dpLevel < 3u &&
+                    const bool wantTpg = curTpgOn || (!curTpgOff && st->dpLevel == 2u);
+                    // R22-m2: keep dp=1 AUX/EDID discovery-only unless explicit TPG (wantTpg) was
+                    // requested, keeping actual link training aligned with dpPendingForcedTrainLocked().
+                    const bool wantTrain = sinkReady && (wantTpg || st->dpLevel >= 2u);
+                    bool retry = st->auxRcgUpdatePending || routingFailed;
+                    if (curTpgOff && !needHardwareReconfig && st->dpLevel < 3u &&
                         !st->dpuActive && st->snap.trained && st->snap.active_mode_valid) {
                         (void)dpProgramStream(st, st->snap.active_mode, false, false);
                     } else if (wantTrain) {
+                        // R23-m4 / R24-m2: standby can withdraw shared-clock readiness during fresh
+                        // discovery's 20 ms settle/AUX reads; revalidate immediately before training,
+                        // preserving tentative TPG revival and liveDisplayWithdrawn without manufacturing
+                        // independent dirty work or burning retries.
+                        if (&sheng_display_standby_ext_clock_ready &&
+                            !sheng_display_standby_ext_clock_ready()) {
+                            const bool tentativeTpgOnly = curTpgOn && !dirty && !reprobe &&
+                                                          !toggleMap && !cycleMode &&
+                                                          st->tpgReviveKind != ShengDpState::TpgReviveNone &&
+                                                          st->tpgReviveGen == st->attachGen;
+                            if (!tentativeTpgOnly) {
+                                st->dirty |= dirty || (ev.hpd_state != 0u);
+                            }
+                            st->reprobeReq |= reprobeExplicit;
+                            if (reprobe && !reprobeExplicit && attachGen == st->attachGen) {
+                                st->reprobeRetry = true;
+                            }
+                            if (cycleMode && !cycleModeApplied) st->cycleModeReq = true;
+                            requeueTpg();
+                            if (!st->systemSleeping && !dpPendingExplicitOffLocked(st) &&
+                                dpNeedsExtClockLocked(st)) {
+                                armWakePendingLocked(st);
+                            }
+                            IOLockUnlock(st->lock);
+                            IOSleep(100);
+                            continue;
+                        }
                         const bool sendVid = wantTpg || (st->dpLevel == 2u);
                         if (trainAndStartLocked(st, fourLane != 0, reverse != 0, wantTpg, sendVid)) {
+                            st->tpgReviveKind = ShengDpState::TpgReviveNone;
+                            st->liveDisplayWithdrawn = false;
                             st->appliedActive = true;
                             st->appliedFourLane = (fourLane != 0);
                             st->appliedReverse = (reverse != 0);
                             st->linkReady = st->dpLevel >= 3u && !wantTpg;
+                            if (st->linkReady) st->liveDisplayGen = st->attachGen;
                             // Standalone streams finish here. CTL_1 must still start on a display link.
                             if (sendVid && st->snap.mainlink_ready) st->startRetries = 0;
                             wantHotplugOn = st->linkReady;
+                            st->forcedPlugActive = wantHotplugOn && reprobe && !ev.hpd_state;
+                            if (st->explicitModePending && st->explicitModeGen == st->attachGen) {
+                                if (wantHotplugOn && st->snap.active_mode_valid) {
+                                    // R21-m1: only update explicitMode when active_mode matches a real EDID timing.
+                                    if (hasRealEdidModes && (cycleModeApplied || explicitModeMatchedReal) &&
+                                        sheng_dp_find_mode(st->snap.edid.modes, st->snap.edid.mode_count,
+                                                           &st->snap.active_mode) >= 0) {
+                                        st->explicitMode = st->snap.active_mode;
+                                    }
+                                } else if (sendVid && st->snap.mainlink_ready) {
+                                    st->explicitModePending = false;
+                                }
+                            }
                         } else {
                             // A blocked fallback or a partially enabled final
                             // attempt needs a new start after shutdown drains.
@@ -1984,17 +2663,53 @@ void dpWorker(void *param, wait_result_t) {
                         }
                         (void)dpQuiesceLinkLocked(st, true);
                         st->appliedActive = false;
+                        // R15-m3 / R16-m1 / R17-m1: reset retry budget whenever routing/AUX
+                        // initialized cleanly with no pending retry in the no-training branch
+                        // (HPD-low retention, idle downstream branch, unanswered DPCD, or dp=1
+                        // discovery-only), so a later HPD IRQ triggers rediscovery while
+                        // preserving exhausted stream-training duplicate suppression (wantTrain).
+                        if (auxInitOk && !retry) {
+                            st->startRetries = 0;
+                            st->tpgReviveKind = ShengDpState::TpgReviveNone;
+                            if (!curTpgOn) st->liveDisplayWithdrawn = false;
+                        }
                         if (!ev.hpd_state || !sinkReady) wantHotplugOff = true;
                     }
-                    if (retry && ev.hpd_state && retryStreamLocked(st)) {
-                        // Preserve automatic forced-probe intent only for this attachment.
-                        // Lane and mode changes have already been applied.
+                    // R14-M1: schedule bounded attachment-scoped retries when mux/QMP/AUX routing
+                    // setup failed even with HPD low; if routing retries exhaust, mark routing
+                    // exhausted (excluding it from HPD-derived shared-clock demand) and schedule
+                    // full generation-checked teardown using current USB/SAFE & orientation.
+                    if ((routingFailed || (retry && (ev.hpd_state || forceProbe))) && retryStreamLocked(st)) {
+                        // R22-m1: requeue unscoped cycleModeReq ONLY for an ordinary explicit cycle;
+                        // deferred-only intent remains strictly inside generation-scoped cycleModeDeferred.
                         if (reprobe && attachGen == st->attachGen) st->reprobeRetry = true;
+                        if (cycleMode && !cycleModeApplied) st->cycleModeReq = true;
                         requeueTpg();
+                    } else if (routingFailed) {
+                        st->tpgReviveKind = ShengDpState::TpgReviveNone;
+                        st->liveDisplayWithdrawn = false;
+                        st->cycleModeDeferred = false;
+                        st->explicitModePending = false;
+                        st->routingExhausted = true;
+                        st->routingExhaustedGen = st->attachGen;
+                        st->wakePending = false;
+                        st->pmTeardownPending = true;
+                        st->pmTeardownUsbOnly = (st->alt.mux_ctrl == SHENG_DP_MUX_USB3_DP ||
+                                                 st->alt.mux_ctrl == SHENG_DP_MUX_USB3_ONLY);
+                        st->pmTeardownReverse = (st->alt.orientation == SHENG_DP_ORI_REVERSE);
+                        st->pmTeardownGen = st->attachGen;
+                        st->usbMuxTeardownPending = true;
+                        syncDpHwOwnedLocked(st);
+                    } else if (wantCycleMode && !cycleModeApplied) {
+                        // R22-m1: preserve unapplied mode-cycle intent across temporary unanswered
+                        // DPCD / unavailable EDID until the next eligible discovery on this attachment.
+                        st->cycleModeDeferred = true;
+                        st->cycleModeDeferredGen = st->attachGen;
                     }
                 }
             } else if (st->phyAuxReady || st->auxClkOn || st->auxRcgUpdatePending || st->linkClkOn ||
                        st->pixelClkOn || st->pixelClkOffPending || st->phyPowered || st->dpuActive ||
+                       st->usbMuxTeardownPending || st->pmTeardownPending ||
                        st->snap.stage > 2u || st->hotplugReported) {
                 wantHotplugOff = true;
             } else {
@@ -2007,10 +2722,34 @@ void dpWorker(void *param, wait_result_t) {
 
             if (wantHotplugOff) {
                 notifyHotplugUnlocked(st, false);
+                bool cancelExt = false;
+                uint64_t cancelGen = 0u;
                 IOLockLock(st->lock);
-                if (!active && !teardownDpLocked(st, ev.mux_ctrl == SHENG_DP_MUX_USB3_ONLY, reverse != 0, false))
-                    st->dirty = true; // Finish USB mux teardown on the next inactive pass.
+                if (!active) {
+                    // R13-m2: revalidate sleep state, alt_count, and attachment generation after
+                    // dropping st->lock for notifyHotplugUnlocked() so a newer USB3/orientation/active
+                    // event is never overwritten by an obsolete SAFE/orientation mux snapshot.
+                    if (st->systemSleeping) {
+                        // R14-m4: if PM entered while usbMuxTeardownPending was still set, keep
+                        // dirty armed so wake cannot strand USB mux restoration if PM skipped it.
+                        if (st->usbMuxTeardownPending) st->dirty = true;
+                    } else if (st->snap.alt_count != altCount || st->attachGen != attachGen || st->teardownReq) {
+                        st->dirty = true;
+                    } else if (!teardownDpLocked(st, ev.mux_ctrl == SHENG_DP_MUX_USB3_ONLY, reverse != 0, false)) {
+                        st->dirty = true; // Finish USB mux teardown on the next inactive pass.
+                        st->auxTeardownPending = true;
+                    } else if (!dpNeedsExtClockLocked(st)) {
+                        st->extClockDemanded = false;
+                        cancelExt = true;
+                        cancelGen = nextExtClockDemandGenLocked(st);
+                    }
+                } else if (!st->systemSleeping && !dpNeedsExtClockLocked(st)) {
+                    st->extClockDemanded = false;
+                    cancelExt = true;
+                    cancelGen = nextExtClockDemandGenLocked(st);
+                }
                 IOLockUnlock(st->lock);
+                if (cancelExt) dpCancelExtClockGen(cancelGen);
             } else if (wantHotplugOn) {
                 notifyHotplugUnlocked(st, true);
             }
@@ -2085,6 +2824,16 @@ void sheng_dp_altmode_reset_link(void) {
     __atomic_store_n(&gPanEnSent, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gPanEnAcked, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gPanEnRetries, 0u, __ATOMIC_RELEASE);
+    // R14-m1: PAN link reset breaks attachment continuity; invalidate cached resume mode
+    // and block late resume-cache commits until fresh discovery completes.
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (st && st->lock) {
+        IOLockLock(st->lock);
+        st->keepValid = false;
+        st->resumeTaken = false;
+        st->keepResetBlocked = true;
+        IOLockUnlock(st->lock);
+    }
 }
 
 uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t *out) {
@@ -2109,16 +2858,37 @@ uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t 
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (st && st->lock) {
         IOLockLock(st->lock);
-        if (st->alt.mux_ctrl != ev.mux_ctrl || st->alt.orientation != ev.orientation ||
-            st->alt.svid != ev.svid || st->alt.hpd_state != ev.hpd_state) {
+        const bool attachChanged = st->alt.mux_ctrl != ev.mux_ctrl || st->alt.orientation != ev.orientation ||
+                                   st->alt.svid != ev.svid || st->alt.hpd_state != ev.hpd_state;
+        if (attachChanged) {
             // A plug may be waiting for the display gate. Withdraw it now,
             // but keep a running display's disconnect (including a mode cut).
             if (st->plugPending || st->hotplugReported) ++st->hotplugGeneration;
             ++st->attachGen;
             st->reprobeRetry = false;
+            st->forcedPlugActive = false;
+            st->cycleModeDeferred = false;
+            st->explicitModePending = false;
+            st->liveDisplayWithdrawn = false;
             st->plugPending = st->linkReady = st->modeRestartFailed = st->serviceReplacePending = false;
             st->snap.trained = st->snap.active_mode_valid = 0u;
+            // R15-m2: clear stale DPCD validity on EVERY attachment-generation change (including
+            // HPD-only transitions) so pending blank/PM sleep cannot send D3 to an undiscovered sink,
+            // while preserving keepValid independently for same-attachment HPD-low resume.
+            st->snap.dpcd_ok = 0u;
             st->startRetries = 0;
+            st->routingExhausted = false;
+            st->explicitOff = false;
+            st->tpgReviveKind = ShengDpState::TpgReviveNone;
+            // R13-M1 / R14-m1: leaving DP altmode OR changing known cable orientation invalidates
+            // cached resume-mode state immediately (keeping same-attachment HPD-low resume intact).
+            const bool orientationChanged = st->snap.alt_valid != 0u &&
+                                            st->alt.orientation != SHENG_DP_ORI_NONE &&
+                                            ev.orientation != st->alt.orientation;
+            if (sheng_dp_altmode_is_dp_active(&ev, nullptr, nullptr) == 0 || orientationChanged) {
+                st->keepValid = false;
+                st->resumeTaken = false;
+            }
         }
         st->alt = ev;
         st->snap.alt_valid = 1u;
@@ -2129,9 +2899,77 @@ uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t 
         st->snap.hpd_state = ev.hpd_state;
         st->snap.reverse = (ev.orientation == SHENG_DP_ORI_REVERSE) ? 1u : 0u;
         if (st->snap.stage < 2u) st->snap.stage = 2u;
-        // Duplicate PD notifications cannot renew an exhausted start budget.
-        if (st->startRetries < ShengDpState::kMaxStartRetries) st->dirty = true;
+        // Duplicate PD notifications cannot renew an exhausted start budget, silently undo
+        // explicit off, or defeat a pending tentative TPG revival before control(1,5) cancels it.
+        const bool suppressTentativeDup = !attachChanged && !ev.hpd_irq && dpTentativeTpgReviveLocked(st);
+        if (st->startRetries < ShengDpState::kMaxStartRetries &&
+            !dpExplicitOffLocked(st) && !dpPendingExplicitOffLocked(st) &&
+            !suppressTentativeDup) {
+            st->dirty = true;
+            // R21-m3: a genuine independent HPD IRQ retires tentative TPG restoration immediately
+            // so a subsequent control(1,5) cancels only TPG and never discards the IRQ.
+            if (ev.hpd_irq) {
+                st->tpgReviveKind = ShengDpState::TpgReviveNone;
+            }
+        }
+        const bool activeDpHpd = sheng_dp_altmode_is_dp_active(&st->alt, nullptr, nullptr) != 0 &&
+                                 st->alt.hpd_state != 0u &&
+                                 !dpRoutingExhaustedLocked(st) &&
+                                 !dpExplicitOffLocked(st) &&
+                                 !dpPendingExplicitOffLocked(st);
+        const bool pendingForced = dpPendingForcedTrainLocked(st);
+        const bool needExtAfter = activeDpHpd || pendingForced || dpHasActivePipeOrLinkLocked(st);
+        const bool isSleeping = st->systemSleeping;
+        const bool wasWakePending = st->wakePending;
+        const uint64_t reqAttachGen = st->attachGen;
+        const uint64_t curGen = nextExtClockDemandGenLocked(st);
+        uint64_t armedWakeSeq = 0u;
+        if (!needExtAfter) {
+            st->wakePending = false;
+            st->extClockDemanded = false;
+        } else if (!isSleeping) {
+            // R19-m2 / R17-m3: publish readiness-pending atomically with HPD-derived or newly
+            // eligible forced activation work before unlocking so dpWorker cannot consume work
+            // ahead of a failing clock request, without delaying active-link teardown on inactive
+            // (e.g. USB3_ONLY) events.
+            st->extClockDemanded = true;
+            if (((activeDpHpd && st->dirty) || pendingForced) && !wasWakePending) {
+                armedWakeSeq = armWakePendingLocked(st);
+            }
+        }
         IOLockUnlock(st->lock);
+        if (!needExtAfter) {
+            dpCancelExtClockGen(curGen);
+        } else if (!isSleeping) {
+            // Publish curGen even when clocks are already ready so delayed older cancellations
+            // cannot re-gate clocks under this attachment; revalidate under st->lock after BOTH
+            // true and false returns so teardown completing while unlocked issues a strictly newer cancel.
+            const bool requested = dpRequestExtClockGen(curGen);
+            bool needCompensatingCancel = false;
+            uint64_t cancelGen = 0u;
+            IOLockLock(st->lock);
+            if (!st->systemSleeping) {
+                if (!dpNeedsExtClockLocked(st)) {
+                    st->wakePending = false;
+                    st->extClockDemanded = false;
+                    needCompensatingCancel = true;
+                    cancelGen = nextExtClockDemandGenLocked(st);
+                } else if (requested) {
+                    // R19-m2: clear wakePending ONLY if THIS call armed it and still owns wakePendingSeq.
+                    if (armedWakeSeq != 0u && st->wakePendingSeq == armedWakeSeq &&
+                        st->attachGen == reqAttachGen && st->extClockDemandGen == curGen) {
+                        st->wakePending = false;
+                    }
+                } else {
+                    armWakePendingLocked(st);
+                    st->extClockDemanded = true;
+                }
+            }
+            IOLockUnlock(st->lock);
+            if (needCompensatingCancel) {
+                dpCancelExtClockGen(cancelGen);
+            }
+        }
     } else {
         gEarlyAlt = ev;
         __atomic_store_n(&gEarlyAltValid, 1u, __ATOMIC_RELEASE);
@@ -2213,20 +3051,163 @@ int sheng_dp_control(int set, int value) {
     IOLockLock(st->lock);
     st->lastCtrl = value;
     bool needPanReenable = false;
+    bool needSyncExtReq = false;
+    uint64_t reqExtGen = 0u;
+    uint64_t reqAttachGen = 0u;
+    uint64_t armedWakeSeq = 0u;
+    const auto ensureActivationClockReadyLocked = [&](bool wasInactive) {
+        if (st->systemSleeping || !dpNeedsExtClockLocked(st)) return;
+        const bool clocksGated = &sheng_display_standby_ext_clock_ready &&
+                                 !sheng_display_standby_ext_clock_ready();
+        if (wasInactive || clocksGated) {
+            armWakePendingLocked(st);
+        } else if (!st->extClockDemanded) {
+            st->extClockDemanded = true;
+            reqExtGen = nextExtClockDemandGenLocked(st);
+            reqAttachGen = st->attachGen;
+            if (!st->wakePending) armedWakeSeq = armWakePendingLocked(st);
+            needSyncExtReq = true;
+        }
+    };
     if (value == 1) {
+        const bool wasInactive = dpRoutingExhaustedLocked(st) || dpExplicitOffLocked(st);
         st->reprobeReq = true;
         st->startRetries = 0;
+        st->routingExhausted = false;
+        st->explicitOff = false;
+        st->tpgReviveKind = ShengDpState::TpgReviveNone;
+        ensureActivationClockReadyLocked(wasInactive);
         needPanReenable = !st->snap.alt_valid || !sheng_dp_altmode_is_acked();
     }
     else if (value == 2) st->diagProbeReq = true;
-    else if (value == 3) st->teardownReq = true;
+    else if (value == 3) {
+        // R22-m3: fresh explicit off supersedes all previously queued activation controls so a
+        // subsequent attachment rollover cannot activate stale queued TPG/probe/mode requests.
+        ++st->tpgCtrlSeq;
+        ++st->explicitOffSeq;
+        st->tpgOnReq = false;
+        st->tpgOffReq = false;
+        st->tpgOffAccepted = false;
+        st->reprobeReq = false;
+        st->reprobeRetry = false;
+        st->reprobeInFlight = false;
+        st->reprobeRetryInFlight = false;
+        st->toggleLaneMapReq = false;
+        st->cycleModeReq = false;
+        st->cycleModeDeferred = false;
+        st->explicitModePending = false;
+        st->liveDisplayWithdrawn = false;
+        st->teardownReq = true;
+        st->teardownReqGen = st->attachGen;
+        st->teardownRetrying = false;
+        st->tpgReviveKind = ShengDpState::TpgReviveNone;
+        if (!dpHasActivePipeOrLinkLocked(st)) st->wakePending = false;
+    }
     else if (value == 4 || value == 5) {
+        const bool wasExhausted = dpRoutingExhaustedLocked(st);
+        const bool wasExplicitOff = dpExplicitOffLocked(st);
+        const bool wasInactive = wasExhausted || wasExplicitOff;
+        ++st->tpgCtrlSeq;
         st->tpgOnReq = value == 4;
         st->tpgOffReq = value == 5;
+        if (value == 4) {
+            if (wasInactive) {
+                // R18-m1: record which inactive state pending TPG-on alone revived so coalesced
+                // control(1,5) superseding it before execution restores it and retires clock demand.
+                st->tpgReviveKind = wasExhausted ? ShengDpState::TpgReviveExhausted
+                                                 : ShengDpState::TpgReviveExplicitOff;
+                st->tpgReviveGen = st->attachGen;
+                st->startRetries = 0;
+                st->routingExhausted = false;
+                st->explicitOff = false;
+            }
+            ensureActivationClockReadyLocked(wasInactive);
+        } else if (value == 5 && st->tpgReviveKind != ShengDpState::TpgReviveNone) {
+            const bool sameGen = st->tpgReviveGen == st->attachGen;
+            const bool otherActivation = st->dirty || st->modeRestartFailed || st->reprobeReq ||
+                                         st->reprobeRetry || st->reprobeInFlight ||
+                                         (st->reprobeRetryInFlight && st->reprobeInFlightGen == st->attachGen) ||
+                                         st->toggleLaneMapReq || st->cycleModeReq;
+            if (sameGen && !otherActivation && !st->snap.tpg_enabled && !dpHasActivePipeOrLinkLocked(st)) {
+                if (st->tpgReviveKind == ShengDpState::TpgReviveExhausted) {
+                    st->routingExhausted = true;
+                    st->routingExhaustedGen = st->attachGen;
+                    st->startRetries = ShengDpState::kMaxStartRetries;
+                } else if (st->tpgReviveKind == ShengDpState::TpgReviveExplicitOff) {
+                    st->explicitOff = true;
+                    st->explicitOffGen = st->attachGen;
+                }
+                st->tpgOffReq = false;
+                st->wakePending = false;
+                // R24-m2: if tentative discovery already initialized AUX/mux before deferral and
+                // control(1,5) restores the inactive state, schedule AUX-only cleanup ahead of wakePending.
+                if (dpHwPoweredLocked(st) || st->phyAuxReady || st->usbMuxTeardownPending) {
+                    st->pmTeardownPending = true;
+                    st->pmTeardownUsbOnly = (st->alt.mux_ctrl == SHENG_DP_MUX_USB3_DP ||
+                                             st->alt.mux_ctrl == SHENG_DP_MUX_USB3_ONLY);
+                    st->pmTeardownReverse = (st->alt.orientation == SHENG_DP_ORI_REVERSE);
+                    st->pmTeardownGen = st->attachGen;
+                }
+            }
+            st->tpgReviveKind = ShengDpState::TpgReviveNone;
+        } else if (value == 5 && st->liveDisplayWithdrawn &&
+                   st->liveDisplayWithdrawnGen == st->attachGen && !st->snap.tpg_enabled &&
+                   !dpExplicitOffLocked(st) && !dpPendingExplicitOffLocked(st) &&
+                   !dpRoutingExhaustedLocked(st) &&
+                   sheng_dp_altmode_is_dp_active(&st->alt, nullptr, nullptr) != 0) {
+            // R22-M1: canceling a pending TPG-on that already disconnected a live display
+            // (during disconnect callback or stalled link quiesce) schedules ordinary recovery
+            // unless genuine recovery for this HPD state (on HPD-low, only forced reprobe) is queued.
+            st->liveDisplayWithdrawn = false;
+            if (!dpHasRecoveryForWithdrawnLocked(st, st->alt.hpd_state != 0u)) {
+                st->dirty = true;
+                if (!st->alt.hpd_state) st->reprobeRetry = true;
+            }
+            ensureActivationClockReadyLocked(false);
+        }
     }
-    else if (value == 6) st->toggleLaneMapReq = true;
-    else if (value == 7) st->cycleModeReq = true;
+    else if (value == 6 || value == 7) {
+        const bool wasInactive = dpRoutingExhaustedLocked(st) || dpExplicitOffLocked(st);
+        if (value == 6) st->toggleLaneMapReq = true;
+        else st->cycleModeReq = true;
+        st->tpgReviveKind = ShengDpState::TpgReviveNone;
+        // R17-m3: when lane-map or mode-cycle intentionally revives a routing-exhausted
+        // or explicit-off attachment, restore its activation retry budget and arm shared-clock
+        // readiness (without replenishing ordinary failed-training exhaustion).
+        if (wasInactive) {
+            st->startRetries = 0;
+            st->routingExhausted = false;
+            st->explicitOff = false;
+        }
+        ensureActivationClockReadyLocked(wasInactive);
+    }
     IOLockUnlock(st->lock);
+    if (needSyncExtReq) {
+        const bool requested = dpRequestExtClockGen(reqExtGen);
+        bool needCompensatingCancel = false;
+        uint64_t cancelGen = 0u;
+        IOLockLock(st->lock);
+        if (!st->systemSleeping) {
+            if (!dpNeedsExtClockLocked(st)) {
+                st->wakePending = false;
+                st->extClockDemanded = false;
+                needCompensatingCancel = true;
+                cancelGen = nextExtClockDemandGenLocked(st);
+            } else if (requested) {
+                if (armedWakeSeq != 0u && st->wakePendingSeq == armedWakeSeq &&
+                    st->attachGen == reqAttachGen && st->extClockDemandGen == reqExtGen) {
+                    st->wakePending = false;
+                }
+            } else {
+                armWakePendingLocked(st);
+                st->extClockDemanded = true;
+            }
+        }
+        IOLockUnlock(st->lock);
+        if (needCompensatingCancel) {
+            dpCancelExtClockGen(cancelGen);
+        }
+    }
     if (needPanReenable && &sheng_battery_pan_reenable) sheng_battery_pan_reenable();
     return 0;
 }
@@ -2285,6 +3266,17 @@ bool sheng_dp_get_resume_mode(struct ShengDpTiming *out) {
     return same;
 }
 
+bool sheng_dp_get_selected_mode(struct ShengDpTiming *out) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !out) return false;
+    IOLockLock(st->lock);
+    const bool ok = st->explicitModePending && st->explicitModeGen == st->attachGen &&
+                    st->explicitMode.h_active != 0u && st->explicitMode.v_active != 0u;
+    if (ok) *out = st->explicitMode;
+    IOLockUnlock(st->lock);
+    return ok;
+}
+
 bool sheng_dp_set_mode(const struct ShengDpTiming *mode, bool enable_tpg) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !mode) return false;
@@ -2330,6 +3322,49 @@ bool sheng_dp_hotplug_owner(void *ctx) {
     return owned;
 }
 
+bool sheng_dp_request_ext_clock(void *ctx, uint64_t generation) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !ctx || generation == 0u) return false;
+    IOLockLock(st->lock);
+    const bool activeToken = st->hotplugCtx == ctx && st->hotplugGeneration == generation && st->hotplugCb != nullptr &&
+                             (st->plugPending || st->hotplugReported) &&
+                             (st->linkReady || st->modeRestartFailed) &&
+                             st->snap.trained != 0u && !st->systemSleeping &&
+                             dpNeedsExtClockLocked(st);
+    if (!activeToken) {
+        IOLockUnlock(st->lock);
+        return false;
+    }
+    const uint64_t reqGen = nextExtClockDemandGenLocked(st);
+    st->extClockDemanded = true;
+    IOLockUnlock(st->lock);
+
+    const bool ready = dpRequestExtClockGen(reqGen);
+
+    bool needCompensatingCancel = false;
+    bool sleepingNow = false;
+    uint64_t cancelGen = 0u;
+    IOLockLock(st->lock);
+    sleepingNow = st->systemSleeping;
+    if (!sleepingNow) {
+        if (!dpNeedsExtClockLocked(st)) {
+            st->wakePending = false;
+            st->extClockDemanded = false;
+            needCompensatingCancel = true;
+            cancelGen = nextExtClockDemandGenLocked(st);
+        } else if (!ready) {
+            armWakePendingLocked(st);
+            st->extClockDemanded = true;
+        }
+    }
+    IOLockUnlock(st->lock);
+    if (needCompensatingCancel) {
+        dpCancelExtClockGen(cancelGen);
+        return false;
+    }
+    return !sleepingNow && ready;
+}
+
 bool sheng_dp_commit_resume_mode(void *ctx, uint64_t generation) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (!st || !st->lock) return false;
@@ -2338,12 +3373,21 @@ bool sheng_dp_commit_resume_mode(void *ctx, uint64_t generation) {
     const bool current = hotplugCurrentLocked(st, ctx, generation) && st->hotplugReported &&
                          st->dpuActive && st->snap.active_mode_valid;
     if (current) {
+        st->explicitModePending = false;
+        syncModeIdxLocked(st, st->snap.active_mode);
+    }
+    if (current && !st->keepResetBlocked) {
         st->keepMode = st->snap.active_mode;
         memcpy(st->keepEdid, st->edidRaw, sizeof(st->keepEdid));
         st->keepSince = mach_absolute_time();
         st->keepResumed = st->resumeTaken;
         st->resumeTaken = false;
         st->keepValid = st->snap.edid_bytes >= sizeof(st->keepEdid);
+    } else if (current) {
+        // R14-m1: PAN link reset cleared attachment continuity; keep the running display live
+        // without repopulating the resume cache until fresh discovery completes.
+        st->resumeTaken = false;
+        st->keepValid = false;
     }
     IOLockUnlock(st->lock);
     return current;
@@ -2426,11 +3470,17 @@ bool sheng_dp_dpu_start_checked(const struct ShengDpTiming *mode, uint32_t iova,
             st->plugPending = false;
             st->hotplugReported = true;
         }
+        st->liveDisplayGen = st->attachGen;
+        st->forcedPlugActive = false;
+        st->explicitModePending = false;
+        st->liveDisplayWithdrawn = false;
+        syncModeIdxLocked(st, *mode);
         // Only consume recovery for this mode. Cable and control events
         // queued during the cut still belong to the worker.
         st->modeRestartFailed = false;
         st->quiescePending = false;
         st->linkReady = wasReady;
+        syncDpHwOwnedLocked(st);
     }
     IOLockUnlock(st->lock);
     return ok;
@@ -2469,6 +3519,7 @@ bool sheng_dp_dpu_stop(void) {
     const bool stopped = dpDpuStopLocked(st);
     if (!stopped) {
         st->quiescePending = true;
+        syncDpHwOwnedLocked(st);
         if (st->dpuRestarting) st->modeRestartFailed = true;
         // Service shutdown unregisters before retiring its mappings. Only
         // losing a replayable link here warrants a replacement activation.
@@ -2505,16 +3556,33 @@ bool sheng_dp_dpu_is_active(void) {
     return st && __atomic_load_n(&st->dpuActiveFlag, __ATOMIC_ACQUIRE) != 0u;
 }
 
+bool sheng_dp_sleep_quiesce_failed(void) {
+    return __atomic_load_n(&gDpSleepQuiesceFailed, __ATOMIC_ACQUIRE) != 0u;
+}
+
+bool sheng_dp_hw_owned(void) {
+    return __atomic_load_n(&gDpHwOwned, __ATOMIC_ACQUIRE) != 0u;
+}
+
 bool sheng_dp_is_active(void) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     return st && __atomic_load_n(&st->dpActiveFlag, __ATOMIC_ACQUIRE) != 0u;
+}
+
+bool dpRoutingCurrentLocked(const ShengDpState *st) {
+    int curFour = 0, curRev = 0;
+    const bool curDpActive = sheng_dp_altmode_is_dp_active(&st->alt, &curFour, &curRev) != 0;
+    return curDpActive && st->phyAuxReady && st->phyAuxRoutingValid &&
+           !st->usbMuxTeardownPending && !st->pmTeardownPending &&
+           st->phyAuxFourLane == (curFour != 0) &&
+           st->phyAuxReverse == (curRev != 0);
 }
 
 bool sheng_dp_set_sink_power(bool on) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (!st || !st->lock) return false;
     IOLockLock(st->lock);
-    const bool ok = !st->systemSleeping && st->phyAuxReady && st->snap.dpcd_ok &&
+    const bool ok = !st->systemSleeping && dpRoutingCurrentLocked(st) && st->snap.dpcd_ok != 0u &&
                     dpcdWriteByte(st, 0x00600u, on ? 0x01u : 0x02u);
     IOLockUnlock(st->lock);
     return ok;
@@ -2525,24 +3593,63 @@ void sheng_dp_sleep_quiesce(void) {
     if (!st || !st->lock) return;
     IOLockLock(st->lock);
     st->systemSleeping = true;
+    ++st->pmEpoch;
     st->linkReady = false;
     st->wakePending = false;
-    const bool reverse = st->snap.reverse != 0u;
-    const bool sendSinkD3 = st->alt.hpd_state != 0u;
-    const bool hadHw = st->dpuActive || st->phyAuxReady || st->auxClkOn || st->auxRcgUpdatePending || st->linkClkOn ||
-                       st->pixelClkOn || st->pixelClkOffPending || st->phyPowered || st->hotplugReported;
+    st->extClockDemanded = false;
+    st->cycleModeDeferred = false;
+    st->explicitModePending = false;
+    st->liveDisplayWithdrawn = false;
+    const uint64_t preAttachGen = st->attachGen;
+    const uint32_t preAltCount = st->snap.alt_count;
+    const bool preHpdHigh = st->alt.hpd_state != 0u;
+    // R14-m4: include pending mux restoration (usbMuxTeardownPending/auxTeardownPending/pmTeardownPending)
+    // so PM finishes an ordinary USB teardown whose AUX clock already stopped before sleep entered.
+    const bool hadHw = dpHwPoweredLocked(st) || st->phyAuxReady || st->hotplugReported ||
+                       st->usbMuxTeardownPending || st->auxTeardownPending || st->pmTeardownPending;
     IOLockUnlock(st->lock);
 
+    uint64_t cancelGen = 0u;
     if (hadHw) {
         // Detach ShengExternalDisplay synchronously (stops INTF_0, masks INTF_0 VSYNC/UNDERRUN IRQ,
         // releases SMMU slots) before tearing down DP mainlink/clocks/PHY and before ShengDisplayStandby
         // gates shared DISP_CC clocks into deep sleep.
         notifyHotplugUnlocked(st, false);
         IOLockLock(st->lock);
-        // The retimer's safe mode would cut the USB 3 lanes too, and every USB 3 disk on the dock with them.
-        const bool stopped = teardownDpLocked(st, st->alt.mux_ctrl == SHENG_DP_MUX_USB3_DP || st->alt.mux_ctrl == SHENG_DP_MUX_USB3_ONLY, reverse, sendSinkD3);
+        // R14-m3 / R15-m2: derive USB/SAFE routing, orientation, and D3 eligibility from ONE
+        // consistent post-callback snapshot under st->lock; suppress D3 unless attachment is
+        // unchanged, routing is valid for this attachment, and current-attachment DPCD is valid.
+        const bool pmUsbOnly = st->alt.mux_ctrl == SHENG_DP_MUX_USB3_DP || st->alt.mux_ctrl == SHENG_DP_MUX_USB3_ONLY;
+        const bool pmReverse = st->alt.orientation == SHENG_DP_ORI_REVERSE;
+        const bool attachUnchanged = (st->attachGen == preAttachGen && st->snap.alt_count == preAltCount);
+        const bool sendSinkD3 = attachUnchanged && preHpdHigh && st->alt.hpd_state != 0u &&
+                                dpRoutingCurrentLocked(st) && st->snap.dpcd_ok != 0u;
+        const bool stopped = teardownDpLocked(st, pmUsbOnly, pmReverse, sendSinkD3);
+        const bool stillPowered = !stopped || dpHwPoweredLocked(st);
+        if (!stopped) {
+            st->pmTeardownPending = true;
+            st->pmTeardownUsbOnly = pmUsbOnly;
+            st->pmTeardownReverse = pmReverse;
+            st->pmTeardownGen = st->attachGen;
+        }
+        syncDpHwOwnedLocked(st);
+        __atomic_store_n(&gDpSleepQuiesceFailed, stillPowered ? 1u : 0u, __ATOMIC_RELEASE);
+        // m3: publish a strictly newer cancel gen after clean PM teardown so any delayed pre-sleep
+        // ext-clock request captured before sleep_quiesce() is rejected by ShengDisplayStandby on wake.
+        if (!stillPowered) cancelGen = nextExtClockDemandGenLocked(st);
         IOLockUnlock(st->lock);
-        if (stopped) IOLog("sheng dp: sleep quiesced\n");
+        if (stopped && !stillPowered) IOLog("sheng dp: sleep quiesced\n");
+        else IOLog("sheng dp: sleep quiesce incomplete (stopped=%u)\n", stopped ? 1u : 0u);
+    } else {
+        IOLockLock(st->lock);
+        const bool stillPowered = dpHwPoweredLocked(st);
+        syncDpHwOwnedLocked(st);
+        __atomic_store_n(&gDpSleepQuiesceFailed, stillPowered ? 1u : 0u, __ATOMIC_RELEASE);
+        if (!stillPowered) cancelGen = nextExtClockDemandGenLocked(st);
+        IOLockUnlock(st->lock);
+    }
+    if (cancelGen != 0u) {
+        dpCancelExtClockGen(cancelGen);
     }
 }
 
@@ -2553,9 +3660,19 @@ void sheng_dp_sleep_wake(void) {
     const bool wasSleeping = st->systemSleeping;
     st->systemSleeping = false;
     if (wasSleeping) {
-        st->wakePending = true;
+        ++st->pmEpoch;
         st->startRetries = 0;
-        if (st->snap.alt_valid) st->dirty = true;
+        st->routingExhausted = false;
+        st->explicitOff = false;
+        st->tpgReviveKind = ShengDpState::TpgReviveNone;
+        if (dpNeedsExtClockLocked(st)) {
+            armWakePendingLocked(st);
+            if (sheng_dp_altmode_is_dp_active(&st->alt, nullptr, nullptr) != 0 && st->alt.hpd_state != 0u) {
+                st->dirty = true;
+            }
+        } else {
+            st->wakePending = false;
+        }
     }
     IOLockUnlock(st->lock);
 }

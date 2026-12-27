@@ -35,6 +35,8 @@ unsigned sheng_dp_get_modes(struct ShengDpTiming *out, unsigned max_modes);
 bool sheng_dp_get_active_mode(struct ShengDpTiming *out);
 // The mode this same display showed before its link was lost, on a cable that stayed attached.
 bool sheng_dp_get_resume_mode(struct ShengDpTiming *out);
+// One-shot explicit mode selection (control(1,7) mode cycle) awaiting frontend plug activation.
+bool sheng_dp_get_selected_mode(struct ShengDpTiming *out);
 // Commit the running timing only after its display properties have been published.
 bool sheng_dp_commit_resume_mode(void *ctx, uint64_t generation);
 bool sheng_dp_set_mode(const struct ShengDpTiming *mode, bool enable_tpg);
@@ -43,6 +45,7 @@ void sheng_dp_get_identity(char mfg_out[4], uint16_t *prod_out, uint8_t *w_cm_ou
 // Unregister outside the display gate. Return only after captured deliveries finish.
 bool sheng_dp_hotplug_current(void *ctx, uint64_t generation);
 bool sheng_dp_hotplug_owner(void *ctx);
+bool sheng_dp_request_ext_clock(void *ctx, uint64_t generation);
 void sheng_dp_set_hotplug_cb(ShengDpHotplugCb cb, void *ctx);
 uint32_t sheng_dp_max_pclk_khz(void);
 
@@ -63,6 +66,8 @@ bool sheng_dp_dpu_stop(void);
 uint32_t sheng_dp_dpu_frame_count(void);
 bool sheng_dp_dpu_flush_pending(void);
 bool sheng_dp_dpu_is_active(void);
+bool sheng_dp_sleep_quiesce_failed(void);
+bool sheng_dp_hw_owned(void);
 bool sheng_dp_is_active(void);
 bool sheng_dp_set_sink_power(bool on);
 void sheng_dp_sleep_quiesce(void);

@@ -398,6 +398,7 @@ struct ShengDpEdidInfo {
     uint8_t  audio_max_ch;
     uint8_t  audio_lpcm_48k;
     uint8_t  mode_count;
+    uint8_t  synthetic_fallback;
     struct ShengDpTiming modes[SHENG_DP_MAX_MODES];
 };
 
@@ -1333,6 +1334,7 @@ static inline int sheng_dp_edid_parse(const uint8_t *edid, uint32_t len, struct 
         fhd.v_active = 1080u; fhd.v_blank = 45u;  fhd.v_front_porch = 4u;  fhd.v_sync_width = 5u;
         fhd.refresh_hz = 60u; fhd.preferred = 1u;
         sheng_dp_edid_add_mode(out, &fhd);
+        out->synthetic_fallback = 1u;
     }
     return 1;
 }

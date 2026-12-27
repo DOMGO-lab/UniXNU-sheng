@@ -69,4 +69,73 @@ static inline bool lid_backlight_wake_ready(bool counted, uint32_t frames_at_wak
     return (uint32_t)(frames_now - frames_at_wake) >= LID_BACKLIGHT_WAKE_FRAMES || ms_since_wake >= LID_BACKLIGHT_WAKE_TIMEOUT_MS;
 }
 
+// Display-on swap intents arm the wake timer whenever dark/waiting while neither PM-asleep nor sleeping.
+static inline bool lid_backlight_should_arm_on_display(bool display_off_or_waiting, bool lid_closed,
+                                                       bool system_asleep, bool system_sleeping)
+{
+    return display_off_or_waiting && !lid_closed && !system_asleep && !system_sleeping;
+}
+
+// M16: when the pre-wake-capable cycle API (native_legacy_display_has_confirmed_cycle_frame) is linked,
+// use it unconditionally — including live_wake_gen == 0u (pre-first-system-wake). Only fall back to
+// unscoped swapstat[10] deltas when neither cycle-aware symbol is linked (or only the wake-only API
+// is linked and live_wake_gen == 0u).
+static inline bool lid_backlight_select_cycle_mode(bool has_prewake_cycle_api, bool has_wake_only_api,
+                                                   uint32_t live_wake_gen)
+{
+    return has_prewake_cycle_api || (has_wake_only_api && live_wake_gen != 0u);
+}
+
+// Revalidate snapshot immediately before clearing gWaitingForFrame/gDisplayOff and lighting the panel,
+// so a newer sleep, display-off, lid-close, or re-armed wake timer cancels any stale wakeFired().
+static inline bool lid_backlight_can_commit_wake(
+    uint64_t snap_arm_seq,
+    uint64_t live_arm_seq,
+    uint32_t armed_wake_gen,
+    uint32_t live_wake_gen,
+    bool lid_closed,
+    bool display_on,
+    bool system_asleep,
+    bool system_sleeping,
+    bool mmio_ready)
+{
+    return snap_arm_seq == live_arm_seq &&
+           armed_wake_gen == live_wake_gen &&
+           !lid_closed && display_on &&
+           !system_asleep && !system_sleeping &&
+           mmio_ready;
+}
+
+enum lid_backlight_wake_action {
+    LidBacklightWakeWait = 0,
+    LidBacklightWakeLight = 1,
+    LidBacklightWakeCancel = 2,
+};
+
+// Generation-bound wake evaluation: requires matching wake generation, open lid, display on,
+// !system_sleeping, and MMIO readiness before either a confirmed post-wake frame/latch or the
+// bounded idle fallback may clear gSystemAsleep and illuminate the panel.
+static inline enum lid_backlight_wake_action lid_backlight_wake_step(
+    bool wake_gen_matches,
+    bool lid_closed,
+    bool display_on,
+    bool system_sleeping,
+    bool mmio_ready,
+    bool has_confirmed_wake_frame,
+    bool latch_counted,
+    uint32_t latches_at_wake,
+    uint32_t latches_now,
+    uint64_t ms_since_wake)
+{
+    if (!wake_gen_matches) return LidBacklightWakeCancel;
+    if (lid_closed || !display_on || system_sleeping || !mmio_ready) return LidBacklightWakeWait;
+    if (has_confirmed_wake_frame) return LidBacklightWakeLight;
+    if (latch_counted) {
+        if ((uint32_t)(latches_now - latches_at_wake) >= 1u) return LidBacklightWakeLight;
+        if (ms_since_wake >= LID_BACKLIGHT_WAKE_TIMEOUT_MS) return LidBacklightWakeLight;
+        return LidBacklightWakeWait;
+    }
+    return ms_since_wake >= LID_BACKLIGHT_WAKE_BLIND_MS ? LidBacklightWakeLight : LidBacklightWakeWait;
+}
+
 #endif

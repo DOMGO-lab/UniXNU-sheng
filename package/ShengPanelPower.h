@@ -158,6 +158,12 @@ static inline int sheng_nt36532e_dsc_regs(uint8_t reg91[17], uint8_t reg92[3])
     return sheng_dsc_nt36532e_regs(&in, reg91, reg92);
 }
 
+// Abortable power-off / cold power-up entry points (optional abort callback returns non-zero to halt
+// GPIO rail/reset delays and packet sends immediately without claiming Ready or Off).
+int sheng_panel_power_off_abortable(int (*aborted)(void *ctx), void *ctx);
+int sheng_panel_power_on_abortable(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes),
+                                   int (*aborted)(void *ctx), void *ctx);
+
 #ifdef __cplusplus
 }
 #endif

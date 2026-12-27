@@ -1169,6 +1169,117 @@ int main() {
         mock.clearOnCtlFlushRead = mock.ctlFlushReads + 1u;
         ops->stop(ops->context);
     }
-    std::printf("PASS: ShengDpu9Backend v2 host test (2-LM src_split, 4-layer, DP-safe 0x0f0f slots, LM0+1 blend, VIG0 QoS, SmartDMA REC1, CTL_LAYER_EXT4, DMA4/5 release, split QSEED4+CSC10, UBWC data+meta, 3-stage busy, mainline lifetime/deadline/clear-order guards, cursor seam, layer counters, keyless stop, routing-only flush, latch acknowledgments, lock allocation, mapped extents, pending DMA4/5, retired anchors)\n");
+
+    // B3 + M6 + P4: explicit capability hook + owner/descriptor/gen-bound UBWC companion lifecycle
+    // + sheng_dpu9_invalidate_layout() forces a full re-program on the next present.
+    {
+        const uint64_t ownerA = 101u, ownerB = 202u;
+        const uint64_t anchor = 0xa8000000ull;
+        int compA = 1, compB = 2, compC = 3;
+        uint32_t outBytes = 0, outOff = 0, outPitch = 0, outFlag = 0;
+        void *outComp = nullptr;
+        const uint32_t m0 = 0x10000u, m1 = 3072u, m2 = 256u, total = m0 + m1 * 2048u;
+        const uint64_t compPaA = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&compA));
+        const uint64_t compPaB = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&compB));
+        const uint64_t compPaC = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&compC));
+        assert(native_adreno_ubwc_companion_state_ready());
+        // Zero owner or zero generation rejected.
+        assert(!native_adreno_note_ubwc_companion_pending_owned(0u, anchor, &compA, total, m0, m1, m2, 1u));
+        assert(!native_adreno_note_ubwc_companion_pending_owned(ownerA, anchor, &compA, total, m0, m1, m2, 0u));
+        // Store pending (ownerA, anchor, compA, gen=1): invisible to query, retain, ready-hook, and active companionMatches.
+        assert(native_adreno_note_ubwc_companion_pending_owned(ownerA, anchor, &compA, total, m0, m1, m2, 1u));
+        assert(!native_adreno_ubwc_companion_ready(anchor, compPaA, total, m0, m1, m2));
+        assert(!native_dpu_query_ubwc_surface(anchor, &outBytes, &outOff, &outPitch, &outFlag));
+        assert(!native_dpu_retain_ubwc_companion(anchor, &outComp, &outBytes, &outOff, &outPitch, &outFlag) && !outComp);
+        assert(!native_dpu_ubwc_companion_matches(anchor, &compA, true));
+        assert(native_dpu_ubwc_companion_matches(anchor, nullptr, false));
+        // Cross-owner replace / commit / invalidate rejected; same (ownerA, gen=1) with different compDesc rejected.
+        assert(!native_adreno_note_ubwc_companion_pending_owned(ownerB, anchor, &compB, total, m0, m1, m2, 1u));
+        assert(!native_adreno_note_ubwc_companion_pending_owned(ownerA, anchor, &compC, total, m0, m1, m2, 1u));
+        assert(!native_adreno_commit_ubwc_companion_owned(ownerB, anchor, &compA, 1u));
+        assert(!native_adreno_commit_ubwc_companion_owned(ownerA, anchor, &compB, 1u));
+        assert(!native_adreno_commit_ubwc_companion_owned(ownerA, anchor, &compA, 99u));
+        assert(!native_adreno_invalidate_ubwc_companion_owned(ownerB, anchor, &compA, 1u));
+        assert(!native_adreno_invalidate_ubwc_companion_owned(ownerA, anchor, &compB, 1u));
+        assert(!native_adreno_invalidate_ubwc_companion_owned(ownerA, anchor, &compA, 99u));
+        // Matching 4-tuple commit -> now visible to query, retain, ready-hook, and companionMatches.
+        assert(native_adreno_commit_ubwc_companion_owned(ownerA, anchor, &compA, 1u));
+        assert(native_adreno_ubwc_companion_ready(anchor, compPaA, total, m0, m1, m2));
+        assert(!native_adreno_ubwc_companion_ready(anchor, compPaB, total, m0, m1, m2));
+        assert(!native_adreno_ubwc_companion_ready(anchor + 4096u, compPaA, total, m0, m1, m2));
+        assert(!native_adreno_ubwc_companion_ready(0u, compPaA, total, m0, m1, m2));
+        assert(!native_adreno_ubwc_companion_ready(anchor, 0u, total, m0, m1, m2));
+        assert(!native_adreno_ubwc_companion_ready(anchor, compPaA, total + 4096u, m0, m1, m2));
+        assert(!native_adreno_ubwc_companion_ready(anchor, compPaA, total, m0 + 4096u, m1, m2));
+        assert(!native_adreno_ubwc_companion_ready(anchor, compPaA, total, m0, m1 + 256u, m2));
+        assert(!native_adreno_ubwc_companion_ready(anchor, compPaA, total, m0, m1, m2 + 64u));
+        // Cross-anchor companion PA collision rejected cleanly.
+        assert(!native_adreno_note_ubwc_companion_pending_owned(ownerA, anchor + 0x100000ull, &compA, total, m0, m1, m2, 5u));
+        assert(native_dpu_query_ubwc_surface(anchor, &outBytes, &outOff, &outPitch, &outFlag) && outBytes == total);
+        assert(native_dpu_retain_ubwc_companion(anchor, &outComp, &outBytes, &outOff, &outPitch, &outFlag) && outComp == &compA);
+        assert(native_dpu_ubwc_companion_matches(anchor, &compA, true));
+        // Replace by same owner with (compB, gen=2): invisible again; stale (compA, gen=1) cannot commit/invalidate gen=2.
+        assert(native_adreno_note_ubwc_companion_pending_owned(ownerA, anchor, &compB, total, m0, m1, m2, 2u));
+        assert(!native_adreno_ubwc_companion_ready(anchor, compPaA, total, m0, m1, m2));
+        assert(!native_adreno_ubwc_companion_ready(anchor, compPaB, total, m0, m1, m2));
+        assert(!native_dpu_query_ubwc_surface(anchor, &outBytes, &outOff, &outPitch, &outFlag));
+        assert(!native_adreno_invalidate_ubwc_companion_owned(ownerA, anchor, &compA, 1u));
+        assert(!native_adreno_commit_ubwc_companion_owned(ownerA, anchor, &compA, 1u));
+        assert(native_adreno_commit_ubwc_companion_owned(ownerA, anchor, &compB, 2u));
+        assert(native_adreno_ubwc_companion_ready(anchor, compPaB, total, m0, m1, m2));
+        assert(native_dpu_retain_ubwc_companion(anchor, &outComp, &outBytes, &outOff, &outPitch, &outFlag) && outComp == &compB);
+        // N-M2: stale pending registration (gen=1 < current gen=2) must NOT overwrite or hide gen=2.
+        assert(!native_adreno_note_ubwc_companion_pending_owned(ownerA, anchor, &compA, total, m0, m1, m2, 1u));
+        assert(native_dpu_retain_ubwc_companion(anchor, &outComp, &outBytes, &outOff, &outPitch, &outFlag) &&
+               outComp == &compB && outBytes == total && outOff == m0 && outPitch == m1 && outFlag == m2);
+        // N-M2: identical tuple with conflicting layout metadata must be rejected; exact parity stays idempotent.
+        assert(!native_adreno_note_ubwc_companion_pending_owned(ownerA, anchor, &compB, total + 4096u, m0, m1, m2, 2u));
+        assert(!native_adreno_note_ubwc_companion_pending_owned(ownerA, anchor, &compB, total, m0 + 4096u, m1, m2, 2u));
+        assert(!native_adreno_note_ubwc_companion_pending_owned(ownerA, anchor, &compB, total, m0, m1 + 256u, m2, 2u));
+        assert(!native_adreno_note_ubwc_companion_pending_owned(ownerA, anchor, &compB, total, m0, m1, m2 + 64u, 2u));
+        assert(native_adreno_note_ubwc_companion_pending_owned(ownerA, anchor, &compB, total, m0, m1, m2, 2u));
+        assert(native_dpu_retain_ubwc_companion(anchor, &outComp, &outBytes, &outOff, &outPitch, &outFlag) &&
+               outComp == &compB && outBytes == total && outOff == m0 && outPitch == m1 && outFlag == m2);
+        // Matching 4-tuple invalidate removes gen=2 cleanly.
+        assert(native_adreno_invalidate_ubwc_companion_owned(ownerA, anchor, &compB, 2u));
+        assert(!native_adreno_ubwc_companion_ready(anchor, compPaB, total, m0, m1, m2));
+        assert(!native_dpu_query_ubwc_surface(anchor, &outBytes, &outOff, &outPitch, &outFlag));
+        // M8: legacy clear_ubwc_by_anchor() and legacy note_ubwc_companion() MUST NOT remove/overwrite ownerId != 0 entries.
+        assert(native_adreno_note_ubwc_companion_pending_owned(ownerA, anchor, &compA, total, m0, m1, m2, 3u));
+        assert(!native_adreno_note_ubwc_companion(anchor, &compC, total, m0, m1, m2));
+        native_adreno_clear_ubwc_by_anchor(anchor);
+        assert(native_adreno_commit_ubwc_companion_owned(ownerA, anchor, &compA, 3u));
+        assert(native_dpu_query_ubwc_surface(anchor, &outBytes, &outOff, &outPitch, &outFlag));
+        native_adreno_clear_ubwc_by_anchor(anchor);
+        assert(native_dpu_query_ubwc_surface(anchor, &outBytes, &outOff, &outPitch, &outFlag));
+        // Clear-by-companion still works for pending/owned entries regardless of ready flag.
+        native_adreno_clear_ubwc_by_companion(&compA);
+        assert(!native_adreno_commit_ubwc_companion_owned(ownerA, anchor, &compA, 3u));
+        // Legacy clear_ubwc_by_anchor() still removes unowned (ownerId == 0) companion entries.
+        assert(native_adreno_note_ubwc_companion(anchor, &compC, total, m0, m1, m2));
+        assert(native_adreno_ubwc_companion_ready(anchor, compPaC, total, m0, m1, m2));
+        assert(native_dpu_query_ubwc_surface(anchor, &outBytes, &outOff, &outPitch, &outFlag));
+        native_adreno_clear_ubwc_by_anchor(anchor);
+        assert(!native_adreno_ubwc_companion_ready(anchor, compPaC, total, m0, m1, m2));
+        assert(!native_dpu_query_ubwc_surface(anchor, &outBytes, &outOff, &outPitch, &outFlag));
+
+        // sheng_dpu9_invalidate_layout() resets hasLayout so next fast-flip does a full program.
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        assert(ops->present(ops->context, &linear, 1u, false, nullptr));
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, nullptr));
+        assert(gDpu9.hasLayout);
+        const auto fullBefore = gDpu9.fullPrograms;
+        sheng_dpu9_invalidate_layout();
+        assert(!gDpu9.hasLayout);
+        assert(ops->present(ops->context, &linear, 1u, true, nullptr));
+        assert(gDpu9.fullPrograms == fullBefore + 1u);
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, nullptr));
+        mock.clearOnCtlFlushRead = mock.ctlFlushReads + 1u;
+        ops->stop(ops->context);
+    }
+
+    std::printf("PASS: ShengDpu9Backend v2 host test (2-LM src_split, 4-layer, DP-safe 0x0f0f slots, LM0+1 blend, VIG0 QoS, SmartDMA REC1, CTL_LAYER_EXT4, DMA4/5 release, split QSEED4+CSC10, UBWC data+meta, 3-stage busy, mainline lifetime/deadline/clear-order guards, cursor seam, layer counters, keyless stop, routing-only flush, latch acknowledgments, lock allocation, mapped extents, pending DMA4/5, retired anchors, UBWC pending/commit/invalidate, wake layout invalidation)\n");
     return 0;
 }

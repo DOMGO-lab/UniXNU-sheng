@@ -149,7 +149,7 @@ for marker in (
     'native_legacy_ioav_color(2, 8, 0, 0, 0, 1,',
     'extBackgroundOnlyState',
     'native_legacy_surface_bounds_bpp',
-    'sheng_display_standby_wait_awake',
+    'sheng_display_standby_ext_clock_ready',
     'sheng_system_sleeping',
     'dispClockReady',
     'native_dpu_ubwc_ready',

@@ -564,6 +564,7 @@ struct sheng_disp_standby_audit {
     // Stage 1C/1D runtime counters
     uint32_t fsm_state;
     uint32_t clocks_gated;
+    uint32_t clocks_gate_partial;
     uint32_t sleeps;
     uint32_t wakes;
     uint32_t dcs_tx_ok;
@@ -642,8 +643,8 @@ static inline unsigned sheng_disp_standby_format_row(
             d->lane_status, d->lane_ctrl, d->clk_ctrl, d->clk_status, d->intr_ctrl);
     } else if (row_index == 4u) {
         n = snprintf(out, cap,
-            "[disp pm] fsm=%u gated=%u slp=%u wk=%u dcs=%u/%u intf_f=%u/%u clk=%u/%u/%u to=%u err=%d dcs_us=%u wk_ms=%u dma=0x%x cbcr=0x%x",
-            a->fsm_state, a->clocks_gated, a->sleeps, a->wakes, a->dcs_tx_ok, a->dcs_tx_fail,
+            "[disp pm] fsm=%u gated=%u part=%u slp=%u wk=%u dcs=%u/%u intf_f=%u/%u clk=%u/%u/%u to=%u err=%d dcs_us=%u wk_ms=%u dma=0x%x cbcr=0x%x",
+            a->fsm_state, a->clocks_gated, a->clocks_gate_partial, a->sleeps, a->wakes, a->dcs_tx_ok, a->dcs_tx_fail,
             a->intf_stop_fail, a->intf_start_fail, a->clk_gates, a->clk_ungates, a->clk_fail,
             a->consec_timeouts, a->last_err, a->last_dcs_us, a->last_wake_ms,
             a->dma_pa, a->saved_cbcr_mask);
@@ -755,7 +756,19 @@ bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
 // The DP pipe holds this reservation from its first MDP read through confirmed detach.
 bool sheng_display_standby_acquire_ext_clock(void);
 void sheng_display_standby_release_ext_clock(void);
+bool sheng_display_standby_ext_clock_ready(void) __attribute__((weak_import));
+bool sheng_display_standby_request_ext_clock(void) __attribute__((weak_import));
+bool sheng_display_standby_request_ext_clock_gen(uint64_t attach_gen) __attribute__((weak_import));
+void sheng_display_standby_cancel_ext_clock(void) __attribute__((weak_import));
+void sheng_display_standby_cancel_ext_clock_gen(uint64_t attach_gen) __attribute__((weak_import));
 void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));
+void sheng_display_standby_sleep_quiesce_gen(uint32_t sleep_gen) __attribute__((weak_import));
+uint32_t sheng_display_standby_sleep_replace_gen(void) __attribute__((weak_import));
+bool sheng_display_standby_is_quiesced(void) __attribute__((weak_import));
+bool sheng_display_standby_hw_busy(void) __attribute__((weak_import));
+bool sheng_display_standby_unsafe(void) __attribute__((weak_import));
+bool sheng_display_standby_active_requires_quiesce(void) __attribute__((weak_import));
+uint32_t sheng_display_standby_wake_gen(void) __attribute__((weak_import));
 void sheng_display_standby_wake_async(void) __attribute__((weak_import));
 void sheng_touch_post_display_wake(void) __attribute__((weak_import));
 int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) __attribute__((weak_import));

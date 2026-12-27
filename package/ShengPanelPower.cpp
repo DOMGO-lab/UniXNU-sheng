@@ -40,22 +40,37 @@ void drive(unsigned which, unsigned level) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-void delayUs(uint32_t us) {
-    if (us >= 1000) IOSleep(us / 1000);
-    if (us % 1000) IODelay(us % 1000);
+int delayUsAbortable(uint32_t us, int (*aborted)(void *ctx), void *ctx) {
+    uint32_t remainingMs = us / 1000u;
+    const uint32_t remUs = us % 1000u;
+    while (remainingMs > 0u) {
+        if (aborted && aborted(ctx)) return -2;
+        const uint32_t chunk = remainingMs < 5u ? remainingMs : 5u;
+        IOSleep(chunk);
+        remainingMs -= chunk;
+    }
+    if (remUs) {
+        if (aborted && aborted(ctx)) return -2;
+        IODelay(remUs);
+    }
+    return (aborted && aborted(ctx)) ? -2 : 0;
 }
 
-void runPlan(int on) {
+int runPlanAbortable(int on, int (*aborted)(void *ctx), void *ctx) {
     ShengPanelStep steps[16];
     const unsigned n = sheng_panel_power_plan(on, steps, 16);
     for (unsigned i = 0; i < n; ++i) {
+        if (aborted && aborted(ctx)) return -2;
         switch (steps[i].what) {
         case ShengPanelAvdd: drive(0, steps[i].level); break;
         case ShengPanelAvee: drive(1, steps[i].level); break;
         case ShengPanelReset: drive(2, steps[i].level); break;
-        default: delayUs(steps[i].us); break;
+        default:
+            if (delayUsAbortable(steps[i].us, aborted, ctx) != 0) return -2;
+            break;
         }
     }
+    return 0;
 }
 
 int setUp() {
@@ -103,46 +118,60 @@ extern "C" int sheng_panel_power_is_off(void) {return gPanel && !sheng_panel_sta
 extern "C" int sheng_panel_power_needs_init(void) {return gPanel && sheng_panel_state_needs_init(gPanel->state);}
 
 // After SLEEP_IN, 120 ms and the timing engines stopped: reset asserted, AVEE off, AVDD off.
-extern "C" int sheng_panel_power_off(void) {
+extern "C" int sheng_panel_power_off_abortable(int (*aborted)(void *ctx), void *ctx) {
     if (!gPanel || !gPanel->ready || !sheng_panel_state_rails_on(gPanel->state)) return -1;
-    runPlan(0);
+    if (aborted && aborted(ctx)) return -2;
+    if (runPlanAbortable(0, aborted, ctx) != 0) {
+        gPanel->state = ShengPanelStateUninited;
+        return -2;
+    }
     gPanel->state = sheng_panel_state_after_off(gPanel->state);
     gPanel->stats[0] = gPanel->stats[0] + 1;
     return 0;
 }
 
+extern "C" int sheng_panel_power_off(void) {
+    return sheng_panel_power_off_abortable(nullptr, nullptr);
+}
+
 // The wake, before the sleep-out: the rails and the reset pulses, then every init packet through send (ShengDisplayStandby's command
 // DMA in LP mode; it returns 0 when both links sent it). Returns 0 only when the full init sequence succeeded; on failure the rails
 // stay on in ShengPanelStateUninited so callers never treat an uninitialized panel as ready.
-extern "C" int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes), void *ctx) {
+extern "C" int sheng_panel_power_on_abortable(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes),
+                                              int (*aborted)(void *ctx), void *ctx) {
     if (!gPanel || !send) return -1;
     if (!sheng_panel_state_needs_init(gPanel->state)) return 0;
+    if (aborted && aborted(ctx)) return -2;
     const uint64_t t0 = mach_absolute_time();
-    runPlan(1);
     gPanel->state = ShengPanelStateUninited;
+    if (runPlanAbortable(1, aborted, ctx) != 0) return -2;
     gPanel->stats[1] = gPanel->stats[1] + 1;
     uint8_t packet[4 + 128];
     int failed = 0;
     unsigned index = 0;
     for (unsigned i = 0; i < SHENG_NT36532E_PRE_PPS && !failed; ++i) {
+        if (aborted && aborted(ctx)) return -2;
         const ShengPanelCmd &c = sheng_nt36532e_pre_pps[i];
         const size_t bytes = sheng_dsi_pack_packet(0, sheng_dsi_data_type(c.len), c.bytes, c.len, 1, packet, sizeof packet);
         ++index;
         if (!bytes || send(ctx, packet, static_cast<uint32_t>(bytes))) failed = static_cast<int>(index);
     }
     if (!failed) {
+        if (aborted && aborted(ctx)) return -2;
         uint8_t reg91[17], reg92[3];
         const int rc = sheng_nt36532e_dsc_regs(reg91, reg92);
         const size_t b91 = rc ? 0 : sheng_dsi_pack_packet(0, SHENG_MIPI_DSI_DCS_LONG_WRITE, reg91, sizeof reg91, 1, packet, sizeof packet);
         ++index;
         if (!b91 || send(ctx, packet, static_cast<uint32_t>(b91))) failed = static_cast<int>(index);
         if (!failed) {
+            if (aborted && aborted(ctx)) return -2;
             const size_t b92 = sheng_dsi_pack_packet(0, SHENG_MIPI_DSI_DCS_LONG_WRITE, reg92, sizeof reg92, 1, packet, sizeof packet);
             ++index;
             if (!b92 || send(ctx, packet, static_cast<uint32_t>(b92))) failed = static_cast<int>(index);
         }
     }
     if (!failed) {
+        if (aborted && aborted(ctx)) return -2;
         uint8_t pps[128];
         const int rc = sheng_nt36532e_pps(pps);
         gPanel->stats[7] = static_cast<uint32_t>(rc);
@@ -151,6 +180,7 @@ extern "C" int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet
         if (!bytes || send(ctx, packet, static_cast<uint32_t>(bytes))) failed = static_cast<int>(index);
     }
     for (unsigned i = 0; i < SHENG_NT36532E_POST_PPS && !failed; ++i) {
+        if (aborted && aborted(ctx)) return -2;
         const ShengPanelCmd &c = sheng_nt36532e_post_pps[i];
         const size_t bytes = sheng_dsi_pack_packet(0, sheng_dsi_data_type(c.len), c.bytes, c.len, 1, packet, sizeof packet);
         ++index;
@@ -167,6 +197,10 @@ extern "C" int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
     gPanel->stats[6] = static_cast<uint32_t>(ns / 1000000ull);
     return -failed;
+}
+
+extern "C" int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes), void *ctx) {
+    return sheng_panel_power_on_abortable(send, nullptr, ctx);
 }
 
 extern "C" int sheng_panel_power_stats(uint32_t out[8]) {

@@ -147,6 +147,80 @@ static void lid_status_cleared_open_or_closed(void)
     CHECK(sheng_sleep_clear_lid_status(0));
 }
 
+static void sleep_gen_and_lid_intent(void)
+{
+    CHECK(sheng_sleep_gen_next(0u) == 1u);
+    CHECK(sheng_sleep_gen_next(1u) == 2u);
+    CHECK(sheng_sleep_gen_next(0xffffffffu) == 1u);
+
+    // Lid-open during WillSleep records pending wake intent for the active generation when WakeOnClamshell is enabled.
+    CHECK(sheng_sleep_lid_intent_next(7u, 0u, 0, 1) == 7u);
+    // WakeOnClamshell disabled ignores lid-open.
+    CHECK(sheng_sleep_lid_intent_next(7u, 0u, 0, 0) == 0u);
+    // Awake (active_sleep_gen == 0) ignores lid-open.
+    CHECK(sheng_sleep_lid_intent_next(0u, 0u, 0, 1) == 0u);
+    // Lid re-close clears pending intent immediately.
+    CHECK(sheng_sleep_lid_intent_next(7u, 7u, 1, 1) == 0u);
+
+    // Reconciliation matches only live generation with lid open; stale generations and closed lid are discarded.
+    CHECK(sheng_sleep_reconcile_wake_intent(7u, 7u, 0) == 1);
+    CHECK(sheng_sleep_reconcile_wake_intent(8u, 7u, 0) == 0);
+    CHECK(sheng_sleep_reconcile_wake_intent(7u, 7u, 1) == 0);
+    CHECK(sheng_sleep_reconcile_wake_intent(0u, 7u, 0) == 0);
+
+    // M4: pending open wake bridges into prepare() when lid opened during WillSleep/quiesce.
+    CHECK(sheng_sleep_pending_open_wake(7u, 7u, 0, 1) == 1);
+    CHECK(sheng_sleep_pending_open_wake(7u, 7u, 1, 1) == 0);
+    CHECK(sheng_sleep_pending_open_wake(7u, 7u, 0, 0) == 0);
+    CHECK(sheng_sleep_pending_open_wake(8u, 7u, 0, 1) == 0);
+
+    // M4: requestUserActive revalidates live lid state + WakeOnClamshell (lid re-close suppresses ShengWakeLid/intent).
+    CHECK(sheng_sleep_should_request_user_active(ShengWakePower, 0, 1, 0) == 1);
+    CHECK(sheng_sleep_should_request_user_active(ShengWakeLid, 0, 0, 1) == 1);
+    CHECK(sheng_sleep_should_request_user_active(ShengWakeLid, 0, 1, 1) == 0);
+    CHECK(sheng_sleep_should_request_user_active(ShengWakeLid, 0, 0, 0) == 0);
+    CHECK(sheng_sleep_should_request_user_active(ShengWakeNone, 1, 0, 1) == 1);
+    CHECK(sheng_sleep_should_request_user_active(ShengWakeNone, 1, 1, 1) == 0);
+    CHECK(sheng_sleep_should_request_user_active(ShengWakeNone, 1, 0, 0) == 0);
+    CHECK(sheng_sleep_should_request_user_active(ShengWakeNone, 0, 0, 1) == 0);
+
+    // B1-A / B1-B / m1: lowered standby mode (disp_standby_on=0) MUST NOT mask hw_busy, mode-independent
+    // disp_unsafe, active external DP DPU scanout, or generation-scoped sticky quiesce_unsafe.
+    CHECK(sheng_sleep_mm_allowed(0, 1, 1, 0, 0, 0) == 0); // hw_busy vetoes
+    CHECK(sheng_sleep_mm_allowed(0, 0, 0, 1, 0, 0) == 0); // disp_unsafe (e.g. clocksGatePartial, hwOpActive=0) vetoes
+    CHECK(sheng_sleep_mm_allowed(0, 1, 0, 0, 1, 0) == 0); // active external DP DPU vetoes even if panel ASLEEP
+    CHECK(sheng_sleep_mm_allowed(0, 1, 0, 0, 0, 1) == 0); // sticky unsafe for current sleep gen vetoes
+    CHECK(sheng_sleep_mm_allowed(1, 0, 0, 0, 0, 0) == 0); // active standby !quiesced vetoes
+    CHECK(sheng_sleep_mm_allowed(1, 1, 0, 0, 0, 0) == 1); // clean quiesced active standby allows drop
+    CHECK(sheng_sleep_mm_allowed(0, 1, 0, 0, 0, 0) == 1); // genuinely idle AUDIT/OFF allows drop
+    // R7-B1: direct prepare() before WillSleep or after runtime AUDIT -> mode 2/3 upgrade combines live
+    // active_requires_quiesce with gDispStandbyActive so unquiesced mode 2/3 vetoes while idle AUDIT stays exempt.
+    {
+        const int gDispStandbyActive = 0; // no WillSleep snapshot or prior AUDIT snapshot
+        const int liveActiveRequiresQuiesce = 1; // live runtime mode 2/3
+        const int combined = gDispStandbyActive || liveActiveRequiresQuiesce;
+        CHECK(sheng_sleep_mm_allowed(combined, 0, 0, 0, 0, 0) == 0);
+        CHECK(sheng_sleep_mm_allowed(gDispStandbyActive || 0, 0, 0, 0, 0, 0) == 1);
+    }
+    // B1-B (worker teardown / WillSleep + prepare): unified lock-free DP veto including sheng_dp_hw_owned()==1
+    // vetoes both WillSleep generation sticky unsafe and direct prepare() even if dpu_active==0 and sleep_quiesce_failed==0.
+    {
+        const int dpVeto = 0 || 0 || 1;
+        const int willSleepSticky = dpVeto;
+        CHECK(sheng_sleep_mm_allowed(0, 1, 0, 0, dpVeto, 0) == 0);
+        CHECK(sheng_sleep_mm_allowed(1, 1, 0, 0, dpVeto, 0) == 0);
+        CHECK(sheng_sleep_mm_allowed(0, 1, 0, 0, 0, willSleepSticky) == 0);
+        CHECK(sheng_sleep_mm_allowed(1, 1, 0, 0, 0, willSleepSticky) == 0);
+    }
+    // m1: next clean sleep generation refreshes unsafe state back to 0 -> allows drop.
+    {
+        uint32_t unsafeGen = 7u;
+        uint32_t nextGen = sheng_sleep_gen_next(unsafeGen);
+        const int prevGenSticky = (nextGen != 0u && unsafeGen == nextGen) ? 1 : 0;
+        CHECK(prevGenSticky == 0 && sheng_sleep_mm_allowed(1, 1, 0, 0, 0, prevGenSticky) == 1);
+    }
+}
+
 int main(void)
 {
     tlmm_keep_only_lid();
@@ -166,6 +240,7 @@ int main(void)
     released_before_first_look();
     woke_by_names();
     lid_status_cleared_open_or_closed();
+    sleep_gen_and_lid_intent();
     printf("%u checks\n", checks);
     return 0;
 }

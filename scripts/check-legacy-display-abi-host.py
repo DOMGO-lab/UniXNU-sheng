@@ -83,7 +83,7 @@ struct External : IOMobileFramebufferLegacy {
     void *fenceFor = this, *latchRequest = this, *directRetryFor = this;
     int pendingSlot = 2, fenceTarget = 3, fenceSince = 4;
     bool fenceCaptured = true, transferred = true, validated = true, latchArmed = true;
-    bool blankNeeded = false, stopPending = false;
+    bool blankNeeded = false, stopPending = false, sinkPowerOnNeeded = false;
     unsigned cleanups = 0;
     void clearValidated() { validated = false; }
 ''' + hooks + '''
@@ -92,7 +92,7 @@ void IOMobileFramebufferLegacy::clear_up_swap_queue_gated() {
     auto &d = *static_cast<External *>(this);
     assert(!d.transferred && !d.validated && !d.latchRequest && d.pendingSlot == (d.latchArmed ? 2 : -1));
     assert(!d.fenceFor && !d.fenceTarget && !d.fenceSince && !d.fenceCaptured && !d.directRetryFor);
-    assert(d.fence.cancels == d.cleanups + 1 && d.latch.cancels == (d.latchArmed ? 0u : 1u));
+    assert(d.fence.cancels == d.cleanups + 1);
     ++d.cleanups;
 }
 int main() {
@@ -102,11 +102,15 @@ int main() {
     assert(d.transferred && d.validated && d.fenceFor && d.latchRequest && d.pendingSlot == 2);
     assert(!d.fence.cancels && !d.latch.cancels && !d.cleanups);
     base.clear_up_swap_queue_gated();
-    assert(d.cleanups == 1 && d.latchArmed && d.pendingSlot == 2);
+    assert(d.cleanups == 1 && d.latchArmed && d.pendingSlot == 2 && d.latch.cancels == 0u);
     d.latchArmed = false;
     d.pendingSlot = -1;
+    d.sinkPowerOnNeeded = true;
     base.clear_up_swap_queue_gated();
-    assert(d.cleanups == 2);
+    assert(d.cleanups == 2 && d.latch.cancels == 0u);
+    d.sinkPowerOnNeeded = false;
+    base.clear_up_swap_queue_gated();
+    assert(d.cleanups == 3 && d.latch.cancels == 1u);
 }
 '''
     exe = out / 'hooks'
@@ -143,7 +147,8 @@ def check_external_flips(out, mac, gop):
         section(EXTERNAL, '    bool isValidated(', '    bool vsyncWanted(') +
         section(EXTERNAL, '    static void retireDirectSlot(', '    bool publishIoavProperties(') +
         section(EXTERNAL, '    bool publishEdidProperties(', '    void publishChildEdid(') +
-        section(EXTERNAL, '    static void fenceTimerFired(', '    static bool dispClockReady(') +
+        section(EXTERNAL, '    bool fallbackRetryNeeded() const {', '    bool gpuWrote(') +
+        section(EXTERNAL, '    static void fenceTimerFired(', '    bool dispClockReady(') +
         section(EXTERNAL, '    static void recoverScanout()', '    void free() override') +
         section(EXTERNAL, '    void kickOnce()', '    void announcePowered(') +
         section(EXTERNAL, '    void handleHotplugOnGate(', '    void publishBaselineLimits(') +
@@ -157,6 +162,19 @@ def check_external_flips(out, mac, gop):
                     '-fsanitize=address,undefined', '-I', out, '-I', gop,
                     ROOT / 'package/tests/sheng_external_display_host.cpp', '-o', exe], check=True)
     subprocess.run([exe], check=True)
+    # R10-B1, R11-m1, R11-m2 & R8-M1 lifecycle wiring checks on production start()/shutdownDisplay()/setPowerOnGate()/dispClockReady().
+    sd = section(EXTERNAL, '    void shutdownDisplay()', 'public:')
+    assert sd.index('if (logicalPM) PMstop();') < sd.index('loop->runAction(') < sd.index('self->logicalPM = false;'), 'PMstop must drain before detaching timers and logicalPM=false must run inside gate'
+    assert 'd->sinkPower = self->sinkPowerTimer; self->sinkPowerTimer = nullptr;' in sd and 'removeEventSource(detached.sinkPower)' in sd, 'timers must be detached under gate before release'
+    st_fn = section(EXTERNAL, '    bool start(IOService *provider)', '    void registerService(')
+    assert st_fn.index('addTimer(&ShengExternalDisplay::sinkPowerTimerFired)') < st_fn.index('if (!sinkPowerTimer && !latchTimer && !vsyncFallbackTimer)') < st_fn.index('PMinit()'), 'timers must be registered and verified before exposing PM callbacks'
+    sp_fn = section(EXTERNAL, '    void setPowerOnGate(bool on)', '    void checkLatchComplete()')
+    assert sp_fn.index('if (!connected)') < sp_fn.index('sinkPowerTimer'), 'disconnected guard must precede sinkPowerTimer access'
+    assert 'sheng_display_standby_request_ext_clock' not in EXTERNAL and 'sheng_dp_request_ext_clock(' in EXTERNAL, 'external display must route clock requests through generation-checked DP helper'
+    assert 'if (fallbackTimerArmed && fallbackTimerDeadlineAbs <= wantDeadline)' in EXTERNAL, 'fallback timer must preserve earlier deadlines across repeated kicks'
+    assert 'if (vsyncFallbackTimer->wakeAtTime(static_cast<AbsoluteTime>(wantDeadline)) == kIOReturnSuccess)' in EXTERNAL, 'fallback timer must program absolute deadline via wakeAtTime'
+    assert 'if (!sinkPowerTimer) return;' in section(EXTERNAL, '    void kickOnce()', '    void announcePowered('), 'borrowed latchTimer must defer submission while D0 retry is pending'
+    assert 'if (sinkPowerOnNeeded && !pmOff && !sinkPowerTimer && !vsyncFallbackTimer)' in section(EXTERNAL, '    void checkLatchComplete()', '    bool dispClockReady('), 'sole stalled latchTimer must still service D0 retry at 20ms cadence'
     print('PASS: CTL_1 cancellation, PM blank, failed reports, UBWC retries and cache pressure, deferred stop, hotplug, mode restart and plane-zero stride (ASan/UBSan)')
 
 

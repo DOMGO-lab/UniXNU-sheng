@@ -40,7 +40,7 @@ for marker in ('ShengPanelPower.h', 'sheng_panel_power_plan', 'sheng_panel_pin_i
         fail(f'ShengPanelPower.cpp missing {marker!r}')
 
 standby = (PACKAGE / 'ShengDisplayStandby.cpp').read_text()
-for marker in ('sendDualDsiPacket', 'sheng_panel_power_off', 'sheng_panel_power_on(panelSend',
+for marker in ('sendDualDsiPacket', 'sheng_panel_power_off_abortable', 'sheng_panel_power_on_abortable(panelSend',
                'sheng_panel_power_wanted', 'sheng_panel_power_needs_init'):
     if marker not in standby:
         fail(f'ShengDisplayStandby.cpp missing {marker!r}')
@@ -66,3 +66,67 @@ builder = (ROOT / 'scripts/build-gop-legacy-display-27.py').read_text()
 if "('ShengPanelPower', ())" not in builder:
     fail('build-gop-legacy-display-27.py does not build ShengPanelPower.cpp')
 print('panel power wiring: PASS')
+
+# Host test for real ShengPanelPower.cpp abort callback halting GPIO/reset delays and packet sends.
+with tempfile.TemporaryDirectory() as tmp:
+    inc = Path(tmp) / 'panel-power-abort.inc'
+    s_start = power.index('struct PanelPower {')
+    s_end = power.index('int setUp() {')
+    e_start = power.index('extern "C" int sheng_panel_power_is_off(void)')
+    inc.write_text((power[s_start:s_end] + '\n' + power[e_start:]).replace(
+        '__asm__ volatile("dsb sy" ::: "memory");', '__atomic_thread_fence(__ATOMIC_SEQ_CST);'))
+    driver = Path(tmp) / 'panel_power_abort_host.cpp'
+    driver.write_text(r'''
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include "ShengPanelPower.h"
+static unsigned gChecks = 0;
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "panel_abort:%d: FAILED: %s\n", __LINE__, #x); exit(1); } ++gChecks; } while (0)
+using IOMemoryMap = void;
+#define SHENG_PANEL_AVDD_GPIO 30u
+#define SHENG_PANEL_AVEE_GPIO 31u
+#define SHENG_PANEL_RESET_GPIO 133u
+static uint64_t gNowMs = 0;
+static unsigned gSleeps = 0, gSends = 0, gAbortAfterSleeps = 0;
+static uint32_t gPinRegs[3][2] = {};
+static uint64_t mach_absolute_time(void) { return gNowMs * 1000000ull; }
+static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *ns) { *ns = a; }
+static void IOSleep(unsigned ms) { gNowMs += ms; ++gSleeps; }
+static void IODelay(unsigned) {}
+#include "panel-power-abort.inc"
+static int abortCb(void *) { return gSleeps >= gAbortAfterSleeps ? 1 : 0; }
+static int sendCb(void *, const uint8_t *, uint32_t) { ++gSends; return 0; }
+int main() {
+    PanelPower p{};
+    for (unsigned i = 0; i < 3; ++i) p.va[i] = reinterpret_cast<uintptr_t>(gPinRegs[i]);
+    p.ready = true;
+    p.state = ShengPanelStateReady;
+    gPanel = &p;
+    // Abort mid-power-off delay: must not mark Off, must leave Uninited.
+    gSleeps = 0; gAbortAfterSleeps = 1;
+    CHECK(sheng_panel_power_off_abortable(abortCb, nullptr) == -2);
+    CHECK(gSleeps == 1 && !sheng_panel_power_is_off() && sheng_panel_power_needs_init());
+    // Abort mid-first-10ms-reset-delay (after AVDD=1, 1ms, AVEE=1, 1ms, Reset=0, first 5ms chunk):
+    // must halt before Reset=1, send 0 init packets, and leave panel Uninited.
+    p.state = ShengPanelStateOff;
+    gPinRegs[0][1] = 0u;
+    gPinRegs[1][1] = 0u;
+    gPinRegs[2][1] = 0xdeadbeefu;
+    gNowMs = 0u; gSleeps = 0u; gSends = 0u; gAbortAfterSleeps = 3u;
+    CHECK(sheng_panel_power_on_abortable(sendCb, abortCb, nullptr) == -2);
+    CHECK(gSleeps == 3u && gNowMs == 7u && gSends == 0u && sheng_panel_power_needs_init());
+    CHECK(gPinRegs[0][1] == 2u && gPinRegs[1][1] == 2u && gPinRegs[2][1] == 0u);
+    printf("panel power abort host: %u checks PASS\n", gChecks);
+    return 0;
+}
+''')
+    exe = Path(tmp) / 'panel-power-abort-host'
+    subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
+                    '-fsanitize=address,undefined', '-I', str(tmp), '-I', str(PACKAGE),
+                    str(driver), '-o', str(exe)], check=True)
+    res = subprocess.run([str(exe)], capture_output=True, text=True)
+    sys.stderr.write(res.stderr)
+    if res.returncode != 0:
+        fail('panel power abort host test')
+    print(res.stdout.strip())

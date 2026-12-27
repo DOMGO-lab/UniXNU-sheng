@@ -1871,6 +1871,10 @@ struct UbwcRegistryEntry {
     uint32_t pixelPitch = 0u;
     uint32_t flagPitch = 0u;
     uint32_t users = 0u;
+    uint64_t compGen = 0u;
+    uint64_t ownerId = 0u;
+    bool ready = true;
+    uint64_t compPa = 0u;
 };
 
 UbwcRegistryEntry gUbwcEntries[kUbwcMaxEntries];
@@ -1897,10 +1901,22 @@ bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
 #endif
     bool ok = false;
     bool addedComp = false;
+    uint64_t compPa = 0u;
 #ifndef SHENG_DPU9_HOST_TEST
     // Retain BEFORE publishing into gUbwcEntries so a concurrent native_adreno_clear_ubwc_by_companion()
     // cannot release compDesc before our retain runs (eliminates post-unlock UAF race).
-    if (compDesc) static_cast<IOMemoryDescriptor *>(compDesc)->retain();
+    if (compDesc) {
+        auto *md = static_cast<IOMemoryDescriptor *>(compDesc);
+        md->retain();
+        IOByteCount seg0Len = 0;
+        compPa = md->getPhysicalSegment(0, &seg0Len, kIOMemoryMapperNone);
+        if (seg0Len == 0 || compPa == 0u) {
+            md->release();
+            return false;
+        }
+    }
+#else
+    if (compDesc) compPa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(compDesc));
 #endif
     ubwcLock();
     int emptyIdx = -1;
@@ -1912,11 +1928,12 @@ bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
             continue;
         }
         if (e.physical != physical) {
-            if (compDesc && e.compDesc == compDesc) { matched = true; break; }
+            if (compDesc && (e.compDesc == compDesc || (compPa && e.compPa == compPa))) { matched = true; break; }
             continue;
         }
         matched = true;
-        if (e.compDesc == compDesc && e.totalBytes == totalBytes &&
+        // Legacy unowned writes must never match, increment, or overwrite an owner-bound entry.
+        if (e.ownerId == 0u && e.compDesc == compDesc && e.compPa == compPa && e.totalBytes == totalBytes &&
             e.pixelOffset == pixelOffset && e.pixelPitch == pixelPitch &&
             e.flagPitch == flagPitch && e.users != UINT32_MAX) {
             if (!e.compDesc) ++e.users;
@@ -1926,7 +1943,7 @@ bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
     }
     if (!matched && emptyIdx >= 0) {
         auto &e = gUbwcEntries[emptyIdx];
-        e = {physical, compDesc, totalBytes, pixelOffset, pixelPitch, flagPitch, 1u};
+        e = {physical, compDesc, totalBytes, pixelOffset, pixelPitch, flagPitch, 1u, 0u, 0u, true, compPa};
         ++gUbwcEntryCount;
         addedComp = (compDesc != nullptr);
         ok = true;
@@ -2079,6 +2096,15 @@ bool sheng_dpu9_release_dma45(void) {
     return released;
 }
 
+void sheng_dpu9_invalidate_layout(void) {
+#ifndef SHENG_DPU9_HOST_TEST
+    if (!gDpu9HwLock) return;
+#endif
+    hwLock();
+    gDpu9.hasLayout = false;
+    hwUnlock();
+}
+
 bool native_dpu_ubwc_ready(void) {
     return __atomic_load_n(&gDpu9.ubwcReady, __ATOMIC_ACQUIRE);
 }
@@ -2127,6 +2153,161 @@ bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc,
     return ok;
 }
 
+bool native_adreno_ubwc_companion_state_ready(void) {
+    return true;
+}
+
+bool native_adreno_note_ubwc_companion_pending_owned(uint64_t owner_id, uint64_t anchor_pa,
+                                                     void *companion_desc, uint32_t bytes,
+                                                     uint32_t m0, uint32_t m1, uint32_t m2,
+                                                     uint64_t gen) {
+    if (!owner_id || !anchor_pa || (anchor_pa & 4095u) || !companion_desc || gen == 0u ||
+        !sm8550_dpu9::ubwcCovers(bytes, m0, m1, m2, m1 / 4u, 1u))
+        return false;
+    uint64_t compPa = 0u;
+#ifndef SHENG_DPU9_HOST_TEST
+    if (!gUbwcLock) return false;
+    {
+        auto *md = static_cast<IOMemoryDescriptor *>(companion_desc);
+        md->retain();
+        IOByteCount seg0Len = 0;
+        compPa = md->getPhysicalSegment(0, &seg0Len, kIOMemoryMapperNone);
+        if (seg0Len == 0 || compPa == 0u) {
+            md->release();
+            return false;
+        }
+    }
+#else
+    compPa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(companion_desc));
+#endif
+    bool ok = false;
+    bool addedComp = false;
+    void *oldComp = nullptr;
+    ubwcLock();
+    int emptyIdx = -1;
+    int anchorIdx = -1;
+    bool conflict = false;
+    for (unsigned i = 0; i < kUbwcMaxEntries; ++i) {
+        auto &e = gUbwcEntries[i];
+        if (!e.physical) {
+            if (emptyIdx < 0) emptyIdx = int(i);
+            continue;
+        }
+        if (e.ownerId == owner_id && e.compGen == gen && e.compDesc != companion_desc) {
+            conflict = true;
+            break;
+        }
+        if (e.physical == anchor_pa) {
+            anchorIdx = int(i);
+        } else if (e.compDesc == companion_desc || (compPa && e.compPa == compPa)) {
+            conflict = true;
+            break;
+        }
+    }
+    if (!conflict) {
+        if (anchorIdx >= 0) {
+            auto &e = gUbwcEntries[anchorIdx];
+            if (e.ownerId == owner_id && e.compDesc != nullptr) {
+                if (e.compDesc == companion_desc && e.compGen == gen) {
+                    // Idempotent re-registration requires exact layout metadata and physical address parity.
+                    if (e.compPa == compPa && e.totalBytes == bytes && e.pixelOffset == m0 &&
+                        e.pixelPitch == m1 && e.flagPitch == m2) {
+                        ok = true;
+                    }
+                } else if (gen > e.compGen) {
+                    // Same-owner replacement requires strictly monotonic generation (stale gen cannot overwrite newer).
+                    oldComp = e.compDesc;
+                    e = {anchor_pa, companion_desc, bytes, m0, m1, m2, 1u, gen, owner_id, false, compPa};
+                    addedComp = true;
+                    ok = true;
+                }
+            }
+        } else if (emptyIdx >= 0) {
+            auto &e = gUbwcEntries[emptyIdx];
+            e = {anchor_pa, companion_desc, bytes, m0, m1, m2, 1u, gen, owner_id, false, compPa};
+            ++gUbwcEntryCount;
+            addedComp = true;
+            ok = true;
+        }
+    }
+    ubwcUnlock();
+#ifndef SHENG_DPU9_HOST_TEST
+    if (oldComp) static_cast<IOMemoryDescriptor *>(oldComp)->release();
+    if (!addedComp) static_cast<IOMemoryDescriptor *>(companion_desc)->release();
+#endif
+    (void)oldComp;
+    (void)addedComp;
+    syncUbwcDiag();
+    return ok;
+}
+
+bool native_adreno_commit_ubwc_companion_owned(uint64_t owner_id, uint64_t anchor_pa,
+                                               void *companion_desc, uint64_t gen) {
+    if (!owner_id || !anchor_pa || !companion_desc || gen == 0u) return false;
+#ifndef SHENG_DPU9_HOST_TEST
+    if (!gUbwcLock) return false;
+#endif
+    bool ok = false;
+    ubwcLock();
+    for (auto &e : gUbwcEntries) {
+        if (e.ownerId == owner_id && e.physical == anchor_pa &&
+            e.compDesc == companion_desc && e.compGen == gen) {
+            e.ready = true;
+            ok = true;
+            break;
+        }
+    }
+    ubwcUnlock();
+    if (ok) syncUbwcDiag();
+    return ok;
+}
+
+bool native_adreno_invalidate_ubwc_companion_owned(uint64_t owner_id, uint64_t anchor_pa,
+                                                   void *companion_desc, uint64_t gen) {
+    if (!owner_id || !anchor_pa || !companion_desc || gen == 0u) return false;
+#ifndef SHENG_DPU9_HOST_TEST
+    if (!gUbwcLock) return false;
+#endif
+    void *oldComp = nullptr;
+    ubwcLock();
+    for (auto &e : gUbwcEntries) {
+        if (e.ownerId == owner_id && e.physical == anchor_pa &&
+            e.compDesc == companion_desc && e.compGen == gen) {
+            oldComp = e.compDesc;
+            e = {};
+            if (gUbwcEntryCount) --gUbwcEntryCount;
+            break;
+        }
+    }
+    ubwcUnlock();
+#ifndef SHENG_DPU9_HOST_TEST
+    if (oldComp) static_cast<IOMemoryDescriptor *>(oldComp)->release();
+#endif
+    if (oldComp) syncUbwcDiag();
+    return oldComp != nullptr;
+}
+
+bool native_adreno_ubwc_companion_ready(uint64_t anchor_pa, uint64_t comp_pa,
+                                        uint32_t bytes, uint32_t m0,
+                                        uint32_t m1, uint32_t m2) {
+    if (!anchor_pa || !comp_pa) return false;
+#ifndef SHENG_DPU9_HOST_TEST
+    if (!gUbwcLock) return false;
+#endif
+    bool ok = false;
+    ubwcLock();
+    for (const auto &e : gUbwcEntries) {
+        if (e.physical == anchor_pa && e.ready && e.compDesc != nullptr &&
+            e.compPa == comp_pa && e.totalBytes == bytes &&
+            e.pixelOffset == m0 && e.pixelPitch == m1 && e.flagPitch == m2) {
+            ok = true;
+            break;
+        }
+    }
+    ubwcUnlock();
+    return ok;
+}
+
 bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes,
                                    uint32_t *out_pixel_offset, uint32_t *out_pixel_pitch,
                                    uint32_t *out_flag_pitch) {
@@ -2138,7 +2319,7 @@ bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes
     uint32_t total = 0u, off = 0u, pitch = 0u, flag = 0u;
     ubwcLock();
     for (const auto &e : gUbwcEntries) {
-        if (e.physical == anchor_pa) {
+        if (e.physical == anchor_pa && e.ready) {
             total = e.totalBytes;
             off = e.pixelOffset;
             pitch = e.pixelPitch;
@@ -2205,7 +2386,8 @@ void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa) {
     ubwcLock();
     for (auto &e : gUbwcEntries) {
         if (e.physical == anchor_pa) {
-            if (e.compDesc) {
+            // Restrict legacy anchor-wide clear strictly to unowned entries (ownerId == 0).
+            if (e.ownerId == 0u && e.compDesc) {
                 comp = e.compDesc;
                 e = {};
                 if (gUbwcEntryCount) --gUbwcEntryCount;
@@ -2242,7 +2424,7 @@ bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, void **out_comp,
     uint32_t total = 0u, off = 0u, pitch = 0u, flag = 0u;
     ubwcLock();
     for (const auto &e : gUbwcEntries) {
-        if (e.physical == anchor_pa) {
+        if (e.physical == anchor_pa && e.ready) {
             comp = e.compDesc;
             total = e.totalBytes;
             off = e.pixelOffset;
@@ -2292,7 +2474,7 @@ static bool companionMatches(uint64_t anchor_pa, const void *comp_desc, bool cur
     bool matches = false;
     ubwcLock();
     for (const auto &e : gUbwcEntries) {
-        if (e.physical == anchor_pa) {
+        if (e.physical == anchor_pa && e.ready) {
             found = true;
             matches = e.compDesc == comp_desc &&
                       (!checkLayout || (e.totalBytes == total && e.pixelOffset == offset &&

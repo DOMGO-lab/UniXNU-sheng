@@ -48,6 +48,7 @@ struct SysState {
     uint32_t xo, mmcx, mxc, mm1, mmcxLevel, mxcLevel;
     uint32_t lidSavedCfg, lidSavedBank, lidOriginalCfg;
     bool v32, attached, lidArmed, setsWritten, ready, windowOpen;
+    bool mmAllowed;
     IOMemoryMap *lidMap;
     uintptr_t lid;      // TLMM page of GPIO 171, read only (IO bit 0: high when open)
     uint32_t stats[8];
@@ -144,6 +145,7 @@ int setUp() {
         if (s.attached) (void)armcpu_spi_mask(SHENG_PDC_LID_INTID, true);   // off while awake (sheng_pdc_lid_window)
         else s.stats[6] = static_cast<uint32_t>(-4);
     }
+    s.mmAllowed = true;
     s.ready = true;
     return 0;
 }
@@ -156,15 +158,20 @@ unsigned gatherVotes(ShengRpmhVote *v, uint32_t control) {
     if (n > SHENG_SLEEP_VOTES_MAX) n = 0;
     if (sheng_video_sleep_votes && sheng_video_sleep_votes()) {
         if (s.mxc && n < SHENG_SLEEP_VOTES_MAX) v[n++] = {s.mxc, s.mxcLevel, 0, 0, 0};
-        if (sheng_sleep_system_want_mmcx(control) && s.mmcx && n < SHENG_SLEEP_VOTES_MAX)
+        if (s.mmAllowed && sheng_sleep_system_want_mmcx(control) && s.mmcx && n < SHENG_SLEEP_VOTES_MAX)
             v[n++] = {s.mmcx, s.mmcxLevel, 0, 0, 0};
-        if (sheng_sleep_system_want_mm1(control) && s.mm1 && n < SHENG_SLEEP_VOTES_MAX)
+        if (s.mmAllowed && sheng_sleep_system_want_mm1(control) && s.mm1 && n < SHENG_SLEEP_VOTES_MAX)
             v[n++] = {s.mm1, 0, 1, 1, 0xff};   // bcm_mm1 enable mask (VideoProbe: BCM_TCS_CMD(1, 1, 0, 1))
     }
     if ((control & SHENG_SLEEP_SYS_XO) && s.xo && n < SHENG_SLEEP_VOTES_MAX) v[n++] = {s.xo, kXoOn, 0, 0, 0};
     return n;
 }
 }  // namespace
+
+// Gate MMCX/MM1 sleep-set drops on confirmed display standby quiesce (default allowed if never set).
+extern "C" void sheng_sleep_system_set_mm_allowed(int allowed) {
+    if (gSys) gSys->mmAllowed = allowed != 0;
+}
 
 // Before ArmCpu's wait. lid_closed: the lid was closed as the sleep began and the user lets it wake the system.
 extern "C" void sheng_sleep_system_prepare(int lid_closed) {

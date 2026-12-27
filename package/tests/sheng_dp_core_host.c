@@ -256,6 +256,7 @@ static void test_dpcd_and_edid(void)
     CHECK(strcmp(info.name, "DELL U2723QE") == 0);
     CHECK(info.audio_supported == 1u && info.audio_max_ch == 8u && info.audio_lpcm_48k == 1u);
     CHECK(info.mode_count == 2u);
+    CHECK(info.synthetic_fallback == 0u);
     CHECK(info.modes[0].h_active == 3840u && info.modes[0].v_active == 2160u && info.modes[0].refresh_hz == 60u && info.modes[0].preferred == 1u);
     CHECK(info.modes[1].h_active == 2560u && info.modes[1].v_active == 1440u && info.modes[1].refresh_hz == 60u && info.modes[1].preferred == 0u);
 
@@ -270,7 +271,7 @@ static void test_dpcd_and_edid(void)
     edid[126] = 0u;
     finalize_edid_checksum(edid);
     CHECK(sheng_dp_edid_parse(edid, 128u, &info) == 1);
-    CHECK(info.mode_count == 1u && info.modes[0].h_active == 1920u && info.modes[0].v_active == 1080u && info.modes[0].refresh_hz == 60u);
+    CHECK(info.mode_count == 1u && info.synthetic_fallback == 1u && info.modes[0].h_active == 1920u && info.modes[0].v_active == 1080u && info.modes[0].refresh_hz == 60u);
 
     // Formatter truncation safety
     struct ShengDpStatusSnapshot snap;
