@@ -753,6 +753,9 @@ static inline uint32_t sheng_disp_wake_state(
 
 bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
 bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
+bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
+bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));
+void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
 // The DP pipe holds this reservation from its first MDP read through confirmed detach.
 bool sheng_display_standby_acquire_ext_clock(void);
 void sheng_display_standby_release_ext_clock(void);

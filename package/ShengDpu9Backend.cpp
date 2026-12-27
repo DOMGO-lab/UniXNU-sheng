@@ -40,6 +40,10 @@ extern "C" {
 uint32_t native_dpu9_layer_stats[2][native_dpu::kMaxLayers + 1u];
 bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
 void native_adreno_scanout_released(void) __attribute__((weak_import));
+bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
+bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
+bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));
+void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
 }
 
 #ifndef SHENG_DPU9_HOST_TEST
@@ -48,6 +52,7 @@ void native_adreno_scanout_released(void) __attribute__((weak_import));
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <kern/thread_call.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <mach/mach_time.h>
@@ -239,6 +244,8 @@ struct MmioOps {
     void     (*barrier)(void *cookie);
     uint64_t (*nsToAbs)(void *cookie, uint64_t ns) = nullptr;
     void     (*sleepMs)(void *cookie, uint32_t ms) = nullptr;
+    void     (*scheduleDeferredStop)(void *cookie, uint64_t epoch, uint32_t delayMs) = nullptr;
+    void     (*cancelDeferredStop)(void *cookie) = nullptr;
 };
 
 #ifndef SHENG_DPU9_HOST_TEST
@@ -272,16 +279,22 @@ struct MmioRegion {
     }
 };
 
-struct KernelMmio {
-    MmioRegion mdss;
-    MmioRegion mdp;
-    MmioRegion dsi[2];
+#endif
+
+template <typename Region>
+struct DisplayMappings {
+    Region mdss, mdp, dsi[2];
 
     bool mapAll() {
-        return mdss.mapPhys(sm8550_dpu9::kMdssPhysBase, sm8550_dpu9::kMdssRegionSize) &&
-               mdp.mapPhys(sm8550_dpu9::kMdpPhysBase, sm8550_dpu9::kMdpRegionSize) &&
-               dsi[0].mapPhys(sm8550_dpu9::kDsi0PhysBase, 0x1000u) &&
-               dsi[1].mapPhys(sm8550_dpu9::kDsi1PhysBase, 0x1000u);
+        // The region handles retain their maps. Publish the entire set only
+        // after success, so a failed attempt drops just its new references.
+        auto next = *this;
+        if ((!next.mdss.va && !next.mdss.mapPhys(sm8550_dpu9::kMdssPhysBase, sm8550_dpu9::kMdssRegionSize)) ||
+            (!next.mdp.va && !next.mdp.mapPhys(sm8550_dpu9::kMdpPhysBase, sm8550_dpu9::kMdpRegionSize)) ||
+            (!next.dsi[0].va && !next.dsi[0].mapPhys(sm8550_dpu9::kDsi0PhysBase, 0x1000u)) ||
+            (!next.dsi[1].va && !next.dsi[1].mapPhys(sm8550_dpu9::kDsi1PhysBase, 0x1000u))) return false;
+        *this = next;
+        return true;
     }
 
     void unmapAll() {
@@ -292,6 +305,8 @@ struct KernelMmio {
     }
 };
 
+#ifndef SHENG_DPU9_HOST_TEST
+using KernelMmio = DisplayMappings<MmioRegion>;
 KernelMmio gKernelMmio;
 
 uint32_t kRdMdss(void *c, uint32_t off) { return static_cast<KernelMmio *>(c)->mdss.rd32(off); }
@@ -335,9 +350,90 @@ uint32_t kFdtHbb(void *) {
 }
 #endif
 
+constexpr uint32_t kDeferredStopLatchRetryMs = 16u;
+constexpr uint32_t kDeferredStopGatedRetryMs = 50u;
+constexpr uint32_t kDeferredStopGatedMidMs   = 250u;
+constexpr uint32_t kDeferredStopGatedMaxMs   = 1000u;
+
+volatile uint64_t gDeferredStopEpochAtom = 0u;
+volatile uint32_t gDeferredStopKickSeq = 0u;
+#ifndef SHENG_DPU9_HOST_TEST
+thread_call_t gDeferredStopCall = nullptr;
+static bool dpu9RunDeferredStop(struct Dpu9State *st, uint64_t expectedEpoch);
+
+static void dpu9DeferredStopTrampoline(thread_call_param_t p0, thread_call_param_t) {
+    const uint64_t liveEpoch = __atomic_load_n(&gDeferredStopEpochAtom, __ATOMIC_ACQUIRE);
+    if (liveEpoch != 0u) {
+        (void)dpu9RunDeferredStop(static_cast<Dpu9State *>(p0), liveEpoch);
+    }
+}
+
+static void kScheduleDeferredStop(void *, uint64_t epoch, uint32_t delayMs) {
+    thread_call_t call = __atomic_load_n(&gDeferredStopCall, __ATOMIC_ACQUIRE);
+    if (!call || epoch == 0u) return;
+    if (__atomic_load_n(&gDeferredStopEpochAtom, __ATOMIC_ACQUIRE) != epoch) return;
+    if (delayMs == 0u) {
+        (void)thread_call_enter(call);
+        return;
+    }
+    uint64_t deltaAbs = 0u;
+    nanoseconds_to_absolutetime(uint64_t(delayMs) * 1000000ull, &deltaAbs);
+    (void)thread_call_enter_delayed(call, mach_absolute_time() + deltaAbs);
+}
+
+static void kCancelDeferredStop(void *) {
+    thread_call_t call = __atomic_load_n(&gDeferredStopCall, __ATOMIC_ACQUIRE);
+    if (call) (void)thread_call_cancel(call);
+}
+#endif
+
 IOLock *gDpu9HwLock = nullptr;
 inline void hwLock() { IOLockLock(gDpu9HwLock); }
 inline void hwUnlock() { IOLockUnlock(gDpu9HwLock); }
+
+// Lock-free DISP_CC physical MMIO guard (paired with ShengDisplayStandby gateDispCcClocks()
+// mmioUsers drain). Never hold across sleepOutsideHwLock() or notifyGpuScanoutReleased().
+struct DpuMmioGuard {
+    bool active = false;
+    bool paired = false;
+
+    DpuMmioGuard() {
+        if (&sheng_display_standby_mmio_enter != nullptr &&
+            &sheng_display_standby_mmio_exit != nullptr) {
+            active = sheng_display_standby_mmio_enter();
+            paired = active;
+        } else if (&sheng_display_standby_clocks_gated != nullptr) {
+            active = !sheng_display_standby_clocks_gated();
+            paired = false;
+        } else {
+            active = true;
+            paired = false;
+        }
+    }
+
+    ~DpuMmioGuard() { release(); }
+
+    bool entered() const { return active; }
+
+    // Check the hardware audit inside the reader pin. Active presentation
+    // has its own authorization, including pre-sleep replacement.
+    bool deferredStopReady() const {
+        return active && &sheng_display_standby_mmio_ready && sheng_display_standby_mmio_ready();
+    }
+
+    void release() {
+        if (paired) {
+            paired = false;
+            if (&sheng_display_standby_mmio_exit != nullptr) {
+                sheng_display_standby_mmio_exit();
+            }
+        }
+        active = false;
+    }
+
+    DpuMmioGuard(const DpuMmioGuard &) = delete;
+    DpuMmioGuard &operator=(const DpuMmioGuard &) = delete;
+};
 
 struct Vig0QosSnapshot {
     uint32_t fetchCfg;
@@ -538,7 +634,15 @@ struct Dpu9State {
     bool blanked = false;
     bool blankPendingClear = false;
     bool stopPendingClear = false;
+    bool stopNeedsDetach = false;
     bool dma45DetachPending = false;
+    bool deferredStopScheduled = false;
+    uint64_t deferredStopEpoch = 0u;
+    uint32_t deferredStopGatedAttempts = 0u;
+    uint32_t latchRetryMs = kDeferredStopLatchRetryMs;
+    uint32_t lastStopKick = 0u;
+    bool bootSrcSplitKnown = false;
+    bool bootSrcSplit = false;
     bool srcSplit = false;
     bool lmBlendInited = false;
     bool hasAppliedBg = false;
@@ -624,6 +728,19 @@ static bool flushLatched(const Dpu9State &st) {
     return (pending & mask) == 0u;
 }
 
+static bool flushLatchedGuarded(const Dpu9State &st, bool *mmioBlockedOut = nullptr) {
+    const uint32_t mask = st.pendingFlushMask | (st.dma45DetachPending ? dma45DetachMask(st) : 0u);
+    if (!mask) return true;
+    if (!st.io.rdMdp) return false;
+    DpuMmioGuard mmio;
+    if (!mmio.entered()) {
+        if (mmioBlockedOut) *mmioBlockedOut = true;
+        return false;
+    }
+    const uint32_t pending = st.io.rdMdp(st.io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush);
+    return (pending & mask) == 0u;
+}
+
 // Routing alone neither arms a new frame nor retires the current scanout.
 static void completeDma45DetachLocked(Dpu9State &st) {
     if (!st.dma45DetachPending) return;
@@ -637,6 +754,11 @@ static void retireClearedSlotsLocked(Dpu9State &st, bool &wakeOut) {
     if (st.busy.clearAll()) wakeOut = true;
     st.blankPendingClear = false;
     st.stopPendingClear = false;
+    st.stopNeedsDetach = false;
+    st.deferredStopScheduled = false;
+    st.deferredStopEpoch = 0u;
+    st.deferredStopGatedAttempts = 0u;
+    __atomic_store_n(&gDeferredStopEpochAtom, 0u, __ATOMIC_RELEASE);
     completeDma45DetachLocked(st);
     st.usedPipeMask = st.usedMrMask = 0u;
     st.pendingFlushMask = 0u;
@@ -689,11 +811,18 @@ static void sleepOutsideHwLock(const WaitSnap &snap) {
 
 // Requires hwLock() held on entry and returns with hwLock() held.
 // Drops hwLock() across sleeps so concurrent pollLatched()/frameCounter()/reserveScanout()
-// are never blocked behind a 50 ms stop wait. Returns false if lifecycleEpoch changed while sleeping.
+// are never blocked behind a 50 ms stop wait. Acquires DpuMmioGuard only around each register
+// poll, never across sleeps. Returns false if lifecycleEpoch changed while sleeping.
 static bool waitForFlushLatchedUnlocked(Dpu9State &st, uint64_t myEpoch,
                                         uint64_t startAbs, uint64_t budgetAbs,
-                                        bool &outLatched) {
-    if (flushLatched(st)) { outLatched = true; return true; }
+                                        bool &outLatched, bool *mmioBlockedOut = nullptr) {
+    bool blocked = false;
+    if (flushLatchedGuarded(st, &blocked)) { outLatched = true; return true; }
+    if (blocked) {
+        if (mmioBlockedOut) *mmioBlockedOut = true;
+        outLatched = false;
+        return true;
+    }
     if (!st.io.nowAbs || budgetAbs == 0u) { outLatched = false; return true; }
 #ifdef SHENG_DPU9_HOST_TEST
     if (!st.io.sleepMs) { outLatched = false; return true; }
@@ -701,7 +830,8 @@ static bool waitForFlushLatchedUnlocked(Dpu9State &st, uint64_t myEpoch,
     for (;;) {
         const uint64_t now = st.io.nowAbs(st.io.cookie);
         if ((now - startAbs) >= budgetAbs) {
-            outLatched = flushLatched(st);
+            outLatched = flushLatchedGuarded(st, &blocked);
+            if (blocked && mmioBlockedOut) *mmioBlockedOut = true;
             return true;
         }
         const WaitSnap snap{st.io.cookie, st.io.nowAbs, st.io.sleepMs};
@@ -710,11 +840,17 @@ static bool waitForFlushLatchedUnlocked(Dpu9State &st, uint64_t myEpoch,
             outLatched = false;
             return false;
         }
-        if (flushLatched(st)) { outLatched = true; return true; }
+        if (flushLatchedGuarded(st, &blocked)) { outLatched = true; return true; }
+        if (blocked) {
+            if (mmioBlockedOut) *mmioBlockedOut = true;
+            outLatched = false;
+            return true;
+        }
         if (!st.io.nowAbs) { outLatched = false; return true; }
         const uint64_t after = st.io.nowAbs(st.io.cookie);
         if (after == now) {
-            outLatched = flushLatched(st);
+            outLatched = flushLatchedGuarded(st, &blocked);
+            if (blocked && mmioBlockedOut) *mmioBlockedOut = true;
             return true;
         }
     }
@@ -1281,24 +1417,62 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     bool wake = false;
     hwLock();
 
-    st->topo = {
+    const sm8550_dpu9::PanelTopology candTopo{
         width ? width : kShengPanelWidth,
         height ? height : kShengPanelHeight,
         kShengPanelMixers,
     };
-    if (!st->topo.valid()) { hwUnlock(); return false; }
+    const bool resumingUndetached = st->stopNeedsDetach;
+    // A live pair of mixers must retire before changing its coordinate space.
+    if (!candTopo.valid() || (resumingUndetached &&
+        (st->topo.width != candTopo.width || st->topo.height != candTopo.height ||
+         st->topo.mixers != candTopo.mixers))) {
+        hwUnlock();
+        return false;
+    }
+
+    // Reject while clocks are already physically gated before mapping regions or mutating state.
+    if (&sheng_display_standby_clocks_gated != nullptr && sheng_display_standby_clocks_gated()) {
+        hwUnlock();
+        return false;
+    }
 
 #ifndef SHENG_DPU9_HOST_TEST
+    bool mappedNow = false;
     if (!st->io.rdMdp) {
         if (!gKernelMmio.mapAll()) { hwUnlock(); return false; }
-        st->io = {&gKernelMmio, kRdMdss, kWrMdss, kRdMdp, kWrMdp, kRdDsi, kWrDsi, kNowAbs, kFdtHbb, kBarrier, kNsToAbs, kSleepMs};
+        st->io = {&gKernelMmio, kRdMdss, kWrMdss, kRdMdp, kWrMdp, kRdDsi, kWrDsi, kNowAbs, kFdtHbb, kBarrier, kNsToAbs, kSleepMs,
+                  kScheduleDeferredStop, kCancelDeferredStop};
+        mappedNow = true;
     }
 #else
     if (!st->io.rdMdp) { hwUnlock(); return false; }
 #endif
 
-    // Bump lifecycle epoch so any sleeping dpu9Stop() or DMA4/5 wait drops out cleanly.
+    DpuMmioGuard mmio;
+    if (!mmio.entered()) {
+#ifndef SHENG_DPU9_HOST_TEST
+        if (mappedNow && !st->started && !st->stopPendingClear && !st->stopNeedsDetach &&
+            st->stopWaiters == 0u && st->io.cookie == &gKernelMmio) {
+            gKernelMmio.unmapAll();
+            st->io = {};
+        }
+#endif
+        hwUnlock();
+        return false;
+    }
+
+    st->topo = candTopo;
+    // Bump lifecycle epoch and cancel any deferred stop continuation from a retiring activation.
     ++st->lifecycleEpoch;
+    const bool hadDeferredStop = st->deferredStopScheduled || st->deferredStopEpoch != 0u;
+    st->deferredStopScheduled = false;
+    st->deferredStopEpoch = 0u;
+    st->deferredStopGatedAttempts = 0u;
+    __atomic_store_n(&gDeferredStopEpochAtom, 0u, __ATOMIC_RELEASE);
+    if (hadDeferredStop && st->io.cancelDeferredStop) {
+        st->io.cancelDeferredStop(st->io.cookie);
+    }
 
     // Configure global MDSS UBWC 4.0 decoder registers with readback verification
     // (mainline msm_mdss_6x_setup_ubwc: MDSS+0x144/0x150/0x154).
@@ -1309,11 +1483,17 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
                 1u, 1u, sm8550_dpu9::kUbwcMinAccLength};
     st->ubwcErrors.reset();
     st->ubwcReady = false;
-    st->ubwcPipeMask = 0u;
-    st->cscPipeMask = 0u;
-    st->cpPipeMask = 0u;
+    if (!resumingUndetached) {
+        st->ubwcPipeMask = 0u;
+        st->cscPipeMask = 0u;
+        st->cpPipeMask = 0u;
+        st->initedPipeMask = 0x3u; // VIG0 + VIG1 are pre-initialized by UEFI
+    } else {
+        // Hardware pipes were never detached during a gated stop: preserve live format/UBWC/CSC/CP
+        // masks so the first subsequent present or cleanup explicitly resets stale hardware blocks.
+        st->initedPipeMask |= 0x3u;
+    }
     st->usedPipeMask |= 0x3u; // UEFI boot scans on VIG0 + VIG1. Preserve unconfirmed routes across restart.
-    st->initedPipeMask = 0x3u; // VIG0 + VIG1 are pre-initialized by UEFI
     st->lmBlendInited = false;
     st->hasAppliedBg = false;
     st->appliedBg = 0u;
@@ -1354,23 +1534,28 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
         }
     }
 
-    // Detect live UEFI DPU_MIXER_SOURCESPLIT (VIG1_OUT_XY.x == sliceWidth or LM1_OP_MODE BIT 31).
     const uint32_t vig0 = sm8550_dpu9::vigBase(0u);
-    const uint32_t vig1 = sm8550_dpu9::vigBase(1u);
     const uint32_t lm0 = sm8550_dpu9::lmBase(0u);
     const uint32_t ctl0 = sm8550_dpu9::ctlBase(0u);
-    const uint32_t vig1OutXy = st->io.rdMdp(st->io.cookie, vig1 + sm8550_dpu9::kSsppOutXy) & 0xffffu;
     const uint32_t lm0Op = st->io.rdMdp(st->io.cookie, lm0 + sm8550_dpu9::kLmOpMode);
     const uint32_t lm1Op = st->io.rdMdp(st->io.cookie, sm8550_dpu9::lmBase(1u) + sm8550_dpu9::kLmOpMode);
     st->bootLm0Op = lm0Op;
     st->bootLm1Op = lm1Op;
     st->bootLm0B3Op = st->io.rdMdp(st->io.cookie, lm0 + kLmBlendBase + 3u * kLmBlendStride + kLmBlendOpOffset);
     st->bootLm0B3Const = st->io.rdMdp(st->io.cookie, lm0 + kLmBlendBase + 3u * kLmBlendStride + kLmBlendConstAlphaOff);
-    st->bootVig1OutXy = vig1OutXy;
     st->bootCtl0L0 = st->io.rdMdp(st->io.cookie, ctl0 + sm8550_dpu9::kCtlLayer0);
     st->bootCtl0L1 = st->io.rdMdp(st->io.cookie, ctl0 + sm8550_dpu9::kCtlLayer0 + 4u);
-    st->srcSplit = (st->topo.mixers >= 2u) &&
-                   (vig1OutXy == st->topo.sliceWidth() || (lm1Op & (1u << 31)) != 0u);
+    // Only the first start sees UEFI geometry. Detach leaves the last layer's X in VIG1.
+    const bool lm1Split = (lm1Op & (1u << 31)) != 0u;
+    if (!st->bootSrcSplitKnown) {
+        const uint32_t vig1 = sm8550_dpu9::vigBase(1u);
+        st->bootVig1OutXy = st->io.rdMdp(st->io.cookie, vig1 + sm8550_dpu9::kSsppOutXy) & 0xffffu;
+        st->bootSrcSplit = st->topo.mixers >= 2u && (st->bootVig1OutXy == st->topo.sliceWidth() || lm1Split);
+        st->bootSrcSplitKnown = true;
+    }
+    if (!resumingUndetached) {
+        st->srcSplit = st->topo.mixers >= 2u && (st->bootSrcSplit || lm1Split);
+    }
 
     // Read the current VIG0 state for diagnostics and QoS only.
     const uint32_t liveFmt = st->io.rdMdp(st->io.cookie, vig0 + sm8550_dpu9::kSsppSrcFormat) & ~(3u << 30);
@@ -1397,6 +1582,12 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     st->refreshHz = (hz == 60u || hz == 90u || hz == 120u || hz == 144u) ? hz : kShengDefaultHz;
     st->started = true;
     st->hasLayout = false;
+    if (st->stopNeedsDetach) {
+        // Prior stop could not detach mixers while DISP_CC clocks were gated; starting resumes
+        // ownership while preserving any live scanout-busy keys until replaced by present/blank.
+        st->stopNeedsDetach = false;
+        st->stopPendingClear = false;
+    }
     if (st->stopPendingClear || st->pendingFlushMask || st->blankPendingClear || st->dma45DetachPending) {
         if (st->io.rdMdp && flushLatched(*st)) {
             completeLatchedCommitLocked(*st, wake);
@@ -1406,9 +1597,107 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     }
     st->blanked = st->blankPendingClear || st->stopPendingClear;
     syncUbwcDiag();
+    mmio.release();
     hwUnlock();
     if (wake) notifyGpuScanoutReleased();
     return true;
+}
+
+// Both the timer and a late framebuffer poll can advance a stopped display.
+// Hold hwLock and the audited MMIO pin through the old flush and detach.
+static bool pollDeferredDetachLocked(Dpu9State &st, bool &wake) {
+    if (!st.stopNeedsDetach) return flushLatched(st);
+    if (!st.io.rdMdp || !st.io.wrMdp) return false;
+    if (st.pendingFlushMask || st.dma45DetachPending) {
+        if (!flushLatched(st)) return false;
+        st.stopPendingClear = false;
+        completeLatchedCommitLocked(st, wake);
+    }
+    const sm8550_dpu9::rm::Plan empty{};
+    uint32_t extraFlush = 0u;
+    cleanupRemovedPipes(st, 0u, 0u, dpUsesDma45(), extraFlush);
+    programCtl0Mixers(st, empty, true, 0u, extraFlush);
+    st.latchRetryMs = kDeferredStopLatchRetryMs;
+    st.lastPlan = empty;
+    st.hasLayout = false;
+    st.blanked = true;
+    st.blankPendingClear = true;
+    st.stopPendingClear = true;
+    st.stopNeedsDetach = false;
+    st.pendingLayers = Dpu9State::kNoPresent;
+    st.ubwcPipeMask = 0u;
+    st.cscPipeMask = 0u;
+    st.cpPipeMask = 0u;
+    st.initedPipeMask = 0u;
+    return flushLatched(st);
+}
+
+static bool dpu9RunDeferredStop(Dpu9State *st, uint64_t expectedEpoch) {
+    if (!st || !gDpu9HwLock || expectedEpoch == 0u) return false;
+    bool wake = false;
+    bool reschedule = false;
+    uint32_t retryMs = kDeferredStopLatchRetryMs;
+    hwLock();
+    if (st->deferredStopEpoch == expectedEpoch) {
+        st->deferredStopScheduled = false;
+    }
+    // Exit cleanly if a successor lifecycle took over or cleanup already completed.
+    if (st->started || st->lifecycleEpoch != expectedEpoch ||
+        (!st->stopPendingClear && !st->stopNeedsDetach)) {
+        hwUnlock();
+        return true;
+    }
+    if (!st->io.rdMdp || !st->io.wrMdp) {
+        hwUnlock();
+        return false;
+    }
+    const uint32_t kick = __atomic_load_n(&gDeferredStopKickSeq, __ATOMIC_ACQUIRE);
+    if (kick != st->lastStopKick) {
+        st->lastStopKick = kick;
+        st->latchRetryMs = kDeferredStopLatchRetryMs;
+        st->deferredStopGatedAttempts = 0u;
+    }
+    DpuMmioGuard mmio;
+    if (!mmio.deferredStopReady()) {
+        reschedule = true;
+        st->latchRetryMs = kDeferredStopLatchRetryMs;
+        if (st->deferredStopGatedAttempts < 7u) ++st->deferredStopGatedAttempts;
+        retryMs = st->deferredStopGatedAttempts <= 2u ? kDeferredStopGatedRetryMs :
+                  (st->deferredStopGatedAttempts <= 6u ? kDeferredStopGatedMidMs : kDeferredStopGatedMaxMs);
+    } else {
+        st->deferredStopGatedAttempts = 0u;
+        if (pollDeferredDetachLocked(*st, wake)) {
+            retireClearedSlotsLocked(*st, wake);
+            ++st->latches;
+            syncUbwcDiag();
+        } else {
+            reschedule = true;
+            retryMs = st->latchRetryMs;
+            st->latchRetryMs = retryMs < kDeferredStopGatedMaxMs / 2u ? retryMs * 2u : kDeferredStopGatedMaxMs;
+        }
+    }
+    mmio.release();
+#ifndef SHENG_DPU9_HOST_TEST
+    if (!st->started && !st->stopPendingClear && !st->stopNeedsDetach &&
+        st->stopWaiters == 0u && st->io.cookie == &gKernelMmio) {
+        gKernelMmio.unmapAll();
+        st->io = {};
+    }
+#endif
+    if (reschedule && !st->deferredStopScheduled) {
+        st->deferredStopScheduled = true;
+        st->deferredStopEpoch = expectedEpoch;
+        __atomic_store_n(&gDeferredStopEpochAtom, expectedEpoch, __ATOMIC_RELEASE);
+        if (st->io.scheduleDeferredStop) {
+            st->io.scheduleDeferredStop(st->io.cookie, expectedEpoch, retryMs);
+            // Don't let a delayed self-enqueue supersede a concurrent wake.
+            if (__atomic_load_n(&gDeferredStopKickSeq, __ATOMIC_ACQUIRE) != kick)
+                st->io.scheduleDeferredStop(st->io.cookie, expectedEpoch, 0u);
+        }
+    }
+    hwUnlock();
+    if (wake) notifyGpuScanoutReleased();
+    return !reschedule;
 }
 
 static void dpu9Stop(void *ctx) {
@@ -1425,44 +1714,56 @@ static void dpu9Stop(void *ctx) {
     // Linear desktop, cursor and video fetches need no GPU writer exclusion.
     // Only detached routing with no outstanding flush proves the hardware is idle.
     bool stoppedReading = !st->usedPipeMask && !st->usedMrMask && !st->hasLayout &&
-                          !st->pendingFlushMask && !st->dma45DetachPending &&
+                          !st->pendingFlushMask && !st->dma45DetachPending && !st->stopNeedsDetach &&
                           (!wasStarted || st->blanked) && !st->blankPendingClear && !st->stopPendingClear;
     bool epochOk = true;
+    bool mmioBlocked = false;
     if (!stoppedReading && st->io.wrMdp && st->io.rdMdp) {
         const uint64_t startAbs = st->io.nowAbs ? st->io.nowAbs(st->io.cookie) : 0u;
         const uint64_t budgetAbs = stopBudgetAbs(*st, kStopFlushTimeoutNs);
         // Phase 1: if an earlier present is still unlatched, wait within the unified 50 ms
         // monotonic deadline (outside hwLock during sleeps) so its SSPP flush bits can latch
         // before detaching mixers.
-        if ((st->pendingFlushMask || st->dma45DetachPending) && !st->blankPendingClear && !st->stopPendingClear) {
+        if ((st->pendingFlushMask || st->dma45DetachPending) && !st->blankPendingClear &&
+            (!st->stopPendingClear || st->stopNeedsDetach)) {
             bool latched = false;
-            epochOk = waitForFlushLatchedUnlocked(*st, myEpoch, startAbs, budgetAbs, latched);
+            epochOk = waitForFlushLatchedUnlocked(*st, myEpoch, startAbs, budgetAbs, latched, &mmioBlocked);
             if (epochOk && latched) {
+                st->stopPendingClear = false;
                 completeLatchedCommitLocked(*st, wake);
             }
         }
         // Phase 2: detach mixers; programCtl0Mixers ORs CTL | LM0 | LM1 into pendingFlushMask so any
         // residual unlatched SSPP bits remain tracked until hardware clears them all.
-        if (epochOk) {
-            if (!st->blanked || (!st->blankPendingClear && (st->usedPipeMask || st->usedMrMask || st->hasLayout))) {
-                const sm8550_dpu9::rm::Plan empty{};
-                uint32_t extraFlush = 0u;
-                cleanupRemovedPipes(*st, 0u, 0u, dpUsesDma45(), extraFlush);
-                programCtl0Mixers(*st, empty, true, 0u, extraFlush);
-                st->lastPlan = empty;
-                st->hasLayout = false;
-                st->blanked = true;
-                st->blankPendingClear = true;
-                st->stopPendingClear = true;
-                st->pendingLayers = Dpu9State::kNoPresent;
+        if (epochOk && !mmioBlocked) {
+            if (!st->blanked || st->stopNeedsDetach ||
+                (!st->blankPendingClear && (st->usedPipeMask || st->usedMrMask || st->hasLayout))) {
+                DpuMmioGuard mmio;
+                if (mmio.entered()) {
+                    const sm8550_dpu9::rm::Plan empty{};
+                    uint32_t extraFlush = 0u;
+                    cleanupRemovedPipes(*st, 0u, 0u, dpUsesDma45(), extraFlush);
+                    programCtl0Mixers(*st, empty, true, 0u, extraFlush);
+                    st->lastPlan = empty;
+                    st->hasLayout = false;
+                    st->blanked = true;
+                    st->blankPendingClear = true;
+                    st->stopPendingClear = true;
+                    st->stopNeedsDetach = false;
+                    st->pendingLayers = Dpu9State::kNoPresent;
+                } else {
+                    mmioBlocked = true;
+                }
             } else if (st->pendingFlushMask != 0u) {
                 st->stopPendingClear = true;
                 st->blankPendingClear = true;
             }
-            bool latched = false;
-            epochOk = waitForFlushLatchedUnlocked(*st, myEpoch, startAbs, budgetAbs, latched);
-            if (epochOk && latched) {
-                stoppedReading = true;
+            if (!mmioBlocked) {
+                bool latched = false;
+                epochOk = waitForFlushLatchedUnlocked(*st, myEpoch, startAbs, budgetAbs, latched, &mmioBlocked);
+                if (epochOk && latched) {
+                    stoppedReading = true;
+                }
             }
         }
     }
@@ -1472,22 +1773,47 @@ static void dpu9Stop(void *ctx) {
         st->ubwcReady = false;
         st->lmBlendInited = false;
         st->hasAppliedBg = false;
-        st->ubwcPipeMask = 0u;
-        st->cscPipeMask = 0u;
-        st->cpPipeMask = 0u;
-        st->initedPipeMask = 0u;
         if (stoppedReading) {
+            st->ubwcPipeMask = 0u;
+            st->cscPipeMask = 0u;
+            st->cpPipeMask = 0u;
+            st->initedPipeMask = 0u;
+            const bool hadDeferred = st->deferredStopScheduled || st->deferredStopEpoch != 0u;
             retireClearedSlotsLocked(*st, wake);
+            if (hadDeferred && st->io.cancelDeferredStop) {
+                st->io.cancelDeferredStop(st->io.cookie);
+            }
         } else {
             st->stopPendingClear = true;
-            st->blankPendingClear = true;
+            if (!st->blanked) {
+                // Mixers were not detached while DISP_CC clocks were gated; defer cleanup & detach.
+                st->stopNeedsDetach = true;
+            } else {
+                st->ubwcPipeMask = 0u;
+                st->cscPipeMask = 0u;
+                st->cpPipeMask = 0u;
+                st->initedPipeMask = 0u;
+                st->blankPendingClear = true;
+            }
+            // Arm provider-owned deferred continuation under hwLock() so newer epochs
+            // strictly overwrite older schedules without a post-unlock reordering window.
+            st->deferredStopScheduled = true;
+            st->deferredStopEpoch = myEpoch;
+            st->lastStopKick = __atomic_load_n(&gDeferredStopKickSeq, __ATOMIC_ACQUIRE);
+            st->latchRetryMs = kDeferredStopLatchRetryMs;
+            st->deferredStopGatedAttempts = 0u;
+            __atomic_store_n(&gDeferredStopEpochAtom, myEpoch, __ATOMIC_RELEASE);
+            if (st->io.scheduleDeferredStop) {
+                st->io.scheduleDeferredStop(st->io.cookie, myEpoch,
+                                            mmioBlocked ? kDeferredStopGatedRetryMs : kDeferredStopLatchRetryMs);
+            }
         }
         syncUbwcDiag();
     }
 
     if (st->stopWaiters) --st->stopWaiters;
 #ifndef SHENG_DPU9_HOST_TEST
-    if (!st->started && !st->stopPendingClear && st->stopWaiters == 0u && st->io.cookie == &gKernelMmio) {
+    if (!st->started && !st->stopPendingClear && !st->stopNeedsDetach && st->stopWaiters == 0u && st->io.cookie == &gKernelMmio) {
         gKernelMmio.unmapAll();
         st->io = {};
     }
@@ -1515,11 +1841,15 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     hwLock();
     if (!st->started) { hwUnlock(); return false; }
 
+    DpuMmioGuard mmio;
+    if (!mmio.entered()) { hwUnlock(); return false; }
+
     // Never overwrite an unlatched staged or blank flush: if hardware has already latched it,
     // promote/retire it first; if CTL_FLUSH is still pending, refuse the new commit so the
     // previously staged buffer stays protected until hardware latches.
     if (st->pendingFlushMask || st->dma45DetachPending) {
         if (!flushLatched(*st)) {
+            mmio.release();
             hwUnlock();
             return false;
         }
@@ -1535,6 +1865,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     sm8550_dpu9::rm::Plan plan{};
     // Layout equality says nothing about the new mapping's length.
     if (!validateAndPlan(*st, layers, layerCount, reusePlan ? PlanMode::Reuse : PlanMode::Submit, plan)) {
+        mmio.release();
         hwUnlock();
         if (wake) notifyGpuScanoutReleased();
         return false;
@@ -1629,6 +1960,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     __atomic_fetch_add(&native_dpu9_layer_stats[0][activeLayers], 1u, __ATOMIC_RELAXED);
     if (outLatchHint && st->io.nowAbs) *outLatchHint = st->io.nowAbs(st->io.cookie);
     syncUbwcDiag();
+    mmio.release();
     hwUnlock();
     if (wake) notifyGpuScanoutReleased();
     return true;
@@ -1649,17 +1981,26 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
         // Idempotent repeat blank: confirm latch if already blanked without dropping protection early.
         if (st->blanked) {
             if (!st->pendingLatchAcks) ++st->pendingLatchAcks;
-            if ((st->blankPendingClear || st->stopPendingClear) && flushLatched(*st)) {
-                retireClearedSlotsLocked(*st, wake);
+            if (st->blankPendingClear || st->stopPendingClear) {
+                DpuMmioGuard mmio;
+                if (mmio.entered() && flushLatched(*st)) {
+                    retireClearedSlotsLocked(*st, wake);
+                }
             }
             syncUbwcDiag();
             hwUnlock();
             if (wake) notifyGpuScanoutReleased();
             return true;
         }
+        DpuMmioGuard mmio;
+        if (!mmio.entered()) {
+            hwUnlock();
+            return false;
+        }
         // Never overwrite an unlatched prior present's SSPP flush mask.
         if (st->pendingFlushMask || st->dma45DetachPending) {
             if (!flushLatched(*st)) {
+                mmio.release();
                 hwUnlock();
                 return false;
             }
@@ -1679,6 +2020,7 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
         if (flushLatched(*st)) {
             retireClearedSlotsLocked(*st, wake);
         }
+        mmio.release();
     } else {
         st->blanked = false;
         st->hasLayout = false; // force full re-program on next present
@@ -1696,23 +2038,35 @@ static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
     hwLock();
     if (!st->started && !st->stopPendingClear) { hwUnlock(); return false; }
     const bool acknowledge = st->pendingLatchAcks || st->stopPendingClear;
-    if (!acknowledge && !st->pendingFlushMask && !st->dma45DetachPending) {
+    if (!acknowledge && !st->pendingFlushMask && !st->dma45DetachPending && !st->stopNeedsDetach) {
         hwUnlock();
         return false;
     }
-    if (!flushLatched(*st)) {
+    DpuMmioGuard mmio;
+    const bool latched = st->started
+        ? mmio.entered() && flushLatched(*st)
+        : mmio.deferredStopReady() && pollDeferredDetachLocked(*st, wake);
+    if (!latched) {
+        mmio.release();
         hwUnlock();
+        if (wake) notifyGpuScanoutReleased();
         return false;
     }
+    const bool hadDeferred = st->deferredStopScheduled || st->deferredStopEpoch != 0u;
     completeLatchedCommitLocked(*st, wake);
+    if (hadDeferred && !st->deferredStopScheduled && !st->stopPendingClear && !st->stopNeedsDetach &&
+        st->io.cancelDeferredStop) {
+        st->io.cancelDeferredStop(st->io.cookie);
+    }
     if (acknowledge) {
         if (st->pendingLatchAcks) --st->pendingLatchAcks;
         ++st->latches;
         if (outConfirmAbs && st->io.nowAbs) *outConfirmAbs = st->io.nowAbs(st->io.cookie);
     }
     syncUbwcDiag();
+    mmio.release();
 #ifndef SHENG_DPU9_HOST_TEST
-    if (!st->started && !st->stopPendingClear && st->stopWaiters == 0u && st->io.cookie == &gKernelMmio) {
+    if (!st->started && !st->stopPendingClear && !st->stopNeedsDetach && st->stopWaiters == 0u && st->io.cookie == &gKernelMmio) {
         gKernelMmio.unmapAll();
         st->io = {};
     }
@@ -1728,17 +2082,20 @@ static uint32_t dpu9FrameCounter(void *ctx) {
     hwLock();
     uint32_t fc = 0u;
     if (st->started && !st->blanked && st->io.rdMdp) {
-        const uint32_t en1 = st->io.rdMdp(st->io.cookie, sm8550_dpu9::kIntf1Base + kIntfTimingEn);
-        if ((en1 & 1u) != 0u) {
-            const uint32_t fc1 = st->io.rdMdp(st->io.cookie, sm8550_dpu9::kIntf1Base + kIntfFrameCount);
-            if (st->topo.mixers >= 2u) {
-                const uint32_t en2 = st->io.rdMdp(st->io.cookie, sm8550_dpu9::kIntf2Base + kIntfTimingEn);
-                if ((en2 & 1u) != 0u) {
-                    const uint32_t fc2 = st->io.rdMdp(st->io.cookie, sm8550_dpu9::kIntf2Base + kIntfFrameCount);
-                    if (fc1 && fc2) fc = (int32_t(fc2 - fc1) >= 0) ? fc1 : fc2;
+        DpuMmioGuard mmio;
+        if (mmio.entered()) {
+            const uint32_t en1 = st->io.rdMdp(st->io.cookie, sm8550_dpu9::kIntf1Base + kIntfTimingEn);
+            if ((en1 & 1u) != 0u) {
+                const uint32_t fc1 = st->io.rdMdp(st->io.cookie, sm8550_dpu9::kIntf1Base + kIntfFrameCount);
+                if (st->topo.mixers >= 2u) {
+                    const uint32_t en2 = st->io.rdMdp(st->io.cookie, sm8550_dpu9::kIntf2Base + kIntfTimingEn);
+                    if ((en2 & 1u) != 0u) {
+                        const uint32_t fc2 = st->io.rdMdp(st->io.cookie, sm8550_dpu9::kIntf2Base + kIntfFrameCount);
+                        if (fc1 && fc2) fc = (int32_t(fc2 - fc1) >= 0) ? fc1 : fc2;
+                    }
+                } else {
+                    fc = fc1;
                 }
-            } else {
-                fc = fc1;
             }
         }
     }
@@ -1801,15 +2158,18 @@ static bool dpu9ScheduleVfpDcs(void *ctx, const uint8_t *packet, uint32_t length
     if (!st || !packet || !length || length > 256u) return false;
     hwLock();
     if (!st->started || !st->io.wrDsi) { hwUnlock(); return false; }
+    DpuMmioGuard mmio;
+    if (!mmio.entered()) { hwUnlock(); return false; }
     const uint32_t sched = sm8550_dpu9::computeVfpDcsSchedule(kNt36532eVpw, kNt36532eVbp,
                                                               st->topo.height, !st->blanked);
-    if (!sched) { hwUnlock(); return false; }
+    if (!sched) { mmio.release(); hwUnlock(); return false; }
     for (unsigned d = 0; d < st->topo.mixers && d < 2u; ++d) {
         st->io.wrDsi(st->io.cookie, d, kDsiDmaSchedCtrl, sched);
     }
     st->io.barrier(st->io.cookie);
     st->lastDsiSched = sched;
     ++st->vfpDcsCount;
+    mmio.release();
     hwUnlock();
     return true;
 }
@@ -2016,13 +2376,18 @@ bool sheng_dpu9_release_dma45(void) {
     bool wake = false;
     if (gDpu9.pendingFlushMask && gDpu9.pendingLayers != Dpu9State::kNoPresent &&
         (gDpu9.lastPlan.pipeMask & kDma45PipeMask)) {
-        if (!flushLatched(gDpu9)) { hwUnlock(); return false; }
+        DpuMmioGuard preMmio;
+        if (!preMmio.entered() || !flushLatched(gDpu9)) {
+            preMmio.release();
+            hwUnlock();
+            return false;
+        }
         completeLatchedCommitLocked(gDpu9, wake);
     }
     const bool hadDma45 = (gDpu9.usedPipeMask & kDma45PipeMask) != 0u;
-    gDpu9.hasLayout = false;
-    gDpu9.initedPipeMask &= ~kDma45PipeMask;
     if (!hadDma45 && !gDpu9.dma45DetachPending) {
+        gDpu9.hasLayout = false;
+        gDpu9.initedPipeMask &= ~kDma45PipeMask;
         gDpu9.usedMrMask &= ~kDma45PipeMask;
         gDpu9.ubwcPipeMask &= ~kDma45PipeMask;
         gDpu9.cpPipeMask &= ~kDma45PipeMask;
@@ -2035,43 +2400,57 @@ bool sheng_dpu9_release_dma45(void) {
     ++gDpu9.stopWaiters;
     const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
     const uint32_t mask = dma45DetachMask(gDpu9);
+    bool mmioBlocked = false;
     if (!gDpu9.dma45DetachPending) {
-        for (unsigned s = 0; s < gDpu9.topo.mixers && s < 2u; ++s) {
-            gDpu9.io.wrMdp(gDpu9.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt4 + s * 4u, 0u);
-        }
-        const uint32_t curFetch = gDpu9.io.rdMdp(gDpu9.io.cookie, ctl + sm8550_dpu9::kCtlFetchPipeActive);
-        const uint32_t dma45Fetch = sm8550_dpu9::rm::fetchActiveBit(8u) | sm8550_dpu9::rm::fetchActiveBit(9u);
-        gDpu9.io.wrMdp(gDpu9.io.cookie, ctl + sm8550_dpu9::kCtlFetchPipeActive, curFetch & ~dma45Fetch);
+        DpuMmioGuard detachMmio;
+        if (!detachMmio.entered()) {
+            mmioBlocked = true;
+        } else {
+            gDpu9.hasLayout = false;
+            gDpu9.initedPipeMask &= ~kDma45PipeMask;
+            for (unsigned s = 0; s < gDpu9.topo.mixers && s < 2u; ++s) {
+                gDpu9.io.wrMdp(gDpu9.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt4 + s * 4u, 0u);
+            }
+            const uint32_t curFetch = gDpu9.io.rdMdp(gDpu9.io.cookie, ctl + sm8550_dpu9::kCtlFetchPipeActive);
+            const uint32_t dma45Fetch = sm8550_dpu9::rm::fetchActiveBit(8u) | sm8550_dpu9::rm::fetchActiveBit(9u);
+            gDpu9.io.wrMdp(gDpu9.io.cookie, ctl + sm8550_dpu9::kCtlFetchPipeActive, curFetch & ~dma45Fetch);
 
-        for (unsigned pi = 8u; pi <= 9u; ++pi) {
-            const uint32_t bit = 1u << pi;
-            const uint32_t base = sm8550_dpu9::ssppBase(pi);
-            if (gDpu9.usedMrMask & bit) {
-                gDpu9.io.wrMdp(gDpu9.io.cookie, base + kSsppMultirectOp, 0u);
+            for (unsigned pi = 8u; pi <= 9u; ++pi) {
+                const uint32_t bit = 1u << pi;
+                const uint32_t base = sm8550_dpu9::ssppBase(pi);
+                if (gDpu9.usedMrMask & bit) {
+                    gDpu9.io.wrMdp(gDpu9.io.cookie, base + kSsppMultirectOp, 0u);
+                }
+                if (gDpu9.cpPipeMask & bit) {
+                    gDpu9.io.wrMdp(gDpu9.io.cookie, base + sm8550_dpu9::kSsppFp16Rec0Offset, 0u);
+                    gDpu9.cpPipeMask &= ~bit;
+                }
+                if (gDpu9.ubwcPipeMask & bit) {
+                    resetPipeUbwcState(gDpu9, pi);
+                }
             }
-            if (gDpu9.cpPipeMask & bit) {
-                gDpu9.io.wrMdp(gDpu9.io.cookie, base + sm8550_dpu9::kSsppFp16Rec0Offset, 0u);
-                gDpu9.cpPipeMask &= ~bit;
-            }
-            if (gDpu9.ubwcPipeMask & bit) {
-                resetPipeUbwcState(gDpu9, pi);
-            }
-        }
 
-        gDpu9.io.barrier(gDpu9.io.cookie);
-        gDpu9.io.wrMdp(gDpu9.io.cookie, ctl + sm8550_dpu9::kCtlFlush, mask);
-        gDpu9.io.barrier(gDpu9.io.cookie);
-        gDpu9.dma45DetachPending = true;
+            gDpu9.io.barrier(gDpu9.io.cookie);
+            gDpu9.io.wrMdp(gDpu9.io.cookie, ctl + sm8550_dpu9::kCtlFlush, mask);
+            gDpu9.io.barrier(gDpu9.io.cookie);
+            gDpu9.dma45DetachPending = true;
+        }
     }
 
     bool released = false;
-    for (unsigned t = 0; gDpu9.lifecycleEpoch == myEpoch && gDpu9.started; ++t) {
+    for (unsigned t = 0; !mmioBlocked && gDpu9.lifecycleEpoch == myEpoch && gDpu9.started; ++t) {
         if (!gDpu9.dma45DetachPending) {
             // A concurrent poll may have completed the same detach.
             released = !(gDpu9.usedPipeMask & kDma45PipeMask);
             break;
         }
-        if (!(gDpu9.io.rdMdp(gDpu9.io.cookie, ctl + sm8550_dpu9::kCtlFlush) & mask)) {
+        bool cleared = false;
+        {
+            DpuMmioGuard pollMmio;
+            if (!pollMmio.entered()) break;
+            cleared = !(gDpu9.io.rdMdp(gDpu9.io.cookie, ctl + sm8550_dpu9::kCtlFlush) & mask);
+        }
+        if (cleared) {
             completeDma45DetachLocked(gDpu9);
             released = true;
             break;
@@ -2103,6 +2482,19 @@ void sheng_dpu9_invalidate_layout(void) {
     hwLock();
     gDpu9.hasLayout = false;
     hwUnlock();
+}
+
+// Lock-free wake kick called by ShengDisplayStandby after DISP_CC clocks are restored so
+// any deferred stop continuation runs immediately without acquiring gDpu9HwLock here.
+void sheng_dpu9_kick_deferred_stop(void) {
+    const uint64_t ep = __atomic_load_n(&gDeferredStopEpochAtom, __ATOMIC_ACQUIRE);
+    if (ep == 0u) return;
+    __atomic_add_fetch(&gDeferredStopKickSeq, 1u, __ATOMIC_RELEASE);
+#ifndef SHENG_DPU9_HOST_TEST
+    kScheduleDeferredStop(nullptr, ep, 0u);
+#else
+    if (gDpu9.io.scheduleDeferredStop) gDpu9.io.scheduleDeferredStop(gDpu9.io.cookie, ep, 0u);
+#endif
 }
 
 bool native_dpu_ubwc_ready(void) {
@@ -2514,11 +2906,25 @@ void sheng_dpu9_backend_probe(void) {
     if (!gDpu9HwLock) {
         IOLock *registry = IOLockAlloc();
         IOLock *hardware = registry ? IOLockAlloc() : nullptr;
+#ifndef SHENG_DPU9_HOST_TEST
+        thread_call_t stopCall = hardware
+            ? thread_call_allocate_with_options(dpu9DeferredStopTrampoline, &gDpu9,
+                                                THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE)
+            : nullptr;
+        if (!stopCall) {
+            if (hardware) IOLockFree(hardware);
+            if (registry) IOLockFree(registry);
+            native_dpu9_stats[0] = -1;
+            return;
+        }
+        __atomic_store_n(&gDeferredStopCall, stopCall, __ATOMIC_RELEASE);
+#else
         if (!hardware) {
             if (registry) IOLockFree(registry);
             native_dpu9_stats[0] = -1;
             return;
         }
+#endif
         gUbwcLock = registry;
         gDpu9HwLock = hardware;
     }

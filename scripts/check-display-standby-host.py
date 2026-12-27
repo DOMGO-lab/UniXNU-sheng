@@ -21,10 +21,13 @@ with tempfile.TemporaryDirectory(prefix='display-standby-host-') as tmp:
     tmp_path = Path(tmp)
     (tmp_path / 'standby-state.inc').write_text(section('struct Region {', 'bool mapRegion('))
     (tmp_path / 'standby-irqs.inc').write_text(section('constexpr uint32_t kExtIrqBits', 'void sampleAuditLocked('))
+    (tmp_path / 'standby-audit.inc').write_text(
+        section('void sampleAuditLocked(', 'bool hwOpAborted(').replace('sampleAuditLocked(', 'sampleHardwareAudit('))
     (tmp_path / 'standby-runtime.inc').write_text(
-        section('bool hwOpAborted(', 'uint32_t dcsSettleMsForTag(') +
+        section('bool hwOpAborted(', 'bool captureBaselineIfNeeded(') +
+        section('bool sleepInterruptibleMs(', 'uint32_t dcsSettleMsForTag(') +
         section('int panelAborted(', 'int panelSend(') +
-        section('bool gateDispCcClocks(', 'bool ungateDispCcClocks(') +
+        section('bool gateDispCcClocks(', 'void mdpIntrMaskClearLocked(') +
         section('void mdpIntrMaskClearLocked(', 'void vblankApplyHwLocked(') +
         section('extern "C" int sheng_dpu_vblank_register(', 'extern "C" void sheng_dpu_vblank_arm(') +
         section('extern "C" void sheng_ext_vblank_register(', 'extern "C" uint32_t sheng_ext_vblank_count(') +
@@ -33,30 +36,30 @@ with tempfile.TemporaryDirectory(prefix='display-standby-host-') as tmp:
         section('extern "C" int sheng_display_standby_control(', 'extern "C" int sheng_dpu_vblank_register(') +
         standby_src[standby_src.index('extern "C" unsigned sheng_display_standby_diag_row('):])
     (tmp_path / 'standby-cancel.inc').write_text(
-        section('void sampleAuditLocked(', 'bool captureBaselineIfNeeded(') +
-        section('bool hwOpAborted(', 'void mdpIntrMaskClearLocked(') +
+        section('void sampleAuditLocked(', 'void mdpIntrMaskClearLocked(') +
         section('void restoreDsiVideoRegs(', 'bool executeEnterStandby('))
     external = (PACKAGE / 'ShengExternalDisplay.cpp').read_text()
     (tmp_path / 'ext-isr.inc').write_text(external[external.index('    static void extVblankIsr('):
                                                   external.index('    static void vblankTimerFired(')])
     for compiler, extra_flags, name in (
-        ('cc', ['-std=c11'], 'display-standby-host-c'),
-        ('c++', ['-x', 'c++', '-std=c++17', '-DSHENG_TEST_STANDBY_RUNTIME', '-I', str(tmp_path)], 'display-standby-host-cxx'),
+        ('cc', ['-std=c11', '-fsanitize=address,undefined'], 'display-standby-host-c'),
+        ('c++', ['-x', 'c++', '-std=c++17', '-DSHENG_TEST_STANDBY_RUNTIME', '-fsanitize=address,undefined', '-pthread', '-I', str(tmp_path)], 'display-standby-host-cxx'),
+        ('c++', ['-x', 'c++', '-std=c++17', '-DSHENG_TEST_STANDBY_RUNTIME', '-fsanitize=thread', '-pthread', '-I', str(tmp_path)], 'display-standby-host-tsan'),
     ):
         exe = tmp_path / name
         build = subprocess.run(
             [compiler, *extra_flags, '-Wall', '-Wextra', '-Werror', '-O1', '-g',
-             '-fsanitize=address,undefined', str(PACKAGE / 'tests/display_standby_host.c'),
+             str(PACKAGE / 'tests/display_standby_host.c'),
              '-o', str(exe)],
             capture_output=True, text=True)
         if build.returncode != 0:
             sys.stderr.write(build.stderr)
-            raise SystemExit(f'FAIL: display standby host tests ({compiler} build)')
+            raise SystemExit(f'FAIL: display standby host tests ({name} build)')
         res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
         sys.stderr.write(res.stderr)
         if res.returncode != 0:
-            raise SystemExit(f'FAIL: display standby host tests ({compiler} run)')
-        print(f'{compiler}: {res.stdout.strip()}')
+            raise SystemExit(f'FAIL: display standby host tests ({name} run)')
+        print(f'{name}: {res.stdout.strip()}')
 
     # Real production cancel-propagation & post-revocation MMIO suppression host test.
     cancel_driver = tmp_path / 'display_standby_cancel_host.cpp'
@@ -90,25 +93,43 @@ static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *abs) { *abs = ns;
 static void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns) { *ns = abs; }
 static IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *) { return 0; }
 static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *, IOInterruptState) {}
-static void IODelay(unsigned) {}
+static std::function<void()> gOnDelay;
+static unsigned gDelayUs;
+static void IODelay(unsigned us) { gDelayUs = us; if (gOnDelay) gOnDelay(); }
 static void cleanDmaLine(const void *) {}
 static unsigned gLogCount = 0;
-#define IOLog(...) (++gLogCount)
+template <typename... Args>
+static void hostIoLog(const char *, Args... args) {
+    ((void)args, ...);
+    ++gLogCount;
+}
+#define IOLog(...) hostIoLog(__VA_ARGS__)
 static uint32_t sheng_system_sleeping = 0u;
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) { return 0; }
+static unsigned gDeferredStopKicks = 0;
+extern "C" void sheng_dpu9_kick_deferred_stop(void) { ++gDeferredStopKicks; }
 #include "standby-state.inc"
 static constexpr uintptr_t kDispCc = 0x10000, kMdp = 0x20000, kDsi0 = 0x30000, kDsi1 = 0x40000;
-static unsigned gRdDispCc, gRdMdp, gRdDsi, gWrDispCc, gWrMdp, gWrDsiTrig, gWrDsiReset, gSleeps;
+static unsigned gRdDispCc, gRdMdp, gRdDsi, gWrDispCc, gWrMdp, gWrDsiTrig, gWrDsiReset;
 static std::function<void()> gOnSleep;
 static std::function<void(uintptr_t, uint32_t)> gOnRd;
+static uint32_t gGdscReg = SHENG_DISP_CC_GDSC_PWR_ON;
+static uint32_t gAhbReg = SHENG_DISP_CC_CBCR_ENABLE;
 static uint32_t gClkReg = SHENG_DISP_CC_CBCR_ENABLE;
+static bool gUsePerBranchCbcr = false;
+static uint32_t gCbcrRegs[SHENG_DISP_CC_GATE_COUNT];
+static int cbcrIdxForReg(uint32_t off) {
+    for (unsigned i = 0; i < SHENG_DISP_CC_GATE_COUNT; ++i) {
+        if (sheng_disp_cc_gate_reg(i) == off) return (int)i;
+    }
+    return -1;
+}
 static uint32_t gStatusIntf = SHENG_DISP_INTF_STATUS_ACTIVE;
 static uint32_t gDsiIntr = 0u;
 static unsigned gWrDsiAny = 0u, gWrDsiResetClr = 0u;
 static void IOSleep(unsigned ms) {
     gNowMs += ms;
-    ++gSleeps;
     if (gOnSleep) gOnSleep();
 }
 static uint64_t elapsedUs(uint64_t t0) { return (mach_absolute_time() - t0) / 1000ull; }
@@ -116,8 +137,13 @@ static uint32_t rd32(uintptr_t base, uint32_t off) {
     if (gOnRd) gOnRd(base, off);
     if (base == kDispCc) {
         ++gRdDispCc;
-        if (off == SHENG_DISP_CC_MDSS_GDSC) return SHENG_DISP_CC_GDSC_PWR_ON;
-        if (off == SHENG_DISP_CC_AHB_CBCR || off == SHENG_DISP_CC_MDP_CBCR) return SHENG_DISP_CC_CBCR_ENABLE;
+        if (off == SHENG_DISP_CC_MDSS_GDSC) return gGdscReg;
+        if (off == SHENG_DISP_CC_AHB_CBCR) return gAhbReg;
+        if (gUsePerBranchCbcr) {
+            const int idx = cbcrIdxForReg(off);
+            if (idx >= 0) return gCbcrRegs[idx];
+        }
+        if (off == SHENG_DISP_CC_MDP_CBCR) return SHENG_DISP_CC_CBCR_ENABLE;
         return gClkReg;
     }
     if (base == kMdp) {
@@ -135,7 +161,18 @@ static uint32_t rd32(uintptr_t base, uint32_t off) {
     return 0u;
 }
 static void wr32(uintptr_t base, uint32_t off, uint32_t val) {
-    if (base == kDispCc) { ++gWrDispCc; gClkReg = val; return; }
+    if (base == kDispCc) {
+        ++gWrDispCc;
+        if (gUsePerBranchCbcr) {
+            const int idx = cbcrIdxForReg(off);
+            if (idx >= 0) {
+                gCbcrRegs[idx] = (val & SHENG_DISP_CC_CBCR_ENABLE) ? SHENG_DISP_CC_CBCR_ENABLE : SHENG_DISP_CC_CBCR_CLK_OFF;
+                return;
+            }
+        }
+        gClkReg = val;
+        return;
+    }
     if (base == kMdp) { ++gWrMdp; return; }
     if (base == kDsi0 || base == kDsi1) {
         ++gWrDsiAny;
@@ -317,24 +354,22 @@ int main() {
     //    is_quiesced() MUST stay false, and zero trailing DISP_CC reads follow cancellation.
     st.scanoutActive = 0u;
     st.panelQuiesced = 1u;
-    st.clocksGated = 0u;
-    st.clocksGatePartial = 0u;
+    setClockGateState(&st, false, false);
     st.hwOpCancelled = true;
     gWrDispCc = 0;
-    CHECK(!gateDispCcClocks(&st, 5u) && gWrDispCc == 0 && !isClocksGated(&st) && !isClocksGatePartial(&st));
+    CHECK(!gateDispCcClocks(&st, 5u) && gWrDispCc == 0 && !isClocksGated(&st) && !isClocksGatePartial(&st) && !gClocksGating);
     st.hwOpCancelled = false;
     gClkReg = SHENG_DISP_CC_CBCR_CLK_OFF; // first clock completes, cancel before second clock
     gWrDispCc = 0;
     gOnRd = [&](uintptr_t base, uint32_t) {
         if (base == kDispCc && gWrDispCc == 1) st.hwOpCancelled = true;
     };
-    CHECK(!gateDispCcClocks(&st, 5u) && gWrDispCc == 1 && !isClocksGated(&st) && isClocksGatePartial(&st));
+    CHECK(!gateDispCcClocks(&st, 5u) && gWrDispCc == 1 && !isClocksGated(&st) && isClocksGatePartial(&st) && gClocksGating == 1u);
     CHECK(!gDisplayQuiesced);
     gOnRd = nullptr;
     // Cancel during !off rollback poll: zero trailing DISP_CC read after break on cancel.
     st.hwOpCancelled = false;
-    st.clocksGated = 0u;
-    st.clocksGatePartial = 0u;
+    setClockGateState(&st, false, false);
     gClkReg = SHENG_DISP_CC_CBCR_ENABLE; // never reaches CLK_OFF -> enters rollback
     gWrDispCc = 0;
     unsigned readsAfterCancel = 0;
@@ -347,12 +382,12 @@ int main() {
             if (++rollbackPolls == 2 && !st.hwOpCancelled) st.hwOpCancelled = true;
         }
     };
-    CHECK(!gateDispCcClocks(&st, 5u) && readsAfterCancel == 0u && !isClocksGated(&st) && isClocksGatePartial(&st));
+    CHECK(!gateDispCcClocks(&st, 5u) && readsAfterCancel == 0u && !isClocksGated(&st) && isClocksGatePartial(&st) && gClocksGating == 1u);
     gOnRd = nullptr;
     // Full ungate clears both flags only when every branch confirms running.
     st.hwOpCancelled = true;
     gWrDispCc = 0;
-    CHECK(!ungateDispCcClocks(&st, 5u) && gWrDispCc == 0 && !isClocksGated(&st) && isClocksGatePartial(&st));
+    CHECK(!ungateDispCcClocks(&st, 5u) && gWrDispCc == 0 && !isClocksGated(&st) && isClocksGatePartial(&st) && gClocksGating == 1u);
     st.hwOpCancelled = false;
     gClkReg = SHENG_DISP_CC_CBCR_CLK_OFF; // stays off; cancel during poll
     gWrDispCc = 0;
@@ -361,8 +396,127 @@ int main() {
         if (base == kDispCc && st.hwOpCancelled) ++ungateReadsAfterCancel;
         if (base == kDispCc && gWrDispCc == 1 && !st.hwOpCancelled) st.hwOpCancelled = true;
     };
-    CHECK(!ungateDispCcClocks(&st, 5u) && gWrDispCc == 1 && ungateReadsAfterCancel == 0u && !isClocksGated(&st) && isClocksGatePartial(&st));
+    CHECK(!ungateDispCcClocks(&st, 5u) && gWrDispCc == 1 && ungateReadsAfterCancel == 0u && !isClocksGated(&st) && isClocksGatePartial(&st) && gClocksGating == 1u);
     gOnRd = nullptr;
+
+    // 5b. Production rollbackOk true vs false, ungate GDSC/AHB guard (-0x4ff), ungate allOk true vs false,
+    //     and sampleAuditLocked MDP/DSI suppression while gClocksGating == 1.
+    // (i) CBCR gate failure with clean rollback (rollbackOk=true) clears gClocksGating and clocksGatePartial.
+    st.hwOpCancelled = false;
+    setClockGateState(&st, false, false);
+    gClkReg = SHENG_DISP_CC_CBCR_ENABLE; // never reaches CLK_OFF, but rollback immediately sees ENABLE & !CLK_OFF
+    gWrDispCc = 0;
+    CHECK(!gateDispCcClocks(&st, 5u) && !isClocksGated(&st) && !isClocksGatePartial(&st) && gClocksGating == 0u);
+    // (ii) CBCR gate failure with failed rollback (rollbackOk=false) keeps gClocksGating=1 & clocksGatePartial=1.
+    gWrDispCc = 0;
+    gOnRd = [&](uintptr_t base, uint32_t) {
+        if (base == kDispCc && gWrDispCc >= 2) gClkReg = SHENG_DISP_CC_CBCR_CLK_OFF;
+    };
+    CHECK(!gateDispCcClocks(&st, 5u) && !isClocksGated(&st) && isClocksGatePartial(&st) && gClocksGating == 1u);
+    gOnRd = nullptr;
+    // (iii) ungateDispCcClocks refuses with -0x4ff when GDSC/AHB clocks are not ready, leaving gClocksGating=1.
+    gGdscReg = 0u;
+    gWrDispCc = 0;
+    const unsigned clkFailBeforeGdsc = st.audit.clk_fail;
+    CHECK(!ungateDispCcClocks(&st, 5u) && gWrDispCc == 0 && st.audit.last_err == -0x4ff &&
+          st.audit.clk_fail == clkFailBeforeGdsc + 1u && gClocksGating == 1u && isClocksGatePartial(&st));
+    gGdscReg = SHENG_DISP_CC_GDSC_PWR_ON;
+    // (iv) ungateDispCcClocks with branch staying CLK_OFF (allOk=false) keeps gClocksGating=1 & clocksGatePartial=1.
+    gClkReg = SHENG_DISP_CC_CBCR_CLK_OFF;
+    gOnRd = [&](uintptr_t base, uint32_t) {
+        if (base == kDispCc) gClkReg = SHENG_DISP_CC_CBCR_CLK_OFF;
+    };
+    CHECK(!ungateDispCcClocks(&st, 5u) && !isClocksGated(&st) && isClocksGatePartial(&st) && gClocksGating == 1u);
+    gOnRd = nullptr;
+    // (v) Isolated sampleAuditLocked MDP/DSI admission denial (m4): with software clock flags CLEAR
+    //     (clocksGated==0, clocksGatePartial==0, state==AWAKE, hwOpActive==false) so blocksClocked==true,
+    //     setting gClocksGating=1 alone MUST suppress MDP/DSI reads, and clearing gClocksGating=0 restores them.
+    setClockGateState(&st, false, false);
+    st.hwOpActive = false;
+    st.state = SHENG_DISP_STATE_AWAKE;
+    gClocksGating = 1u;
+    gRdMdp = gRdDsi = 0;
+    sampleAuditLocked(&st);
+    CHECK(gRdMdp == 0 && gRdDsi == 0);
+    gClocksGating = 0u;
+    sampleAuditLocked(&st);
+    CHECK(gRdMdp > 0 && gRdDsi > 0);
+    st.hwOpActive = true;
+    setClockGateState(&st, false, true);
+    // (vi) M6 final-iteration cancellation during ungateDispCcClocks (iter 1000) and gateDispCcClocks (iter 500):
+    //      zero trailing DISP_CC reads (including inside IOLog args) and zero spurious timeout logs.
+    st.hwOpCancelled = false;
+    gClkReg = SHENG_DISP_CC_CBCR_CLK_OFF;
+    gWrDispCc = 0;
+    gLogCount = 0;
+    unsigned finalUngateDelays = 0, finalUngateReadsAfter = 0;
+    gOnRd = [&](uintptr_t base, uint32_t) {
+        if (base == kDispCc && st.hwOpCancelled) ++finalUngateReadsAfter;
+        if (base == kDispCc && gWrDispCc >= 1) gClkReg = SHENG_DISP_CC_CBCR_CLK_OFF;
+    };
+    gOnDelay = [&]() {
+        if (++finalUngateDelays == 1000u) st.hwOpCancelled = true;
+    };
+    CHECK(!ungateDispCcClocks(&st, 5u) && finalUngateDelays == 1000u &&
+          finalUngateReadsAfter == 0u && gLogCount == 0u && gClocksGating == 1u && isClocksGatePartial(&st));
+    gOnRd = nullptr; gOnDelay = nullptr;
+    // Final-iteration cancel on gateDispCcClocks (iter 500): zero rollback writes, zero reads after cancel, zero logs.
+    st.hwOpCancelled = false;
+    setClockGateState(&st, false, false);
+    gClkReg = SHENG_DISP_CC_CBCR_ENABLE;
+    gWrDispCc = 0;
+    gLogCount = 0;
+    unsigned finalGateDelays = 0, finalGateReadsAfter = 0;
+    gOnRd = [&](uintptr_t base, uint32_t) {
+        if (base == kDispCc && st.hwOpCancelled) ++finalGateReadsAfter;
+    };
+    gOnDelay = [&]() {
+        if (++finalGateDelays == 500u) st.hwOpCancelled = true;
+    };
+    CHECK(!gateDispCcClocks(&st, 5u) && finalGateDelays == 500u && gWrDispCc == 1u &&
+          finalGateReadsAfter == 0u && gLogCount == 0u && gClocksGating == 1u && isClocksGatePartial(&st));
+    gOnRd = nullptr; gOnDelay = nullptr;
+    // Cancellation in preflight must suppress even the following AHB read.
+    st.hwOpCancelled = false;
+    gRdDispCc = gWrDispCc = 0;
+    gOnRd = [&](uintptr_t base, uint32_t off) {
+        if (base == kDispCc && off == SHENG_DISP_CC_MDSS_GDSC) st.hwOpCancelled = true;
+    };
+    CHECK(!ungateDispCcClocks(&st, 5u) && gRdDispCc == 1u && !gWrDispCc && gClocksGating);
+    setClockGateState(&st, false, false);
+    st.hwOpCancelled = false;
+    gRdDispCc = 0;
+    CHECK(!prepareRecovery(&st, 5u) && gRdDispCc == 1u && !gWrDispCc);
+    st.hwOpCancelled = false;
+    st.baselineSaved = false;
+    gRdDispCc = 0;
+    CHECK(!captureBaselineIfNeeded(&st, 5u) && gRdDispCc == 1u && !st.baselineSaved);
+    st.baselineSaved = true;
+    gOnRd = nullptr;
+    // Both final settling delays are revocable. Keep partial exclusion until
+    // a fresh operation rechecks the hardware, including on rollback.
+    st.hwOpCancelled = false;
+    gClkReg = SHENG_DISP_CC_CBCR_ENABLE;
+    gOnDelay = [&]() { if (gDelayUs == 100u) st.hwOpCancelled = true; };
+    CHECK(!gateDispCcClocks(&st, 5u) && st.hwOpCancelled && isClocksGatePartial(&st) && gClocksGating);
+    st.hwOpCancelled = false;
+    const auto restored = st.audit.clk_ungates;
+    CHECK(!ungateDispCcClocks(&st, 5u) && st.hwOpCancelled && isClocksGatePartial(&st) && gClocksGating);
+    CHECK(st.audit.clk_ungates == restored && gDeferredStopKicks == 0u);
+    gOnDelay = nullptr;
+    // (vii) Independent per-branch CBCR ungate (m4): partial branch recovery fails cleanly (allOk=false),
+    //       full branch recovery clears gClocksGating=0 & clocksGatePartial=0.
+    st.hwOpCancelled = false;
+    gUsePerBranchCbcr = true;
+    for (unsigned i = 0; i < SHENG_DISP_CC_GATE_COUNT; ++i) gCbcrRegs[i] = SHENG_DISP_CC_CBCR_CLK_OFF;
+    gOnRd = [&](uintptr_t base, uint32_t off) {
+        if (base == kDispCc && off == sheng_disp_cc_gate_reg(0u)) gCbcrRegs[0] = SHENG_DISP_CC_CBCR_CLK_OFF;
+    };
+    CHECK(!ungateDispCcClocks(&st, 5u) && !isClocksGated(&st) && isClocksGatePartial(&st) && gClocksGating == 1u);
+    gOnRd = nullptr;
+    CHECK(ungateDispCcClocks(&st, 5u) && !isClocksGated(&st) && !isClocksGatePartial(&st) && gClocksGating == 0u);
+    gUsePerBranchCbcr = false;
+    CHECK(gDeferredStopKicks == 0u); // Branch restore alone cannot authorize deferred work.
 
     // 6. dsiSwReset(), restoreDsiVideoRegs(), setupDsiLpCmd(), and rollbackExit() honor abort.
     st.baselineSaved = true;
@@ -378,8 +532,7 @@ int main() {
     st.dmaPendingMask = 0x1u;
     st.dmaCancelledPending = 1u;
     st.dsiResetPendingMask = 0u;
-    st.clocksGated = 0u;
-    st.clocksGatePartial = 0u;
+    setClockGateState(&st, false, false);
     st.scanoutActive = 0u;
     gWrDsiReset = 0; gWrDsiResetClr = 0;
     gOnSleep = [&]() { st.hwOpCancelled = true; };
@@ -576,7 +729,8 @@ require('recovering = st->state == SHENG_DISP_STATE_RECOVERY_PENDING;' in worker
         'if (!prepareRecovery(st, opEpoch) || checkAbort() || !rollbackExit(st, opEpoch))' in enter_body and
         '(recovering || needsRecovery) ? SHENG_DISP_STATE_RECOVERY_PENDING' in worker_fn,
         'failed recovery stop must stay protected')
-stop = section('bool stopScanout(', 'bool prepareRecovery(')
+stop = section('bool stopScanout(', 'bool recoveryClocksReady(')
+clock_check = section('bool recoveryClocksReady(', 'bool prepareRecovery(')
 prepare = section('bool prepareRecovery(', 'bool rollbackExit(')
 rollback = section('bool rollbackExit(', 'bool executeEnterStandby(')
 for i in (1, 2):
@@ -585,7 +739,8 @@ for i in (1, 2):
 require('if (((s1 | s2) & SHENG_DISP_INTF_STATUS_ACTIVE) == 0u) {' in stop and
         standby_src.count('setScanoutActive(st, false);') == 1 and 'setScanoutActive(st, false);' in stop,
         'only a verified dual stop may clear scanout')
-require(prepare.index('sheng_disp_dpu_mmio_hw_ready(') < prepare.index('if (isScanoutActive(st))') <
+require('sheng_disp_dpu_mmio_hw_ready(gdsc, ahb, mdp)' in clock_check and
+        prepare.index('if (!recoveryClocksReady(st, opEpoch))') < prepare.index('if (isScanoutActive(st))') <
         prepare.index('if (!stopScanout(st, 40u, -25, opEpoch)) return false;') and
         exit_fn.index('if (!prepareRecovery(st, opEpoch)) {') < exit_fn.index('setupDsiLpCmd(st, opEpoch);'),
         'audit clocks and stop active scanout before DSI recovery')
@@ -626,8 +781,9 @@ for key, field in [('gMmioReady', 'mmio_ready'), ('gStandbyWaitNeeded', 'wait_ne
     require(f'__atomic_store_n(&{key}, rs.{field}, __ATOMIC_RELEASE);' in sync, f'publish {key} from shared decision')
 require('const bool canFlip = syncMmioReadyLocked(' in wait_body and 'const bool ready = syncMmioReadyLocked(' in wait_body,
         'waiting and PROCEED paths must honor the same readiness predicate')
-require('sheng_disp_cbcr_is_running(rd32(cc, rreg))' in standby_src and 'sheng_disp_cbcr_is_running(rd32(cc, reg))' in standby_src,
-        'gate rollback and ungate must verify running clocks')
+require('sheng_disp_cbcr_is_running(rd32(cc, rreg))' in standby_src and
+        'sheng_disp_cbcr_is_running(curVal)' in section('bool ungateDispCcClocks(', 'void mdpIntrMaskClearLocked('),
+        'gate rollback and ungate must verify running clocks without trailing rd32 in error log')
 require('__atomic_load_n(&st->clocksGated, __ATOMIC_ACQUIRE)' in standby_src and 'st->clocksGated =' not in standby_src,
         'clocksGated must only be accessed atomically')
 require('st->inSystemSleep =' not in standby_src and 'st->hwOpActive =' not in standby_src,
@@ -659,4 +815,35 @@ require('nullStateLock();' in quiesce_body and 'nullStateUnlock();' in quiesce_b
 require(wake_fn.index('thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));') <
         wake_fn.index('native_legacy_display_note_system_wake_recovery(notifyWakeGen,'),
         'wake_async must wake standbyWorkerThread BEFORE calling native_legacy_display_note_system_wake_recovery')
-print('PASS: display standby, KTZ8866 BL_EN, bounded recovery, initialization and MMIO readiness wiring')
+
+# PR #291 physical clock-gating barrier & mmioUsers drain wiring checks.
+header_src = (PACKAGE / 'ShengDisplayStandby.h').read_text()
+for decl in (
+    'bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));',
+    'bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));',
+    'void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));',
+):
+    require(decl in header_src, f'ShengDisplayStandby.h missing {decl!r}')
+gate_fn = section('bool gateDispCcClocks(', 'bool ungateDispCcClocks(')
+ungate_fn = section('bool ungateDispCcClocks(', 'void mdpIntrMaskClearLocked(')
+gate_set_pos = gate_fn.index('setClockGateState(st, false, true);')
+gate_unlock_pos = gate_fn.index('IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);', gate_set_pos)
+require(gate_set_pos < gate_unlock_pos <
+        gate_fn.index('__atomic_load_n(&gMmioUsers, __ATOMIC_SEQ_CST) == 0u') <
+        gate_fn.index('wr32(cc, reg, rd32(cc, reg) & ~SHENG_DISP_CC_CBCR_ENABLE);'),
+        'gateDispCcClocks must publish gClocksGating under vblankLock, then drain gMmioUsers unlocked before gating any CBCR')
+require('hwOpAborted(st, opEpoch)' in gate_fn.split('for (unsigned wait = 0; wait < 5000u; ++wait)')[1].split('if (!drained)')[0],
+        'gateDispCcClocks mmioUsers drain loop must check hwOpAborted every iteration')
+require('st->audit.last_err = -0x3ff;' in gate_fn and 'sheng_disp_mmio_clocks_ready(gdsc, ahb)' in ungate_fn and
+        'setClockGateState(st, false, !allOk);' in ungate_fn and
+        'if (!aborted && hwOpAborted(st, opEpoch))' in ungate_fn and
+        'rd32(cc, reg));' not in ungate_fn,
+        'gate/ungate must enforce -0x3ff drain timeout, GDSC/AHB check, post-delay abort recheck, cached-value log, and allOk-gated barrier clear')
+require('isHwOpActive(st) ||' in worker_fn and
+        quiesce_body.index('setHwOpActive(st, true);') < quiesce_body.index('IOLockUnlock(st->lock);', quiesce_body.index('setHwOpActive(st, true);')) <
+        quiesce_body.index('(void)gateDispCcClocks(st, entryEpoch);'),
+        'sleep_quiesce fallback must release st->lock across gateDispCcClocks with hwOpActive reserved')
+mmio_guard_block = section('extern "C" bool sheng_display_standby_clocks_gated(void)', 'extern "C" bool native_adreno_display_wake_info(')
+require('IOLockLock' not in mmio_guard_block and 'IOSleep' not in mmio_guard_block and 'rd32(' not in mmio_guard_block,
+        'clocks_gated / mmio_enter / mmio_exit must stay lock-free and side-effect-free')
+print('PASS: display standby, KTZ8866 BL_EN, bounded recovery, initialization, MMIO readiness and mmioUsers drain wiring')

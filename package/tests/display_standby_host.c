@@ -503,10 +503,12 @@ static void test_recovery_targets(void)
 // Run the production wake, rollback, wait, control and diagnostic paths with
 // independent timing engines. A disable write need not clear ACTIVE.
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <mutex>
 #include <thread>
-using IOLock = int;
+#include "../ShengPanelPower.h"
+using IOLock = std::mutex;
 using IOSimpleLock = std::mutex;
 using IOInterruptState = unsigned;
 static IOSimpleLock irqLock;
@@ -530,8 +532,21 @@ static volatile uint32_t sheng_system_sleeping;
 static bool cold, failCold, stallStart, suspended;
 static uint32_t timing[2], stuck, frame, initCalls, failDcs;
 static uint64_t now;
-static void IOLockLock(IOLock *) {}
-static void IOLockUnlock(IOLock *) {}
+static thread_local bool holdingStandbyLock;
+static std::atomic<bool> wakeWaiting;
+static void IOLockLock(IOLock *lock) {
+    CHECK(lock && !holdingStandbyLock);
+    if (!lock->try_lock()) {
+        wakeWaiting.store(true, std::memory_order_release);
+        lock->lock();
+    }
+    holdingStandbyLock = true;
+}
+static void IOLockUnlock(IOLock *lock) {
+    CHECK(holdingStandbyLock);
+    holdingStandbyLock = false;
+    lock->unlock();
+}
 static void *gWatchedWorkEvent;
 static unsigned gWorkEventWakeups;
 static void thread_wakeup(event_t ev) {
@@ -559,6 +574,7 @@ static std::function<void()> onWakeRecovery;
 extern "C" bool native_legacy_display_prepare_sleep_replace(uint32_t sleep_gen) __attribute__((weak_import));
 extern "C" void native_legacy_display_note_system_wake_recovery(uint32_t wake_gen, bool pre_sleep_replaced) __attribute__((weak_import));
 extern "C" void sheng_dpu9_invalidate_layout(void) __attribute__((weak_import));
+extern "C" void sheng_dpu9_kick_deferred_stop(void) __attribute__((weak_import));
 extern "C" bool native_legacy_display_prepare_sleep_replace(uint32_t sleep_gen) {
     ++replaceCalls;
     replaceGenSeen = sheng_display_standby_sleep_replace_gen();
@@ -573,9 +589,14 @@ extern "C" void native_legacy_display_note_system_wake_recovery(uint32_t wake_ge
     wakeRecoveryPreReplacedSeen = pre_sleep_replaced;
     if (onWakeRecovery) { auto fn = onWakeRecovery; onWakeRecovery = nullptr; fn(); }
 }
+static unsigned gDeferredStopKicks;
 extern "C" void sheng_dpu9_invalidate_layout(void) {
     ++layoutInvalidations;
     if (onInvalidateLayout) { auto fn = onInvalidateLayout; onInvalidateLayout = nullptr; fn(); }
+}
+extern "C" void sheng_dpu9_kick_deferred_stop(void) {
+    CHECK(!holdingStandbyLock && !holdingIrqLock && sheng_display_standby_mmio_ready());
+    __atomic_fetch_add(&gDeferredStopKicks, 1u, __ATOMIC_RELAXED);
 }
 static void IOSleep(unsigned ms) {
     if (captured) {
@@ -587,16 +608,29 @@ static void IOSleep(unsigned ms) {
         now += ms;
     }
 }
-static void IODelay(unsigned) { CHECK(!holdingIrqLock); }
+static std::function<void()> gOnDelay;
+static void IODelay(unsigned) {
+    CHECK(!holdingIrqLock);
+    if (gOnDelay) gOnDelay();
+}
 static int sheng_panel_power_needs_init() { return cold; }
 static unsigned biasCuts, clockGates;
 static int sheng_panel_power_wanted(int) { return 1; }
+static std::function<void()> onAveeLow;
+static bool avdd, avee;
 static int sheng_panel_power_off() {
-    CHECK(!timing[0] && !timing[1]);
+    CHECK(holdingStandbyLock && !timing[0] && !timing[1]);
+    ShengPanelStep plan[5];
+    const unsigned n = sheng_panel_power_plan(0, plan, 5);
+    for (unsigned i = 0; i < n; ++i) {
+        if (plan[i].what == ShengPanelAvee) avee = plan[i].level;
+        if (plan[i].what == ShengPanelAvdd) avdd = plan[i].level;
+        if (plan[i].what == ShengPanelDelayUs && avdd && !avee && onAveeLow) onAveeLow();
+    }
     ++biasCuts;
     return 0;
 }
-static int sheng_panel_power_off_abortable(int (*aborted)(void *), void *ctx) {
+extern "C" int sheng_panel_power_off_abortable(int (*aborted)(void *), void *ctx) {
     if (aborted && aborted(ctx)) return -2;
     return sheng_panel_power_off();
 }
@@ -607,16 +641,43 @@ static int panelSend;
 #include "standby-state.inc"
 static constexpr uintptr_t kIrqMdss = 0x1000, kIrqMdp = 0x2000;
 static uint32_t irqStatus, irqEnable, irqIo, deliveries;
+static std::atomic<bool> gCbcrPhysicallyOff{false};
+static std::atomic<uint32_t> gMockCbcr[SHENG_DISP_CC_GATE_COUNT];
+static std::atomic<unsigned> gActiveMmioReaders{0u};
+static bool ungateFail;
+static int mockCbcrIndex(uint32_t reg) {
+    for (unsigned i = 0; i < SHENG_DISP_CC_GATE_COUNT; ++i) {
+        if (sheng_disp_cc_gate_reg(i) == reg) return static_cast<int>(i);
+    }
+    return -1;
+}
+static void resetMockCbcrs(bool on, uint32_t mask = (1u << SHENG_DISP_CC_GATE_COUNT) - 1u) {
+    for (unsigned i = 0; i < SHENG_DISP_CC_GATE_COUNT; ++i) {
+        const bool branchOn = on || ((mask & (1u << i)) == 0u);
+        gMockCbcr[i].store(branchOn ? SHENG_DISP_CC_CBCR_ENABLE : SHENG_DISP_CC_CBCR_CLK_OFF, std::memory_order_release);
+    }
+    gCbcrPhysicallyOff.store(!on && mask != 0u, std::memory_order_release);
+}
 static uint32_t rd32(uintptr_t base, uint32_t reg) {
+    if (base == kIrqMdp && reg != SHENG_DISP_MDP_INTR_STATUS && reg != SHENG_DISP_MDP_INTR_EN) {
+        // Live panel audit of the MDP version and INTF counters.
+        CHECK(holdingStandbyLock && gMmioUsers && !isClocksOffOrPartial(gState));
+        return 0;
+    }
     if (base == kIrqMdss || base == kIrqMdp) {
         CHECK(holdingIrqLock && gState->irqRegsAccessible && !isClocksOffOrPartial(gState));
         ++irqIo;
         if (base == kIrqMdss) return SHENG_DISP_MDSS_INTR_MDP;
         return reg == SHENG_DISP_MDP_INTR_STATUS ? irqStatus : irqEnable;
     }
-    if (reg == SHENG_DISP_CC_PCLK0_CBCR) return clockGates ? SHENG_DISP_CC_CBCR_CLK_OFF : SHENG_DISP_CC_CBCR_ENABLE;
     if (reg == SHENG_DISP_CC_MDSS_GDSC) return SHENG_DISP_CC_GDSC_PWR_ON;
-    if (reg == SHENG_DISP_CC_MDP_CBCR) return SHENG_DISP_CC_CBCR_ENABLE;
+    if (reg == SHENG_DISP_CC_AHB_CBCR) return SHENG_DISP_CC_CBCR_ENABLE;
+    const int cbcrIdx = mockCbcrIndex(reg);
+    if (cbcrIdx >= 0) {
+        if (ungateFail) return SHENG_DISP_CC_CBCR_CLK_OFF;
+        const uint32_t v = gMockCbcr[cbcrIdx].load(std::memory_order_acquire);
+        return v ? v : SHENG_DISP_CC_CBCR_ENABLE;
+    }
     if (reg == SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_STATUS) return timing[0];
     if (reg == SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_STATUS) return timing[1];
     if (reg == SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_FRAME_COUNT && !stallStart) return ++frame;
@@ -631,10 +692,30 @@ static void wr32(uintptr_t base, uint32_t reg, uint32_t val) {
         else CHECK(0);
         return;
     }
-    if (reg == SHENG_DISP_CC_PCLK0_CBCR) {
-        CHECK(!holdingIrqLock && !timing[0] && !timing[1] && isPanelQuiesced(gState));
-        CHECK(isClocksOffOrPartial(gState) && !sheng_display_standby_mmio_ready());
-        ++clockGates;
+    const int cbcrIdx = mockCbcrIndex(reg);
+    if (cbcrIdx >= 0) {
+        if ((val & SHENG_DISP_CC_CBCR_ENABLE) == 0u) {
+            CHECK(!holdingIrqLock && !timing[0] && !timing[1] && isPanelQuiesced(gState));
+            CHECK(isClocksOffOrPartial(gState) && !sheng_display_standby_mmio_ready());
+            CHECK(sheng_display_standby_clocks_gated());
+            CHECK(gActiveMmioReaders.load(std::memory_order_acquire) == 0u);
+            gMockCbcr[cbcrIdx].store(SHENG_DISP_CC_CBCR_CLK_OFF, std::memory_order_release);
+            gCbcrPhysicallyOff.store(true, std::memory_order_release);
+            ++clockGates;
+        } else {
+            CHECK(!holdingIrqLock && sheng_display_standby_clocks_gated());
+            gMockCbcr[cbcrIdx].store(ungateFail ? SHENG_DISP_CC_CBCR_CLK_OFF : SHENG_DISP_CC_CBCR_ENABLE,
+                                     std::memory_order_release);
+            bool anyOff = false;
+            for (unsigned i = 0; i < SHENG_DISP_CC_GATE_COUNT; ++i) {
+                if ((gMockCbcr[i].load(std::memory_order_acquire) & SHENG_DISP_CC_CBCR_CLK_OFF) != 0u) {
+                    anyOff = true;
+                    break;
+                }
+            }
+            if (!anyOff) gCbcrPhysicallyOff.store(false, std::memory_order_release);
+        }
+        return;
     }
     for (unsigned i = 0; i < 2; ++i) {
         if (reg == (i ? SHENG_DISP_INTF2_OFF : SHENG_DISP_INTF1_OFF) + SHENG_DISP_INTF_TIMING_EN &&
@@ -650,15 +731,17 @@ int armcpu_spi_attach(uint32_t id, bool edge, void (*handler)(void *), void *ctx
     return 0;
 }
 #include "standby-irqs.inc"
+#include "standby-audit.inc"
 static unsigned sampleAuditCalls;
 static void sampleAuditLocked(StandbyState *st) {
     if (isHwOpActive(st)) return;
     ++sampleAuditCalls;
+    if (st->dispCc.va) return sampleHardwareAudit(st);
     setAuditMmioReady(st, true);
     auditIrqAccess(st, true);
 }
 static bool failCaptureBaseline;
-static bool captureBaselineIfNeeded(StandbyState *st) {
+static bool captureBaselineIfNeeded(StandbyState *st, uint32_t) {
     if (failCaptureBaseline) return false;
     if (st) {
         st->baselineSaved = true;
@@ -669,17 +752,6 @@ static bool captureBaselineIfNeeded(StandbyState *st) {
 static void restoreDsiVideoRegs(StandbyState *, uint32_t) {}
 static void vblankSuspend(StandbyState *) { suspended = true; }
 static void vblankResume(StandbyState *) { suspended = false; }
-static bool ungateFail;
-static bool ungateDispCcClocks(StandbyState *st, uint32_t) {
-    if (ungateFail) {
-        setClocksGated(st, false);
-        setClocksGatePartial(st, true);
-        return false;
-    }
-    setClocksGated(st, false);
-    setClocksGatePartial(st, false);
-    return true;
-}
 static void dsiSwReset(StandbyState *, unsigned, uint32_t) {}
 static bool completePendingDsiResets(StandbyState *, uint32_t) { return true; }
 static void setupDsiLpCmd(StandbyState *, uint32_t) { CHECK(!timing[0] && !timing[1]); }
@@ -731,7 +803,7 @@ static void test_deferred_spi_and_dp_clock(void) {
     CHECK(gateDispCcClocks(&st, ensureNonZeroEpochLocked(&st)) && isClocksGated(&st));
     gMmioReady = 1;
     CHECK(!sheng_display_standby_acquire_ext_clock());
-    setClocksGated(&st, false);
+    setClockGateState(&st, false, false);
     auditIrqAccess(&st, true);
     CHECK(sheng_display_standby_acquire_ext_clock() && spiAttempts == 1);
     sheng_display_standby_release_ext_clock();
@@ -779,7 +851,7 @@ static void test_vblank_irq(void) {
     gMmioReady = 1; // stale readiness cannot override the clock guard
     mdssVblankIrq(&st);
     CHECK(irqIo == accesses && !holdingIrqLock);
-    setClocksGated(&st, false);
+    setClockGateState(&st, false, false);
     auditIrqAccess(&st, true);
     st.vblankSpurious = 50001;
     irqEnable = SHENG_DISP_MDP_IRQ_INTF1_VSYNC;
@@ -824,7 +896,7 @@ static void test_external_irq_lifetime(void) {
 
     // System sleep masks both sources. A wake with the panel still off
     // must rearm the external source without publishing panel readiness.
-    IOLock lock = 0;
+    IOLock lock;
     st.lock = &lock;
     st.active = true;
     irqStatus = kExtIrqBits;
@@ -869,7 +941,7 @@ static void test_external_irq_lifetime(void) {
     sheng_ext_vblank_enable(true);
     mdssVblankIrq(&st);
     CHECK(irqIo == accesses);
-    setClocksGated(&st, false);
+    setClockGateState(&st, false, false);
     auditIrqAccess(&st, true);
     CHECK(irqEnable == kExtIrqBits);
     gState = nullptr;
@@ -918,7 +990,7 @@ static void test_runtime_recovery(void) {
         CHECK(gStandbyWaitNeeded && !gMmioReady);
     }
     StandbyState st{};
-    IOLock lock = 0;
+    IOLock lock;
     st.lock = &lock;
     st.vblankLock = &irqLock;
     st.savedCbcrMask = 1;
@@ -928,7 +1000,9 @@ static void test_runtime_recovery(void) {
     st.baselineSaved = true;
     st.mode = SHENG_DISP_MODE_CLKGATE;
     st.state = SHENG_DISP_STATE_ASLEEP;
-    st.panelQuiesced = st.clocksGated = 1;
+    st.panelQuiesced = 1u;
+    setClockGateState(&st, true, false);
+    resetMockCbcrs(false, st.savedCbcrMask);
     gState = &st;
     cold = failCold = suspended = true;
     attempt_wake(&st);
@@ -1012,7 +1086,7 @@ static void test_runtime_recovery(void) {
         st.inSystemSleep = false;
         sheng_system_sleeping = 0u;
         st.wantOff = false;
-        st.clocksGated = 0u;
+        setClockGateState(&st, false, false);
         st.workerStarted = false;
         st.state = SHENG_DISP_STATE_AWAKE;
         now = 1000u;
@@ -1086,7 +1160,7 @@ static void test_runtime_recovery(void) {
         StandbyState p1{};
         p1.active = true;
         p1.workerStarted = true;
-        p1.lock = reinterpret_cast<IOLock *>(1);
+        p1.lock = &lock;
         p1.vblankLock = &irqLock;
         p1.mode = SHENG_DISP_MODE_CLKGATE;
         p1.state = SHENG_DISP_STATE_AWAKE;
@@ -1137,12 +1211,12 @@ static void test_runtime_recovery(void) {
         p1.state = SHENG_DISP_STATE_ASLEEP;
         p1.scanoutActive = 0u;
         p1.panelQuiesced = 1u;
-        p1.clocksGated = 0u;
+        setClockGateState(&p1, false, false);
         p1.audit.mmio_ready = 0u;
         sheng_system_sleeping = 1u;
         sheng_display_standby_sleep_quiesce_gen(44u);
         CHECK(!p1.quiesceTimedOut && biasCuts == 1u && clockGates == 1u && p1.clocksGated);
-        CHECK(sheng_display_standby_is_quiesced());
+        CHECK(sheng_display_standby_is_quiesced() && sheng_display_standby_clocks_gated());
 
         // B1: In-flight worker (hwOpActive=1) blocks quiesce bias-cut/clock-gate and is marked cancelled on timeout.
         // Real timeout test where onBlock does NOT clear hwOpActive: bounded 500 ms + 250 ms drain completes,
@@ -1152,7 +1226,7 @@ static void test_runtime_recovery(void) {
         p1.sleepEpoch = 0u;
         CHECK(ensureNonZeroEpochLocked(&p1) == 1u && p1.sleepEpoch == 1u);
         biasCuts = 0; clockGates = 0;
-        p1.clocksGated = 0u;
+        setClockGateState(&p1, false, false);
         p1.hwOpActive = true;
         p1.hwOpEpoch = p1.sleepEpoch;
         p1.hwOpCancelled = false;
@@ -1188,21 +1262,22 @@ static void test_runtime_recovery(void) {
         p1.hwOpCancelled = false;
         p1.quiesceTimedOut = false;
         p1.state = SHENG_DISP_STATE_RECOVERY_PENDING;
-        p1.clocksGated = 0u;
-        p1.clocksGatePartial = 1u;
+        setClockGateState(&p1, false, true);
         publishDisplayQuiescedLocked(&p1);
         CHECK(!sheng_display_standby_hw_busy() && sheng_display_standby_unsafe() && !sheng_display_standby_is_quiesced());
-        p1.clocksGatePartial = 0u;
-        // m2: failing partial ungate keeps clocksGated=0, clocksGatePartial=1, unsafe=true, !is_quiesced().
+        CHECK(sheng_display_standby_clocks_gated() && !sheng_display_standby_mmio_enter());
+        setClockGateState(&p1, false, false);
+        // m2: failing partial ungate keeps clocksGated=0, clocksGatePartial=1, gClocksGating=1, unsafe=true, !is_quiesced().
         p1.mode = SHENG_DISP_MODE_CLKGATE;
-        p1.clocksGated = 1u;
+        setClockGateState(&p1, true, false);
         p1.state = SHENG_DISP_STATE_ASLEEP;
         ungateFail = true;
         CHECK(!prepareRecovery(&p1, ensureNonZeroEpochLocked(&p1)));
         ungateFail = false;
         publishDisplayQuiescedLocked(&p1);
-        CHECK(!isClocksGated(&p1) && isClocksGatePartial(&p1) && sheng_display_standby_unsafe() && !sheng_display_standby_is_quiesced());
-        p1.clocksGatePartial = 0u;
+        CHECK(!isClocksGated(&p1) && isClocksGatePartial(&p1) && sheng_display_standby_clocks_gated() &&
+              sheng_display_standby_unsafe() && !sheng_display_standby_is_quiesced());
+        setClockGateState(&p1, false, false);
         // Genuinely idle AUDIT mode with state=AWAKE and no partial/timeout/busy reports unsafe=false.
         p1.mode = SHENG_DISP_MODE_AUDIT;
         p1.state = SHENG_DISP_STATE_AWAKE;
@@ -1379,7 +1454,9 @@ static void test_runtime_recovery(void) {
         replaceCalls = 0u;
         onReplace = [&]() {
             sawIrqsDrainedBeforeAudit = (irqEnable == 0u && irqStatus == 0u && !p1.irqRegsAccessible);
+            IOLockLock(p1.lock);
             sampleAuditLocked(&p1);
+            IOLockUnlock(p1.lock);
             CHECK(irqEnable == 0u && irqStatus == 0u && !p1.irqRegsAccessible);
         };
         sheng_system_sleeping = 1u;
@@ -1718,8 +1795,267 @@ static void test_runtime_recovery(void) {
         CHECK(!p1.inSystemSleep && !p1.quiesceTimedOut && gWorkEventWakeups >= 1u);
 
         sheng_system_sleeping = 0u;
+        setClockGateState(&p1, false, false);
         gState = nullptr;
     }
+    gState = nullptr;
+}
+
+static void test_mmio_users_and_clocks_gated(void) {
+    // 1. Null-state baseline: mmio_enter/exit balance and defensive non-underflow.
+    gState = nullptr;
+    __atomic_store_n(&gClocksGating, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gMmioUsers, 0u, __ATOMIC_SEQ_CST);
+    gCbcrPhysicallyOff.store(false, std::memory_order_release);
+    CHECK(!sheng_display_standby_clocks_gated());
+    CHECK(sheng_display_standby_mmio_enter());
+    CHECK(__atomic_load_n(&gMmioUsers, __ATOMIC_ACQUIRE) == 1u);
+    CHECK(sheng_display_standby_mmio_enter());
+    CHECK(__atomic_load_n(&gMmioUsers, __ATOMIC_ACQUIRE) == 2u);
+    sheng_display_standby_mmio_exit();
+    sheng_display_standby_mmio_exit();
+    CHECK(__atomic_load_n(&gMmioUsers, __ATOMIC_ACQUIRE) == 0u);
+    // Extra defensive exit MUST NOT wrap gMmioUsers to UINT32_MAX.
+    sheng_display_standby_mmio_exit();
+    CHECK(__atomic_load_n(&gMmioUsers, __ATOMIC_ACQUIRE) == 0u);
+
+    StandbyState st{};
+    IOLock lock;
+    st.lock = &lock;
+    st.vblankLock = &irqLock;
+    st.active = true;
+    st.workerStarted = true;
+    st.mode = SHENG_DISP_MODE_CLKGATE;
+    st.state = SHENG_DISP_STATE_AWAKE;
+    st.baselineSaved = true;
+    st.savedCbcrMask = 1u;
+    st.audit.mmio_ready = 1u;
+    st.scanoutActive = 1u;
+    st.panelQuiesced = 0u;
+    st.sleepEpoch = 1u;
+    gState = &st;
+
+    // 2. sleepReplaceActive: gMmioReady is 0 during system sleep, yet gClocksGating stays 0
+    //    so pre-sleep replacement MMIO (native_legacy_display_prepare_sleep_replace) is NEVER blocked.
+    bool sawMmioEnterDuringSleepReplace = false;
+    onReplace = [&]() {
+        CHECK(!sheng_display_standby_mmio_ready());
+        CHECK(!sheng_display_standby_clocks_gated());
+        CHECK(sheng_display_standby_mmio_enter());
+        sawMmioEnterDuringSleepReplace = true;
+        sheng_display_standby_mmio_exit();
+    };
+    sheng_system_sleeping = 1u;
+    sheng_display_standby_sleep_quiesce_gen(77u);
+    CHECK(sawMmioEnterDuringSleepReplace && __atomic_load_n(&gMmioUsers, __ATOMIC_ACQUIRE) == 0u);
+    sheng_system_sleeping = 0u;
+    st.inSystemSleep = false;
+    st.quiesceTimedOut = false;
+
+    // 3. 50 ms drain timeout rollback: active mmioUsers blocks CBCR gating, records -0x3ff and clk_fail++,
+    //    and restores gClocksGating == 0 / clocksGatePartial == 0 without writing any CBCR.
+    st.state = SHENG_DISP_STATE_ASLEEP;
+    st.scanoutActive = 0u;
+    st.panelQuiesced = 1u;
+    timing[0] = timing[1] = 0u;
+    clockGates = 0u;
+    st.audit.clk_fail = 0u;
+    st.audit.last_err = 0;
+    CHECK(sheng_display_standby_mmio_enter());
+    CHECK(!gateDispCcClocks(&st, ensureNonZeroEpochLocked(&st)));
+    CHECK(clockGates == 0u && st.audit.clk_fail == 1u && st.audit.last_err == -0x3ff);
+    CHECK(!isClocksGated(&st) && !isClocksGatePartial(&st) && !sheng_display_standby_clocks_gated());
+    sheng_display_standby_mmio_exit();
+    CHECK(__atomic_load_n(&gMmioUsers, __ATOMIC_ACQUIRE) == 0u);
+    CHECK(sheng_display_standby_mmio_enter());
+    sheng_display_standby_mmio_exit();
+
+    // 4. hwOpAborted mid-drain aborts promptly without clk_fail++ or CBCR writes and clears gClocksGating.
+    CHECK(sheng_display_standby_mmio_enter());
+    unsigned delayTicks = 0u;
+    st.hwOpCancelled = false;
+    gOnDelay = [&]() {
+        if (++delayTicks == 3u) __atomic_store_n(&st.hwOpCancelled, true, __ATOMIC_RELEASE);
+    };
+    const unsigned failBefore = st.audit.clk_fail;
+    CHECK(!gateDispCcClocks(&st, ensureNonZeroEpochLocked(&st)));
+    gOnDelay = nullptr;
+    CHECK(delayTicks == 3u && clockGates == 0u && st.audit.clk_fail == failBefore);
+    CHECK(!isClocksGated(&st) && !isClocksGatePartial(&st) && !sheng_display_standby_clocks_gated());
+    st.hwOpCancelled = false;
+    sheng_display_standby_mmio_exit();
+
+    // 5. Concurrent drain handoff (m3): synchronize on drainEntered inside gOnDelay (after setClockGateState
+    //    and vblankLock release) so both gClocksGating and clocksGatePartial are guaranteed published.
+    resetMockCbcrs(true);
+    std::atomic<bool> drainEntered{false};
+    gOnDelay = [&]() {
+        drainEntered.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::microseconds(10));
+    };
+    CHECK(sheng_display_standby_mmio_enter());
+    gActiveMmioReaders.store(1u, std::memory_order_release);
+    std::atomic<bool> gateResult{false};
+    std::atomic<bool> gateDone{false};
+    const uint32_t ep = ensureNonZeroEpochLocked(&st);
+    std::thread gater([&]() {
+        gateResult.store(gateDispCcClocks(&st, ep), std::memory_order_release);
+        gateDone.store(true, std::memory_order_release);
+    });
+    while (!drainEntered.load(std::memory_order_acquire)) std::this_thread::yield();
+    CHECK(!gateDone.load(std::memory_order_acquire));
+    CHECK(sheng_display_standby_clocks_gated());
+    CHECK(!sheng_display_standby_mmio_enter());
+    CHECK(isClocksGatePartial(&st) && !isClocksGated(&st));
+    CHECK(!gCbcrPhysicallyOff.load(std::memory_order_acquire));
+    gActiveMmioReaders.store(0u, std::memory_order_release);
+    sheng_display_standby_mmio_exit();
+    gater.join();
+    CHECK(gateDone.load(std::memory_order_acquire) && gateResult.load(std::memory_order_acquire));
+    CHECK(isClocksGated(&st) && !isClocksGatePartial(&st) && sheng_display_standby_clocks_gated());
+    CHECK(!sheng_display_standby_mmio_enter());
+    CHECK(gCbcrPhysicallyOff.load(std::memory_order_acquire));
+    CHECK(ungateDispCcClocks(&st, ep));
+    CHECK(!isClocksGated(&st) && !isClocksGatePartial(&st) && !sheng_display_standby_clocks_gated());
+    CHECK(!gCbcrPhysicallyOff.load(std::memory_order_acquire));
+
+    // 6. Multi-threaded Dekker stress (m4, TSan + ASan/UBSan): 4 concurrent MMIO readers vs 20 cycles
+    //    of REAL production gateDispCcClocks() + REAL production ungateDispCcClocks() across 3 independent CBCRs,
+    //    requiring per-cycle reader progress AND verified rejections while gated.
+    st.savedCbcrMask = 0x7u;
+    resetMockCbcrs(true);
+    gOnDelay = []() { std::this_thread::sleep_for(std::chrono::microseconds(10)); };
+    std::atomic<bool> stopStress{false};
+    std::atomic<uint64_t> totalEntries{0u};
+    std::atomic<uint64_t> totalRejects{0u};
+    std::thread readers[4];
+    for (auto &t : readers) {
+        t = std::thread([&]() {
+            while (!stopStress.load(std::memory_order_acquire)) {
+                if (sheng_display_standby_mmio_enter()) {
+                    gActiveMmioReaders.fetch_add(1u, std::memory_order_acq_rel);
+                    CHECK(!gCbcrPhysicallyOff.load(std::memory_order_acquire));
+                    for (unsigned b = 0; b < 3u; ++b) {
+                        CHECK((gMockCbcr[b].load(std::memory_order_acquire) & SHENG_DISP_CC_CBCR_CLK_OFF) == 0u);
+                    }
+                    gActiveMmioReaders.fetch_sub(1u, std::memory_order_acq_rel);
+                    sheng_display_standby_mmio_exit();
+                    totalEntries.fetch_add(1u, std::memory_order_relaxed);
+                } else {
+                    totalRejects.fetch_add(1u, std::memory_order_relaxed);
+                    std::this_thread::yield();
+                }
+            }
+        });
+    }
+    for (unsigned cycle = 0; cycle < 20u; ++cycle) {
+        const uint64_t entriesBefore = totalEntries.load(std::memory_order_relaxed);
+        while (totalEntries.load(std::memory_order_relaxed) == entriesBefore) std::this_thread::yield();
+        CHECK(gateDispCcClocks(&st, ep));
+        CHECK(sheng_display_standby_clocks_gated() && gCbcrPhysicallyOff.load(std::memory_order_acquire));
+        CHECK(gActiveMmioReaders.load(std::memory_order_acquire) == 0u);
+        for (unsigned b = 0; b < 3u; ++b) {
+            CHECK((gMockCbcr[b].load(std::memory_order_acquire) & SHENG_DISP_CC_CBCR_CLK_OFF) != 0u);
+        }
+        const uint64_t rejectsBefore = totalRejects.load(std::memory_order_relaxed);
+        while (totalRejects.load(std::memory_order_relaxed) == rejectsBefore) std::this_thread::yield();
+        CHECK(ungateDispCcClocks(&st, ep));
+        CHECK(!sheng_display_standby_clocks_gated() && !isClocksGated(&st) && !isClocksGatePartial(&st));
+        CHECK(!gCbcrPhysicallyOff.load(std::memory_order_acquire));
+    }
+    stopStress.store(true, std::memory_order_release);
+    for (auto &t : readers) t.join();
+    gOnDelay = nullptr;
+    CHECK(totalEntries.load(std::memory_order_relaxed) >= 20u);
+    CHECK(totalRejects.load(std::memory_order_relaxed) >= 20u);
+    CHECK(__atomic_load_n(&gMmioUsers, __ATOMIC_ACQUIRE) == 0u);
+    CHECK(gActiveMmioReaders.load(std::memory_order_acquire) == 0u);
+
+    // 7. m1: system-sleep fallback in sleep_quiesce_gen() releases st->lock across gateDispCcClocks()
+    //    drain with hwOpActive=true so concurrent wake_async() cancels the drain promptly without blocking.
+    st.savedCbcrMask = 1u;
+    resetMockCbcrs(true);
+    st.state = SHENG_DISP_STATE_ASLEEP;
+    st.scanoutActive = 0u;
+    st.panelQuiesced = 1u;
+    st.inSystemSleep = false;
+    st.hwOpActive = false;
+    st.hwOpCancelled = false;
+    setClockGateState(&st, false, false);
+    clockGates = 0u;
+    const unsigned beforeCancel = gDeferredStopKicks;
+    bool wakeCancelledFallback = false;
+    gOnDelay = [&]() {
+        if (!wakeCancelledFallback) {
+            CHECK(!holdingStandbyLock && isHwOpActive(&st) && sheng_display_standby_clocks_gated());
+            wakeCancelledFallback = true;
+            sheng_system_sleeping = 0u;
+            sheng_display_standby_wake_async();
+        }
+    };
+    CHECK(sheng_display_standby_mmio_enter());
+    sheng_system_sleeping = 1u;
+    sheng_display_standby_sleep_quiesce_gen(88u);
+    gOnDelay = nullptr;
+    sheng_display_standby_mmio_exit();
+    CHECK(wakeCancelledFallback && clockGates == 0u && !isHwOpActive(&st));
+    CHECK(!isClocksGated(&st) && !isClocksGatePartial(&st) && !sheng_display_standby_clocks_gated());
+    CHECK(gDeferredStopKicks == beforeCancel);
+
+    // Wake attempts to enter between AVEE and AVDD with clocks already off.
+    // Its mutex acquisition must wait until both rails are down.
+    st.wantOff = true;
+    setClockGateState(&st, true, false);
+    avdd = avee = true;
+    wakeWaiting = false;
+    std::thread wake;
+    onAveeLow = [&]() {
+        CHECK(isHwOpActive(&st) && !sheng_display_standby_is_quiesced());
+        wake = std::thread([&]() {
+            __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+            sheng_display_standby_wake_async();
+            CHECK(!avdd && !avee);
+        });
+        while (!wakeWaiting.load(std::memory_order_acquire)) std::this_thread::yield();
+        CHECK(avdd && !avee && isInSystemSleep(&st));
+    };
+    sheng_system_sleeping = 1u;
+    sheng_display_standby_sleep_quiesce_gen(89u);
+    CHECK(wake.joinable());
+    wake.join();
+    onAveeLow = nullptr;
+    CHECK(!isHwOpActive(&st) && !st.hwOpCancelled && !isInSystemSleep(&st) && !avdd && !avee);
+    CHECK(gDeferredStopKicks == beforeCancel);
+
+    // Soft standby wake uses the production clock audit. A failed audit
+    // leaves physical admission open but cannot schedule autonomous MMIO.
+    setClockGateState(&st, false, false);
+    st.dispCc.va = 1u;
+    st.mode = SHENG_DISP_MODE_SOFT;
+    st.state = SHENG_DISP_STATE_AWAKE;
+    st.wantOff = false;
+    st.inSystemSleep = true;
+    resetMockCbcrs(true);
+    const int mdp = mockCbcrIndex(SHENG_DISP_CC_MDP_CBCR);
+    CHECK(mdp >= 0);
+    gMockCbcr[mdp] = SHENG_DISP_CC_CBCR_CLK_OFF;
+    sheng_display_standby_wake_async();
+    CHECK(!isAuditMmioReady(&st) && !sheng_display_standby_mmio_ready() && gDeferredStopKicks == beforeCancel);
+    CHECK(sheng_display_standby_mmio_enter());
+    sheng_display_standby_mmio_exit();
+    gMockCbcr[mdp] = SHENG_DISP_CC_CBCR_ENABLE;
+    sheng_display_standby_wake_async();
+    CHECK(sheng_display_standby_mmio_ready() && gDeferredStopKicks == beforeCancel + 1u);
+    sheng_display_standby_wake_async();
+    CHECK(gDeferredStopKicks == beforeCancel + 1u);
+    st.inSystemSleep = true;
+    sheng_display_standby_wake_async();
+    CHECK(gDeferredStopKicks == beforeCancel + 2u);
+    st.inSystemSleep = true;
+    onInvalidateLayout = [&]() { sheng_display_standby_sleep_quiesce_gen(90u); };
+    sheng_display_standby_wake_async();
+    CHECK(!sheng_display_standby_mmio_ready() && gDeferredStopKicks == beforeCancel + 2u);
+    sheng_system_sleeping = 0u;
     gState = nullptr;
 }
 #endif
@@ -1739,6 +2075,7 @@ int main(void)
     test_vblank_irq();
     test_deferred_spi_and_dp_clock();
     test_external_irq_lifetime();
+    test_mmio_users_and_clocks_gated();
 #endif
     printf("display_standby_host: %u checks PASS\n", g_checks);
     return 0;

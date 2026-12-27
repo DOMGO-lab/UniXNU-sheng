@@ -3,6 +3,7 @@
 // against GopFramebuffer NativeDpuBackend.h and UniXNU-sm8550-common Sm8550Dpu9*.h.
 #define SHENG_DPU9_HOST_TEST 1
 #include <cassert>
+#include <memory>
 struct IOLock { bool held; };
 static IOLock locks[2]{};
 static unsigned allocCalls, failAlloc, frees, registrations;
@@ -19,6 +20,39 @@ static void IOLockUnlock(IOLock *lock) { assert(lock && lock->held); lock->held 
 static bool gHostDpActive = false;
 extern "C" bool sheng_dp_dpu_is_active(void) { return gHostDpActive; }
 
+static bool gHostMmioAllow = true;
+static bool gHostClocksGated = false;
+static uint32_t gHostMmioActive = 0u;
+static bool gAuditReady = true;
+extern "C" bool sheng_display_standby_mmio_ready(void) {
+    assert(gHostMmioActive == 1u);
+    return gAuditReady;
+}
+static uint32_t gHostMmioEnters = 0u;
+static uint32_t gHostMmioExits = 0u;
+static uint32_t gHostMmioDenied = 0u;
+static uint32_t gHostMmioAccesses = 0u;
+
+extern "C" bool sheng_display_standby_clocks_gated(void) {
+    return gHostClocksGated;
+}
+
+extern "C" bool sheng_display_standby_mmio_enter(void) {
+    if (!gHostMmioAllow) {
+        ++gHostMmioDenied;
+        return false;
+    }
+    ++gHostMmioEnters;
+    ++gHostMmioActive;
+    return true;
+}
+
+extern "C" void sheng_display_standby_mmio_exit(void) {
+    assert(gHostMmioActive > 0u);
+    --gHostMmioActive;
+    ++gHostMmioExits;
+}
+
 #include <cstdio>
 #include <unordered_map>
 
@@ -31,6 +65,7 @@ extern "C" int native_dpu_register_backend(const NativeDpuBackendOps *ops) {
 static unsigned gGpuWakes = 0u;
 extern "C" void native_adreno_scanout_released(void) {
     assert(!gDpu9HwLock->held);
+    assert(gHostMmioActive == 0u);
     assert((__atomic_load_n(&gDpu9.busy.seq, __ATOMIC_ACQUIRE) & 1u) == 0u);
     ++gGpuWakes;
 }
@@ -61,8 +96,13 @@ struct MockRegs {
     LatchEvent events[4]{};
     unsigned eventCount = 0u;
     uint32_t ctlFlushReads = 0u;
+    uint32_t vig1OutXyReads = 0u;
     uint32_t clearOnCtlFlushRead = 0u;
     uint64_t clearOnReadMinNs = 0ull;
+    uint32_t deferredSchedCount = 0u;
+    uint32_t deferredCancelCount = 0u;
+    uint64_t deferredSchedEpoch = 0u;
+    uint32_t deferredSchedDelayMs = 0u;
 
     void hwLatchClear(uint32_t mask) {
         mdp[kCtlFlushOff] &= ~mask;
@@ -82,10 +122,22 @@ struct MockRegs {
     }
 };
 
-uint32_t mRdMdss(void *c, uint32_t o) { auto *m = static_cast<MockRegs *>(c); return m->mdss[o]; }
-void     mWrMdss(void *c, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->mdss[o] = v; }
-uint32_t mRdMdp(void *c, uint32_t o) {
+uint32_t mRdMdss(void *c, uint32_t o) {
+    assert(gHostMmioActive == 1u);
+    ++gHostMmioAccesses;
     auto *m = static_cast<MockRegs *>(c);
+    return m->mdss[o];
+}
+void mWrMdss(void *c, uint32_t o, uint32_t v) {
+    assert(gHostMmioActive == 1u);
+    ++gHostMmioAccesses;
+    static_cast<MockRegs *>(c)->mdss[o] = v;
+}
+uint32_t mRdMdp(void *c, uint32_t o) {
+    assert(gHostMmioActive == 1u);
+    ++gHostMmioAccesses;
+    auto *m = static_cast<MockRegs *>(c);
+    if (o == sm8550_dpu9::vigBase(1u) + sm8550_dpu9::kSsppOutXy) ++m->vig1OutXyReads;
     if (o == kCtlFlushOff) {
         ++m->ctlFlushReads;
         m->fireDueEvents();
@@ -97,7 +149,9 @@ uint32_t mRdMdp(void *c, uint32_t o) {
     }
     return m->mdp[o];
 }
-void     mWrMdp(void *c, uint32_t o, uint32_t v) {
+void mWrMdp(void *c, uint32_t o, uint32_t v) {
+    assert(gHostMmioActive == 1u);
+    ++gHostMmioAccesses;
     auto *m = static_cast<MockRegs *>(c);
     if (o == kCtlFlushOff) {
         if (v != 0u && m->expectBusyOnFlush != 0u) {
@@ -110,8 +164,16 @@ void     mWrMdp(void *c, uint32_t o, uint32_t v) {
     }
     m->mdp[o] = v;
 }
-uint32_t mRdDsi(void *c, unsigned i, uint32_t o) { return static_cast<MockRegs *>(c)->dsi[i][o]; }
-void     mWrDsi(void *c, unsigned i, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->dsi[i][o] = v; }
+uint32_t mRdDsi(void *c, unsigned i, uint32_t o) {
+    assert(gHostMmioActive == 1u);
+    ++gHostMmioAccesses;
+    return static_cast<MockRegs *>(c)->dsi[i][o];
+}
+void mWrDsi(void *c, unsigned i, uint32_t o, uint32_t v) {
+    assert(gHostMmioActive == 1u);
+    ++gHostMmioAccesses;
+    static_cast<MockRegs *>(c)->dsi[i][o] = v;
+}
 // Non-identity 24 MHz Mach timebase (24 ticks per microsecond) so missing nsToAbs conversion fails tests.
 constexpr uint64_t kMockTicksPerNsNum = 24ull;
 constexpr uint64_t kMockTicksPerNsDen = 1000ull;
@@ -123,16 +185,63 @@ uint32_t mHbb(void *c) { return static_cast<MockRegs *>(c)->hbb; }
 void     mBar(void *c) { ++static_cast<MockRegs *>(c)->barriers; }
 void     mSleepMs(void *c, uint32_t ms) {
     assert(!gDpu9HwLock->held);
+    assert(gHostMmioActive == 0u);
     auto *m = static_cast<MockRegs *>(c);
     ++m->sleepCalls;
     m->nowNs += uint64_t(ms) * m->sleepStepNs;
     if (m->duringSleep) m->duringSleep(*m);
     // Do NOT fire events in sleepMs; fireDueEvents runs on mRdMdp so post-sleep and final-poll reads are exercised.
 }
+void     mSchedDeferred(void *c, uint64_t epoch, uint32_t delayMs) {
+    auto *m = static_cast<MockRegs *>(c);
+    ++m->deferredSchedCount;
+    m->deferredSchedEpoch = epoch;
+    m->deferredSchedDelayMs = delayMs;
+}
+void     mCancelDeferred(void *c) {
+    auto *m = static_cast<MockRegs *>(c);
+    ++m->deferredCancelCount;
+    m->deferredSchedEpoch = 0u;
+}
 
 } // namespace
 
+struct TestRegion {
+    static inline unsigned calls, failAt, live;
+    struct Mapping {
+        Mapping() { ++live; }
+        ~Mapping() { --live; }
+    };
+    std::shared_ptr<Mapping> map;
+    uint64_t va = 0;
+    bool mapPhys(uint64_t phys, uint64_t) {
+        if (++calls == failAt) return false;
+        map = std::make_shared<Mapping>();
+        va = phys;
+        return true;
+    }
+    void unmap() { map.reset(); va = 0; }
+};
+
+static void testMappingFailure() {
+    DisplayMappings<TestRegion> regions{};
+    for (unsigned fail = 1; fail <= 4; ++fail) {
+        TestRegion::calls = 0;
+        TestRegion::failAt = fail;
+        assert(!regions.mapAll() && TestRegion::calls == fail && TestRegion::live == 0);
+        assert(!regions.mdss.va && !regions.mdp.va && !regions.dsi[0].va && !regions.dsi[1].va);
+    }
+    assert(regions.mdss.mapPhys(sm8550_dpu9::kMdssPhysBase, sm8550_dpu9::kMdssRegionSize));
+    auto *prior = regions.mdss.map.get();
+    TestRegion::failAt = TestRegion::calls + 2;
+    assert(!regions.mapAll() && TestRegion::live == 1 && regions.mdss.map.get() == prior);
+    assert(regions.mapAll() && TestRegion::live == 4 && regions.mdss.map.get() == prior);
+    regions.unmapAll();
+    assert(TestRegion::live == 0);
+}
+
 int main() {
+    testMappingFailure();
     for (failAlloc = 0; failAlloc < 2; ++failAlloc) {
         allocCalls = 0;
         sheng_dpu9_backend_probe();
@@ -180,7 +289,8 @@ int main() {
     mock.mdp[d0Pre + sm8550_dpu9::kSsppSrcYstride1] = 0xdeadbeefu;
     mock.mdp[d0Pre + sm8550_dpu9::kSsppUbwcStaticCtrl] = 0x40000000u;
 
-    gDpu9.io = {&mock, mRdMdss, mWrMdss, mRdMdp, mWrMdp, mRdDsi, mWrDsi, mNow, mHbb, mBar, mNsToAbs, mSleepMs};
+    gDpu9.io = {&mock, mRdMdss, mWrMdss, mRdMdp, mWrMdp, mRdDsi, mWrDsi, mNow, mHbb, mBar, mNsToAbs, mSleepMs,
+                mSchedDeferred, mCancelDeferred};
     const NativeDpuBackendOps *ops = sheng_dpu9_backend_ops();
     assert(nativeDpuBackendOpsValid(ops));
     assert(nativeDpuBackendHasV2(ops));
@@ -496,10 +606,14 @@ int main() {
         mrL[2].active = true; mrL[2].mrEligible = true; mrL[2].format = native_dpu::kFmtBgra8;
         mrL[2].stride = 800u;  mrL[2].iova = 0x23000000u; mrL[2].geom = {0, 0, 200, 100, 0, 0, 200, 100};
 
-        programPipeRec0(gDpu9, mrPlan.items[0], mrL[0], true);
-        programPipeRec0(gDpu9, mrPlan.items[2], mrL[2], false);
-        programPipeRec1(gDpu9, mrPlan.items[1], mrL[1]);
-        programCtl0Mixers(gDpu9, mrPlan, false, 0u, 0u);
+        {
+            DpuMmioGuard synthGuard;
+            assert(synthGuard.entered());
+            programPipeRec0(gDpu9, mrPlan.items[0], mrL[0], true);
+            programPipeRec0(gDpu9, mrPlan.items[2], mrL[2], false);
+            programPipeRec1(gDpu9, mrPlan.items[1], mrL[1]);
+            programCtl0Mixers(gDpu9, mrPlan, false, 0u, 0u);
+        }
         gDpu9.usedPipeMask = mrPlan.pipeMask;
         gDpu9.usedMrMask = mrPlan.mrPipeMask;
 
@@ -1280,6 +1394,324 @@ int main() {
         ops->stop(ops->context);
     }
 
-    std::printf("PASS: ShengDpu9Backend v2 host test (2-LM src_split, 4-layer, DP-safe 0x0f0f slots, LM0+1 blend, VIG0 QoS, SmartDMA REC1, CTL_LAYER_EXT4, DMA4/5 release, split QSEED4+CSC10, UBWC data+meta, 3-stage busy, mainline lifetime/deadline/clear-order guards, cursor seam, layer counters, keyless stop, routing-only flush, latch acknowledgments, lock allocation, mapped extents, pending DMA4/5, retired anchors, UBWC pending/commit/invalidate, wake layout invalidation)\n");
+    // 10. PR #291 DISP_CC physical clock-gating MMIO guard: every MMIO entrypoint must skip all
+    //     MDSS/MDP/DSI accesses cleanly when sheng_display_standby_mmio_enter() returns false,
+    //     keep enter/exit 1:1 balanced, never hold mmio_enter across sleeps/callbacks, and defer
+    //     dpu9Stop() mixer detachment safely until clocks return.
+    {
+        assert(gHostMmioActive == 0u && gHostMmioEnters == gHostMmioExits);
+        // (i) m2: start() refused with zero MMIO AND zero topo/lifecycleEpoch mutation when gated
+        //     (both via clocks_gated()==true pre-check AND racing clocks_gated()==false + mmio_enter()==false).
+        const auto savedTopo = gDpu9.topo;
+        const uint64_t savedEpoch = gDpu9.lifecycleEpoch;
+        gHostClocksGated = true;
+        gHostMmioAllow = false;
+        const uint32_t accStart = gHostMmioAccesses;
+        assert(!ops->start(ops->context, 1920u, 1080u, 60u));
+        assert(!gDpu9.started && gHostMmioAccesses == accStart && gHostMmioActive == 0u);
+        assert(gDpu9.topo.width == savedTopo.width && gDpu9.topo.height == savedTopo.height);
+        assert(gDpu9.lifecycleEpoch == savedEpoch);
+        gHostClocksGated = false;
+        assert(!ops->start(ops->context, 1920u, 1080u, 60u));
+        assert(!gDpu9.started && gHostMmioAccesses == accStart && gHostMmioActive == 0u);
+        assert(gDpu9.topo.width == savedTopo.width && gDpu9.topo.height == savedTopo.height);
+        assert(gDpu9.lifecycleEpoch == savedEpoch);
+
+        // (ii) Active session with companion key + DMA4/5 route: all entrypoints skip MMIO when gated.
+        gHostMmioAllow = true;
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        // An authorized pre-sleep replacement can present and latch with
+        // logical readiness withdrawn as long as the physical pin succeeds.
+        gAuditReady = false;
+        assert(ops->present(ops->context, &layers[0], 1u, false, &hint));
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm));
+        gAuditReady = true;
+        assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
+        assert(ops->frameCounter(ops->context) > 0u);
+        gDpu9.usedPipeMask |= kDma45PipeMask;
+
+        gHostMmioAllow = false;
+        const uint32_t accGated = gHostMmioAccesses;
+        const uint32_t presentsBefore = gDpu9.presents;
+        assert(!ops->present(ops->context, &layers[0], 1u, true, &hint));
+        assert(!ops->presentWithBackground(ops->context, &layers[0], 1u, 0xff000000u, false, &hint));
+        assert(gDpu9.presents == presentsBefore);
+        assert(!ops->blank(ops->context, true) && !gDpu9.blanked);
+        assert(ops->frameCounter(ops->context) == 0u);
+        assert(!ops->scheduleVfpDcs(ops->context, dcs, sizeof(dcs), 0u));
+        assert(!sheng_dpu9_release_dma45() && !gDpu9.dma45DetachPending);
+        assert(gHostMmioAccesses == accGated);
+
+        // (iii) dpu9Stop() while gated: ZERO MMIO, defers mixer detach (stopNeedsDetach=true),
+        //       preserves companion busy key, and pollLatched while still gated does ZERO MMIO.
+        ops->stop(ops->context);
+        assert(!gDpu9.started && gDpu9.stopPendingClear && gDpu9.stopNeedsDetach && !gDpu9.blanked);
+        assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
+        assert(!ops->pollLatched(ops->context, &confirm));
+        assert(gHostMmioAccesses == accGated && gHostMmioActive == 0u);
+
+        // Once clocks return, pollLatched performs deferred mixer detach, keeps key busy until blank latches,
+        // then retires key & wakes Adreno cleanly on latch confirmation.
+        gHostMmioAllow = true;
+        const uint32_t wakesBeforeDeferred = gGpuWakes;
+        assert(!ops->pollLatched(ops->context, &confirm));
+        assert(!gDpu9.stopNeedsDetach && gDpu9.blanked && gDpu9.blankPendingClear && gDpu9.stopPendingClear);
+        assert(gDpu9.pendingFlushMask != 0u && ops->scanoutBusy(ops->context, layers[0].surface.first));
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm));
+        assert(!gDpu9.stopPendingClear && !gDpu9.blankPendingClear && !ops->scanoutBusy(ops->context, layers[0].surface.first));
+        assert(gGpuWakes == wakesBeforeDeferred + 1u);
+
+        // (iv) dpu9Stop() while gated with BOTH shown key A and unlatched staged key B:
+        //      ungate with B already latched by HW -> first poll promotes B (retires A + wakes once)
+        //      and submits deferred blank detach while keeping B busy; second poll retires B.
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        assert(ops->present(ops->context, &layers[0], 1u, false, &hint));
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm));
+        assert(ops->present(ops->context, &stagedLayer, 1u, false, &hint));
+        assert(ops->scanoutBusy(ops->context, oldLiveKey) && ops->scanoutBusy(ops->context, newStagedKey));
+
+        gHostMmioAllow = false;
+        const uint32_t accDual = gHostMmioAccesses;
+        assert(!ops->pollLatched(ops->context, &confirm));
+        ops->stop(ops->context);
+        assert(gHostMmioAccesses == accDual && gDpu9.stopNeedsDetach && gDpu9.stopPendingClear);
+        assert(ops->scanoutBusy(ops->context, oldLiveKey) && ops->scanoutBusy(ops->context, newStagedKey));
+
+        gHostMmioAllow = true;
+        mock.hwLatchClearAll(); // HW finished latching stagedLayer before blank detach
+        const uint32_t wakesDual = gGpuWakes;
+        assert(!ops->pollLatched(ops->context, &confirm));
+        assert(!ops->scanoutBusy(ops->context, oldLiveKey) && ops->scanoutBusy(ops->context, newStagedKey));
+        assert(gGpuWakes == wakesDual + 1u && !gDpu9.stopNeedsDetach && gDpu9.stopPendingClear);
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm));
+        assert(!ops->scanoutBusy(ops->context, newStagedKey) && !gDpu9.stopPendingClear);
+        assert(gGpuWakes == wakesDual + 2u);
+
+        // (v) Mid-sleep gating during dpu9Stop() and sheng_dpu9_release_dma45() aborts cleanly
+        //     without touching MDP registers after wakeup.
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        assert(ops->present(ops->context, &layers[0], 1u, false, &hint));
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm));
+        gDpu9.usedPipeMask |= kDma45PipeMask;
+        uint32_t accAtGate = 0u;
+        mock.duringSleep = [](MockRegs &) { gHostMmioAllow = false; };
+        assert(!sheng_dpu9_release_dma45());
+        accAtGate = gHostMmioAccesses;
+        assert(gDpu9.dma45DetachPending && !gHostMmioAllow && gHostMmioActive == 0u);
+        // Stop while already gated aborts with zero extra MMIO.
+        ops->stop(ops->context);
+        assert(gHostMmioAccesses == accAtGate);
+        mock.duringSleep = nullptr;
+        gHostMmioAllow = true;
+        // Start clears stopNeedsDetach while keeping live key busy until replaced/latched;
+        // clearing the routing-only dma45DetachPending completes without inventing a frame latch ack.
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        assert(!gDpu9.stopNeedsDetach && gDpu9.dma45DetachPending && ops->scanoutBusy(ops->context, layers[0].surface.first));
+        mock.hwLatchClearAll();
+        assert(!ops->pollLatched(ops->context, &confirm));
+        assert(!gDpu9.dma45DetachPending && ops->scanoutBusy(ops->context, layers[0].surface.first));
+
+        // Mid-sleep gating during dpu9Stop() Phase 2 poll exits promptly after 1 sleep with zero post-gate MMIO.
+        mock.sleepCalls = 0u;
+        uint32_t accWhenStopGated = 0u;
+        mock.duringSleep = [](MockRegs &) { gHostMmioAllow = false; };
+        ops->stop(ops->context);
+        accWhenStopGated = gHostMmioAccesses;
+        assert(mock.sleepCalls == 1u && !gHostMmioAllow && gDpu9.stopPendingClear && !gDpu9.stopNeedsDetach);
+        assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
+        assert(!ops->pollLatched(ops->context, &confirm) && gHostMmioAccesses == accWhenStopGated);
+        mock.duringSleep = nullptr;
+        gHostMmioAllow = true;
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm));
+        assert(!gDpu9.stopPendingClear && !ops->scanoutBusy(ops->context, layers[0].surface.first));
+
+        // Simulate a fresh boot with only VIG1 X indicating split mode.
+        gDpu9.bootSrcSplitKnown = gDpu9.bootSrcSplit = gDpu9.srcSplit = false;
+        mock.vig1OutXyReads = 0u;
+        mock.mdp[sm8550_dpu9::lmBase(1u) + sm8550_dpu9::kLmOpMode] = 0u;
+        mock.mdp[v1 + sm8550_dpu9::kSsppOutXy] = 1524u;
+        assert(ops->start(ops->context, 3048u, 2032u, 120u) && gDpu9.srcSplit);
+        auto right = layers[0];
+        right.geom = {0, 0, 400, 200, 1750, 100, 400, 200};
+        enum class StopPath { Undetached, Deferred, Clean };
+        for (auto path : {StopPath::Undetached, StopPath::Deferred, StopPath::Clean}) {
+            assert(ops->present(ops->context, &right, 1u, false, &hint));
+            mock.hwLatchClearAll();
+            assert(ops->pollLatched(ops->context, &confirm));
+            assert(gDpu9.usedPipeMask == 2u);
+            if (path == StopPath::Clean) {
+                mock.clearOnCtlFlushRead = mock.ctlFlushReads + 1u;
+                ops->stop(ops->context);
+            } else {
+                gHostClocksGated = true;
+                gHostMmioAllow = false;
+                ops->stop(ops->context);
+                gHostClocksGated = false;
+                gHostMmioAllow = true;
+                const auto splitEpoch = gDpu9.lifecycleEpoch;
+                assert(!ops->start(ops->context, 1920u, 1080u, 60u));
+                assert(gDpu9.stopNeedsDetach && gDpu9.lifecycleEpoch == splitEpoch && gDpu9.deferredStopScheduled);
+                if (path == StopPath::Deferred) {
+                    assert(!dpu9RunDeferredStop(&gDpu9, splitEpoch));
+                    mock.hwLatchClearAll();
+                    assert(dpu9RunDeferredStop(&gDpu9, splitEpoch));
+                }
+            }
+            if (path != StopPath::Undetached) {
+                assert(!gDpu9.stopNeedsDetach && !gDpu9.stopPendingClear && !gDpu9.deferredStopScheduled);
+            }
+            assert(mock.mdp[sm8550_dpu9::lmBase(1u) + sm8550_dpu9::kLmOpMode] == 0u);
+            assert((mock.mdp[v1 + sm8550_dpu9::kSsppOutXy] & 0xffffu) == 1750u);
+            assert(ops->start(ops->context, 3048u, 2032u, 120u) && gDpu9.srcSplit);
+            assert(mock.vig1OutXyReads == 1u && gDpu9.bootVig1OutXy == 1524u);
+            assert(ops->present(ops->context, &layers[0], 1u, false, &hint));
+            assert((mock.mdp[v1 + sm8550_dpu9::kSsppOutXy] & 0xffffu) == 1524u);
+            assert(gDpu9.lastCtl0L0 == gDpu9.lastCtl0L1);
+            mock.hwLatchClearAll();
+            assert(ops->pollLatched(ops->context, &confirm));
+        }
+        mock.clearOnCtlFlushRead = mock.ctlFlushReads + 1u;
+        ops->stop(ops->context);
+
+        // (vi) M1: gated stop preserves live NV12 CSC10 + UBWC masks across undetached restart so the
+        //      next linear BGRA present explicitly disables CSC10 and resets UBWC pipe registers.
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        assert(ops->present(ops->context, &vid, 1u, false, &hint));
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm));
+        assert(gDpu9.cscPipeMask == 0x3u && mock.mdp[v0 + sm8550_dpu9::kSsppCsc10Offset] == 3u &&
+               mock.mdp[v1 + sm8550_dpu9::kSsppCsc10Offset] == 3u);
+        gHostClocksGated = true;
+        gHostMmioAllow = false;
+        ops->stop(ops->context);
+        assert(gDpu9.stopNeedsDetach && gDpu9.cscPipeMask == 0x3u);
+        gHostClocksGated = false;
+        gHostMmioAllow = true;
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        assert(!gDpu9.stopNeedsDetach && gDpu9.cscPipeMask == 0x3u);
+        assert(ops->present(ops->context, &layers[0], 1u, false, &hint));
+        assert(mock.mdp[v0 + sm8550_dpu9::kSsppCsc10Offset] == 0u &&
+               mock.mdp[v1 + sm8550_dpu9::kSsppCsc10Offset] == 0u && gDpu9.cscPipeMask == 0u);
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm));
+        // Same M1 regression for UBWC -> gated stop -> undetached restart -> linear BGRA.
+        assert(ops->present(ops->context, &ubwcLayer, 1u, false, &hint));
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm));
+        assert((gDpu9.ubwcPipeMask & 0x3u) == 0x3u && mock.mdp[v0 + sm8550_dpu9::kSsppUbwcStaticCtrl] != 0u);
+        gHostClocksGated = true;
+        gHostMmioAllow = false;
+        ops->stop(ops->context);
+        assert(gDpu9.stopNeedsDetach && (gDpu9.ubwcPipeMask & 0x3u) == 0x3u);
+        gHostClocksGated = false;
+        gHostMmioAllow = true;
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        assert((gDpu9.ubwcPipeMask & 0x3u) == 0x3u);
+        assert(ops->present(ops->context, &layers[0], 1u, false, &hint));
+        assert(mock.mdp[v0 + sm8550_dpu9::kSsppUbwcStaticCtrl] == 0u &&
+               mock.mdp[v1 + sm8550_dpu9::kSsppUbwcStaticCtrl] == 0u && gDpu9.ubwcPipeMask == 0u);
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm));
+
+        // (vii) M2: provider-owned deferred stop continuation completes mixer detach, latch confirmation,
+        //       and busy-key retirement without any further framebuffer start/poll/stop callbacks;
+        //       and a successor lifecycle start cancels any pending continuation cleanly.
+        mock.deferredSchedCount = 0u;
+        mock.deferredCancelCount = 0u;
+        mock.deferredSchedEpoch = 0u;
+        gHostClocksGated = true;
+        gHostMmioAllow = false;
+        ops->stop(ops->context);
+        const uint64_t defEpoch = gDpu9.lifecycleEpoch;
+        assert(gDpu9.stopNeedsDetach && gDpu9.stopPendingClear && gDpu9.deferredStopScheduled);
+        assert(mock.deferredSchedCount == 1u && mock.deferredSchedEpoch == defEpoch &&
+               mock.deferredSchedDelayMs == kDeferredStopGatedRetryMs);
+        assert(__atomic_load_n(&gDeferredStopEpochAtom, __ATOMIC_ACQUIRE) == defEpoch);
+        assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
+        // Still gated: continuation does 0 MMIO and reschedules with backoff (50 -> 50 -> 250 ms).
+        const uint32_t accBeforeDef = gHostMmioAccesses;
+        assert(!dpu9RunDeferredStop(&gDpu9, defEpoch));
+        assert(gHostMmioAccesses == accBeforeDef && mock.deferredSchedDelayMs == kDeferredStopGatedRetryMs);
+        assert(!dpu9RunDeferredStop(&gDpu9, defEpoch));
+        assert(gHostMmioAccesses == accBeforeDef && mock.deferredSchedDelayMs == kDeferredStopGatedRetryMs);
+        assert(!dpu9RunDeferredStop(&gDpu9, defEpoch));
+        assert(gHostMmioAccesses == accBeforeDef && mock.deferredSchedDelayMs == kDeferredStopGatedMidMs);
+        // Clock restoration triggers lock-free kick with 0 ms delay.
+        gHostClocksGated = false;
+        gHostMmioAllow = true;
+        // Soft wake with MDP halted passes physical admission but fails the audit.
+        gAuditReady = false;
+        assert(!ops->pollLatched(ops->context, &confirm));
+        assert(!dpu9RunDeferredStop(&gDpu9, defEpoch));
+        assert(!gHostMmioActive && gHostMmioAccesses == accBeforeDef && gDpu9.deferredStopScheduled);
+        assert(gDpu9.stopNeedsDetach && ops->scanoutBusy(ops->context, layers[0].surface.first));
+        gAuditReady = true;
+        const uint32_t schedBeforeKick = mock.deferredSchedCount;
+        sheng_dpu9_kick_deferred_stop();
+        assert(mock.deferredSchedCount == schedBeforeKick + 1u && mock.deferredSchedDelayMs == 0u &&
+               mock.deferredSchedEpoch == defEpoch);
+        // First ungated run detaches mixers and re-arms 16 ms latch poll while keeping busy key protected.
+        const uint32_t wakesBeforeDef = gGpuWakes;
+        assert(!dpu9RunDeferredStop(&gDpu9, defEpoch));
+        assert(!gDpu9.stopNeedsDetach && gDpu9.blanked && gDpu9.stopPendingClear);
+        assert(mock.deferredSchedDelayMs == kDeferredStopLatchRetryMs);
+        assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
+        // No autonomous flush reads after a failed audit, even after detach.
+        const auto beforeFailedAudit = gHostMmioAccesses;
+        gAuditReady = false;
+        assert(!ops->pollLatched(ops->context, &confirm));
+        assert(!dpu9RunDeferredStop(&gDpu9, defEpoch));
+        assert(gHostMmioAccesses == beforeFailedAudit && !gHostMmioActive && gDpu9.stopPendingClear);
+        gAuditReady = true;
+        for (uint32_t delay : {16u, 32u, 64u, 128u, 256u, 512u, 1000u, 1000u}) {
+            assert(!dpu9RunDeferredStop(&gDpu9, defEpoch));
+            assert(mock.deferredSchedDelayMs == delay && gDpu9.deferredStopScheduled);
+            assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
+        }
+        sheng_dpu9_kick_deferred_stop();
+        assert(mock.deferredSchedDelayMs == 0u);
+        assert(!dpu9RunDeferredStop(&gDpu9, defEpoch) && mock.deferredSchedDelayMs == 16u);
+        // After HW latches blank CTL_FLUSH, continuation retires busy key, wakes GPU, clears atom, stops rescheduling.
+        mock.hwLatchClearAll();
+        const uint32_t schedBeforeDone = mock.deferredSchedCount;
+        assert(dpu9RunDeferredStop(&gDpu9, defEpoch));
+        assert(mock.deferredSchedCount == schedBeforeDone);
+        assert(!gDpu9.stopPendingClear && !gDpu9.deferredStopScheduled);
+        assert(__atomic_load_n(&gDeferredStopEpochAtom, __ATOMIC_ACQUIRE) == 0u);
+        assert(!ops->scanoutBusy(ops->context, layers[0].surface.first));
+        assert(gGpuWakes == wakesBeforeDef + 1u);
+
+        // Stale-epoch continuation after successor start is a pure no-op with 0 MMIO.
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        assert(ops->present(ops->context, &layers[0], 1u, false, &hint));
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm));
+        gHostClocksGated = true;
+        gHostMmioAllow = false;
+        ops->stop(ops->context);
+        const uint64_t staleEpoch = gDpu9.lifecycleEpoch;
+        assert(gDpu9.deferredStopScheduled && staleEpoch != 0u);
+        gHostClocksGated = false;
+        gHostMmioAllow = true;
+        const uint32_t cancelsBefore = mock.deferredCancelCount;
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        assert(mock.deferredCancelCount == cancelsBefore + 1u && !gDpu9.deferredStopScheduled);
+        assert(__atomic_load_n(&gDeferredStopEpochAtom, __ATOMIC_ACQUIRE) == 0u);
+        const uint32_t accBeforeStale = gHostMmioAccesses;
+        assert(dpu9RunDeferredStop(&gDpu9, staleEpoch));
+        assert(gHostMmioAccesses == accBeforeStale && gDpu9.started &&
+               ops->scanoutBusy(ops->context, layers[0].surface.first));
+        mock.clearOnCtlFlushRead = mock.ctlFlushReads + 1u;
+        ops->stop(ops->context);
+        assert(gHostMmioActive == 0u && gHostMmioEnters == gHostMmioExits && gHostMmioDenied > 0u);
+    }
+
+    std::printf("PASS: ShengDpu9Backend v2 host test (2-LM src_split, 4-layer, DP-safe 0x0f0f slots, LM0+1 blend, VIG0 QoS, SmartDMA REC1, CTL_LAYER_EXT4, DMA4/5 release, split QSEED4+CSC10, UBWC data+meta, 3-stage busy, mainline lifetime/deadline/clear-order guards, cursor seam, layer counters, keyless stop, routing-only flush, latch acknowledgments, lock allocation, mapped extents, pending DMA4/5, retired anchors, UBWC pending/commit/invalidate, wake layout invalidation, DISP_CC MMIO enter/exit gating)\n");
     return 0;
 }
